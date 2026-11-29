@@ -158,7 +158,6 @@ pub fn dev(b: *std.Build, tools: type) void {
         // that crossing is free of races is a claim a race detector checks and
         // a reader cannot (`bay hardened-tsan` on Linux).
         .hardened = .{ .fuzz_step = "test", .tsan_step = "test" },
-        .portable_tests = true,
         .test_log_level = .info,
         .bench = .{
             .programs = &.{
