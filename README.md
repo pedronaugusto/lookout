@@ -270,22 +270,20 @@ runs each once with `--smoke`, judging nothing. CI also runs
 `bay lint`, which includes `bay check-consumer`: a project that depends
 on lookout by path, built with only aegis, airlock, reactor and sweep fetched.
 
-[CI](.github/workflows/ci.yml) has three tiers. The fast tier runs the source
-checks and the Linux Debug suite with the examples and each benchmark once, and
-compiles the tests for macOS, Windows and every configured target without running
-them. The merge tier adds the Debug suite on `macos-latest` and `windows-latest`.
-The release tier runs the tests and examples in Debug and ReleaseSafe on all three
-hosts, plus ReleaseFast on Ubuntu; it compiles ReleaseSmall without running it, and
-runs the hardened profile: `bay hardened` (safety on, `std.testing.allocator` on
-shakedown's quarantine, so a use after free faults at the line), `bay hardened-fuzz`
-(the properties under Zig's fuzzer) and `bay hardened-tsan` (the suite under
-ThreadSanitizer, on x86_64 or aarch64 Linux).
-
-`bay dev install` compiles the backend-bearing tests and library. CI uses it for
+[CI](.github/workflows/ci.yml) has three tiers. The ci tier, on every push to main and every
+landing, runs the source checks, the documented snippets, and the Debug suite with the examples
+and each benchmark once on `ubuntu-latest`, `macos-latest` and `windows-latest`. The release tier,
+which a tag requires, adds the suite in ReleaseSafe on all three hosts and in ReleaseFast on
+Ubuntu, the Windows SDK link, and the hardened profile, `bay hardened` (safety on,
+`std.testing.allocator` on shakedown's quarantine, so a use after free faults at the line). Its
+cross compile job builds the library and the backend-bearing tests (`bay dev install`) for
 `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`, `x86_64-windows-gnu`,
-`x86_64-windows-msvc`, `aarch64-windows-gnu`, `x86_64-freebsd` and `x86_64-netbsd`.
-These jobs do not execute the targets or compile the examples. Apple targets are built
-and run by the native macOS jobs.
+`x86_64-windows-msvc`, `aarch64-windows-gnu`, `x86_64-freebsd` and `x86_64-netbsd`, without
+running them; Apple targets are built and run by the native macOS jobs. The nightly tier runs
+ReleaseFast on macOS and Windows, the Debug suite on `ubuntu-24.04-arm`, `windows-11-arm`,
+musl and MSVC, on riscv64 Linux under QEMU and on FreeBSD's own kernel under KVM, and
+`bay hardened-fuzz` (the properties under Zig's fuzzer), `bay hardened-tsan` (the suite under
+ThreadSanitizer) and the fuzz job.
 
 ## Licence
 

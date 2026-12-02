@@ -13,13 +13,13 @@
     },
     .dependencies = .{
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock#b789b8bc1bb713e0f6415e79ca372d997025f222",
-            .hash = "airlock-0.7.0-rfvu6FJHCQCIz2081j6R68Fj9HbQLzMndWNMqtEfC9HY",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.0#a8f9d3d3aae7b52315abe508b62fecf8be6056b2",
+            .hash = "airlock-0.8.0-rfvu6BpgCQBZ6TqduXh-YS2j5XIhXGSLOYaaiuVXvXSp",
         },
 
         .sweep = .{
-            .url = "git+https://github.com/pedronaugusto/sweep#ff34043c23e32bc9e8bb58bc49d589a975fccacc",
-            .hash = "sweep-0.4.1-6ErwaeuHCAArps2bHCG1GoZApEgnLKzkD1fyy-2LsWU8",
+            .url = "git+https://github.com/pedronaugusto/sweep?ref=v0.4.2#19412656e120a33ee6c85e73d7d227cb085e3f1b",
+            .hash = "sweep-0.4.2-6ErwadSHCAApbwz6zzC0A2v1o3AfVX9wMOUJLQpFKKBU",
         },
 
         .aegis = .{
@@ -39,8 +39,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#8a3c888cd048ecb522290aa32c96cd6528afd7ca",
-            .hash = "preflight-0.19.0-LX1ZwsJaIAC5FnwruUWz2GcABLrLnIY9MICowqN7t2zY",
+            .url = "git+https://github.com/pedronaugusto/preflight#e793930d01072c548ecfce29deb6dc101bf42d5a",
+            .hash = "preflight-0.20.0-LX1ZwrIOIQAYbbGAoE3d5N4dQcKhQhiE_32jnhR7rYLG",
         },
 
         .shakedown = .{
