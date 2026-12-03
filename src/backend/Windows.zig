@@ -279,7 +279,7 @@ pub fn add(
         .identity_override = options.identity,
         .root_inode = stat.inode,
         .handle = handle,
-        .request = .signaling(w.changes.handle()),
+        .request = .signaling(w.changes.handle().?),
         .only = only,
         .root_target = .of(stat.kind),
         .recursive = options.recursive and is_dir,

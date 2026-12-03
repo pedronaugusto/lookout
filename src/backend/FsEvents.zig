@@ -2059,7 +2059,7 @@ test "the arrival wake is closed on exec" {
     const io = std.testing.io;
     var f = try FsEvents.init(std.testing.allocator, io, .{});
     defer f.deinit(io);
-    try std.testing.expect(std.c.fcntl(f.sink.arrival.handle(), c.f_getfd, @as(c_int, 0)) & c.fd_cloexec != 0);
+    try std.testing.expect(std.c.fcntl(f.sink.arrival.handle().?, c.f_getfd, @as(c_int, 0)) & c.fd_cloexec != 0);
 }
 
 test "a seeding walk that runs out of memory leaves no watch behind at add, and finishes when retried" {
