@@ -198,7 +198,7 @@ fn cookiePrefix(h: *const ChangeLog, buffer: *[32]u8) []const u8 {
 pub fn discards(h: *const ChangeLog, event: Event) bool {
     var buffer: [32]u8 = undefined;
     const prefix = h.cookiePrefix(&buffer);
-    return std.mem.startsWith(u8, std.fs.path.basename(event.path), prefix);
+    return std.mem.startsWith(u8, std.Io.Dir.path.basename(event.path), prefix);
 }
 
 /// What `poll` is about to hand out, `events`: each path is kept with the
@@ -309,7 +309,7 @@ pub const SyncError = error{
 /// after the file was seen. Called from any thread but the one that polls,
 /// which must be polling meanwhile. The file is never handed out.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
-    if (!std.fs.path.isAbsolute(dir)) return error.RelativePath;
+    if (!std.Io.Dir.path.isAbsolute(dir)) return error.RelativePath;
     const deadline = timeout.toDeadline(io);
     var buffer: [32]u8 = undefined;
     const prefix = h.cookiePrefix(&buffer);
@@ -321,7 +321,7 @@ pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncErr
         state.next_cookie += 1;
         var name_buffer: [64]u8 = undefined;
         const name = std.mem.print(&name_buffer, "{s}{d}", .{ prefix, number }) catch aegis.assert.never("the 30-byte prefix and a u64's 20 digits fit in 64 bytes");
-        const owned = try std.fs.path.join(h.gpa, &.{ dir, name });
+        const owned = try std.Io.Dir.path.join(h.gpa, &.{ dir, name });
         errdefer h.gpa.free(owned);
         try state.cookies.put(h.gpa, owned, 0);
         break :path owned;

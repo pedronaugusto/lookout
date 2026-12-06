@@ -22,7 +22,7 @@ extern "c" fn getattrlistbulk(c_int, *AttrList, *anyopaque, usize, u64) c_int;
 /// names: how many it wrote, 0 at the end, negative on failure. `buffer` holds at least one
 /// entry's attributes, which the system requires and the caller sizes.
 pub fn list(fd: c_int, attrs: *AttrList, buffer: []u8) c_int {
-    comptime std.debug.assert(builtin.os.tag.isDarwin());
+    comptime std.debug.assert(builtin.target.os.tag.isDarwin());
     aegis.assert.invariant(buffer.len != 0, "getattrlistbulk takes a buffer for at least one entry");
     return getattrlistbulk(fd, attrs, buffer.ptr, buffer.len, 0);
 }
