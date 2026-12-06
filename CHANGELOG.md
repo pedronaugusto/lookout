@@ -34,7 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins aegis 0.5.0, airlock 0.8.0, sweep 0.4.2 (the ignore stack's out-of-memory fix), reactor 3ed43d7 and strand e2ced9a; development on shakedown fc6717c and preflight e793930, each on aegis 0.5.0, and the workflow generated for that preflight's ci, release and nightly tiers.
+- Pins aegis 0.5.0, airlock 0.8.0, sweep 0.4.2 (the ignore stack's out-of-memory fix), reactor 1482daf and strand 4506032; development on shakedown f0a774c and preflight 9189aab, each on aegis 0.5.0, and the workflow generated for that preflight's ci, release and nightly tiers.
 
 - lookout's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.
 - No glint-ignore is left in lookout: getattrlistbulk is declared in a seam of its own (`src/bulk.zig`); an inotify tail that does not decode is taken as lost, so every directory is read again; a sync's cookie is deleted whether its creation was seen or not, a failed wait returned before a failed delete; an error held impossible is an `aegis.assert.never` with its reason; the examples remove their scratch when they end, however they end, and a scratch they cannot remove is their failure too; the speed claims return a cancel that ended a round's writer, and a fixture's scratch they could not remove when the run ends.
