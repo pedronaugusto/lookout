@@ -60,7 +60,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     const p = package.builder;
     const module = package.module("lookout");
     const airlock_dependency = p.dependency("airlock", .{ .target = target, .optimize = optimize });
-    const reactor_dependency = p.dependency("reactor", .{ .target = target, .optimize = optimize });
     const imports = lookoutImports(p, target, optimize);
 
     //=====================================================================
@@ -175,15 +174,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     preflight.addConsumerCheck(b, p, .{
         .package = "lookout",
         .program = p.path("ci/consumer.zig"),
-        .packages = &.{
-            p.dependency("aegis", .{}),
-            p.dependency("airlock", .{}),
-            reactor_dependency,
-            // The aegis reactor was built with is its own to pin.
-            reactor_dependency.builder.dependency("aegis", .{}),
-            p.dependency("strand", .{}),
-            p.dependency("sweep", .{}),
-        },
     });
 }
 
