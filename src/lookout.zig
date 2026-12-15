@@ -2220,119 +2220,119 @@ fn describeForTest(w: *const Watcher, gpa: Allocator) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// A cancel at every point of an `add`, a `refilter` and a `poll` that
-/// promotes a pending watch and follows a link in it (shakedown's
-/// `everyFault`, cancels only). A cancel that lands is `Canceled` and
-/// leaves the watcher holding what it held; the same call made again
-/// without one does what it would have.
-const CancelSweep = struct {
-    const shakedown = @import("shakedown");
-    const Scenario = enum { add_present, add_pending, refilter, poll_promotes };
-
-    scenario: Scenario,
-    /// The sweep's directory, made once: every run is set up at the same
-    /// paths below it, since a path is part of the calls each run must
-    /// repeat.
-    tmp: std.testing.TmpDir,
-    root: []const u8,
-    here: []u8 = undefined,
-    later: []u8 = undefined,
-    watcher: Watcher = undefined,
-    id: ?WatchId = null,
-    before: []u8 = undefined,
-
-    pub fn setUp(s: *CancelSweep, fio: *shakedown.FaultIo) !void {
-        _ = fio;
-        const gpa = std.testing.allocator;
-        const io = std.testing.io;
-        // What the last run left goes first; the sweep's own cleanup takes
-        // what the last run of all leaves.
-        try s.tmp.dir.deleteTree(io, "run");
-        try s.tmp.dir.createDirPath(io, "run/here/inner");
-        s.here = try Io.Dir.path.join(gpa, &.{ s.root, "run", "here" });
-        errdefer gpa.free(s.here);
-        s.later = try Io.Dir.path.join(gpa, &.{ s.root, "run", "later" });
-        errdefer gpa.free(s.later);
-        s.watcher = try .init(gpa, io, .{ .backend = .poll });
-        errdefer s.watcher.deinit(io);
-        s.id = null;
-        switch (s.scenario) {
-            .add_present, .add_pending => {},
-            .refilter => s.id = try s.watcher.add(io, s.here, .{ .recursive = true }),
-            .poll_promotes => {
-                s.id = try s.watcher.add(io, s.later, .{ .pending = true, .recursive = true, .follow_symlinks = true });
-                try s.tmp.dir.createDirPath(io, "run/later/child");
-                try s.tmp.dir.writeFile(io, .{ .sub_path = "run/later/child/file", .data = "x" });
-                try s.tmp.dir.symLink(io, "../here", "run/later/link", .{ .is_directory = true });
-            },
-        }
-        s.before = try describeForTest(&s.watcher, gpa);
-    }
-
-    pub fn tearDown(s: *CancelSweep) void {
-        const gpa = std.testing.allocator;
-        gpa.free(s.before);
-        s.watcher.deinit(std.testing.io);
-        gpa.free(s.later);
-        gpa.free(s.here);
-    }
-
-    fn operate(s: *CancelSweep, io: Io) !void {
-        switch (s.scenario) {
-            .add_present => _ = try s.watcher.add(io, s.here, .{ .recursive = true }),
-            .add_pending => _ = try s.watcher.add(io, s.later, .{ .pending = true }),
-            .refilter => try s.watcher.refilter(io, s.id.?, .{ .ignore = &.{"*.tmp"} }),
-            .poll_promotes => _ = try s.watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }),
-        }
-    }
-
-    pub fn run(s: *CancelSweep, io: Io) !void {
-        return s.operate(io);
-    }
-
-    pub fn check(s: *CancelSweep, base: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
-        _ = base;
-        _ = injected;
-        const gpa = std.testing.allocator;
-        if (result) |_| {} else |err| {
-            if (err != error.Canceled) return err;
-            const now = try describeForTest(&s.watcher, gpa);
-            defer gpa.free(now);
-            try std.testing.expectEqualStrings(s.before, now);
-            // Made again without a cancel, the call does what it would have.
-            try s.operate(std.testing.io);
-        }
-        if (s.scenario == .poll_promotes) {
-            try std.testing.expectEqual(@as(usize, 0), s.watcher.pending.items.len);
-            try std.testing.expect(s.watcher.followingOf(s.id.?) != null);
-        }
-    }
-};
-
-fn sweepCancels(scenario: CancelSweep.Scenario) !void {
-    const gpa = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
-    defer gpa.free(root);
-    var ctx: CancelSweep = .{ .scenario = scenario, .tmp = tmp, .root = root };
-    var report: CancelSweep.shakedown.EveryFaultReport = .{};
-    defer report.deinit();
-    const result = CancelSweep.shakedown.everyFault(std.testing.allocator, std.testing.io, &ctx, .{
-        .errors = &.{},
-        .short = false,
-        .alloc = false,
-        .cancel = true,
-        .diagnostics = &report,
-    });
-    const done = result catch |err| {
-        if (report.failure) |f| std.log.scoped(.cancel_sweep).err("cancel sweep {t}: {t} at {any}\n{s}\n", .{ scenario, f.err, f.injected, f.trace });
-        return err;
-    };
-    try std.testing.expect(done.runs > 1);
-}
-
 test "a cancel at any point of add, of a pending add, of refilter and of a promoting poll leaves the watcher as it was" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-    inline for (.{ .add_present, .add_pending, .refilter, .poll_promotes }) |scenario| try sweepCancels(scenario);
+    // A cancel at every point of an `add`, a `refilter` and a `poll` that
+    // promotes a pending watch and follows a link in it (shakedown's
+    // `everyFault`, cancels only). A cancel that lands is `Canceled` and
+    // leaves the watcher holding what it held; the same call made again
+    // without one does what it would have.
+    const CancelSweep = struct {
+        const Sweep = @This();
+        const shakedown = @import("shakedown");
+        const Scenario = enum { add_present, add_pending, refilter, poll_promotes };
+
+        scenario: Scenario,
+        /// The sweep's directory, made once: every run is set up at the same
+        /// paths below it, since a path is part of the calls each run must
+        /// repeat.
+        tmp: std.testing.TmpDir,
+        root: []const u8,
+        here: []u8 = undefined,
+        later: []u8 = undefined,
+        watcher: Watcher = undefined,
+        id: ?WatchId = null,
+        before: []u8 = undefined,
+
+        pub fn setUp(s: *Sweep, fio: *shakedown.FaultIo) !void {
+            _ = fio;
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            // What the last run left goes first; the sweep's own cleanup takes
+            // what the last run of all leaves.
+            try s.tmp.dir.deleteTree(io, "run");
+            try s.tmp.dir.createDirPath(io, "run/here/inner");
+            s.here = try Io.Dir.path.join(gpa, &.{ s.root, "run", "here" });
+            errdefer gpa.free(s.here);
+            s.later = try Io.Dir.path.join(gpa, &.{ s.root, "run", "later" });
+            errdefer gpa.free(s.later);
+            s.watcher = try .init(gpa, io, .{ .backend = .poll });
+            errdefer s.watcher.deinit(io);
+            s.id = null;
+            switch (s.scenario) {
+                .add_present, .add_pending => {},
+                .refilter => s.id = try s.watcher.add(io, s.here, .{ .recursive = true }),
+                .poll_promotes => {
+                    s.id = try s.watcher.add(io, s.later, .{ .pending = true, .recursive = true, .follow_symlinks = true });
+                    try s.tmp.dir.createDirPath(io, "run/later/child");
+                    try s.tmp.dir.writeFile(io, .{ .sub_path = "run/later/child/file", .data = "x" });
+                    try s.tmp.dir.symLink(io, "../here", "run/later/link", .{ .is_directory = true });
+                },
+            }
+            s.before = try describeForTest(&s.watcher, gpa);
+        }
+
+        pub fn tearDown(s: *Sweep) void {
+            const gpa = std.testing.allocator;
+            gpa.free(s.before);
+            s.watcher.deinit(std.testing.io);
+            gpa.free(s.later);
+            gpa.free(s.here);
+        }
+
+        fn operate(s: *Sweep, io: Io) !void {
+            switch (s.scenario) {
+                .add_present => _ = try s.watcher.add(io, s.here, .{ .recursive = true }),
+                .add_pending => _ = try s.watcher.add(io, s.later, .{ .pending = true }),
+                .refilter => try s.watcher.refilter(io, s.id.?, .{ .ignore = &.{"*.tmp"} }),
+                .poll_promotes => _ = try s.watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }),
+            }
+        }
+
+        pub fn run(s: *Sweep, io: Io) !void {
+            return s.operate(io);
+        }
+
+        pub fn check(s: *Sweep, base: Io, result: anyerror!void, injected: ?shakedown.Injected) !void {
+            _ = base;
+            _ = injected;
+            const gpa = std.testing.allocator;
+            if (result) |_| {} else |err| {
+                if (err != error.Canceled) return err;
+                const now = try describeForTest(&s.watcher, gpa);
+                defer gpa.free(now);
+                try std.testing.expectEqualStrings(s.before, now);
+                // Made again without a cancel, the call does what it would have.
+                try s.operate(std.testing.io);
+            }
+            if (s.scenario == .poll_promotes) {
+                try std.testing.expectEqual(@as(usize, 0), s.watcher.pending.items.len);
+                try std.testing.expect(s.watcher.followingOf(s.id.?) != null);
+            }
+        }
+
+        fn sweep(scenario: Scenario) !void {
+            const gpa = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+            defer gpa.free(root);
+            var ctx: Sweep = .{ .scenario = scenario, .tmp = tmp, .root = root };
+            var report: shakedown.EveryFaultReport = .{};
+            defer report.deinit();
+            const result = shakedown.everyFault(std.testing.allocator, std.testing.io, &ctx, .{
+                .errors = &.{},
+                .short = false,
+                .alloc = false,
+                .cancel = true,
+                .diagnostics = &report,
+            });
+            const done = result catch |err| {
+                if (report.failure) |f| std.log.scoped(.cancel_sweep).err("cancel sweep {t}: {t} at {any}\n{s}\n", .{ scenario, f.err, f.injected, f.trace });
+                return err;
+            };
+            try std.testing.expect(done.runs > 1);
+        }
+    };
+    inline for (.{ .add_present, .add_pending, .refilter, .poll_promotes }) |scenario| try CancelSweep.sweep(scenario);
 }
