@@ -2,9 +2,11 @@
 //! `lookout.Watcher.poll`, how they wait for what it reports, and the
 //! backends they run against.
 //!
-//! A wait is paced by the system's own deliveries, never by the clock
-//! (`Pace`): a loaded machine delivers late, and a wait on a wall-clock
-//! budget turns its lateness into a red.
+//! A wait is paced by the system's own deliveries (`Pace`): a loaded
+//! machine delivers late, and a wait on a wall-clock budget turns its
+//! lateness into a red. A clock only ends a wait whose deliveries have
+//! stopped, at bounds far past any lateness (`Bounds`): a wait never
+//! holds the run.
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,9 +25,27 @@ const sentinel_prefix = "lookout-pace-";
 /// end a wait on a backend whose watchers share one order (`Pace`).
 const quiet_rounds = 2;
 
-/// A wait for what a watcher reports, paced by deliveries, never by the
-/// clock. What says the watched watcher is past everything the test caused
-/// before the wait began depends on what order its backend promises:
+/// Where a clock ends a wait whose deliveries stopped (`Pace`), in
+/// milliseconds on the monotonic clock: far past any lateness, so a wait
+/// never holds the run and a late one is never failed.
+pub const Bounds = struct {
+    /// How long a control sentinel may take to be reported. A delivery
+    /// comes in milliseconds, and late on a loaded machine by seconds; a
+    /// sentinel not reported for a minute was not delivered to the
+    /// control's own stream (`ControlNotDelivered`).
+    sentinel: i64 = 60_000,
+    /// How long a wait may last in all: a watched watcher never quiet for
+    /// `quiet_rounds` in a row, or a polling scan that never comes back
+    /// empty, ends it (`NeverQuiet`).
+    wait: i64 = 300_000,
+};
+
+/// What a wait that the system stopped pacing fails with (`Pace`).
+pub const Stalled = error{ ControlNotDelivered, NeverQuiet };
+
+/// A wait for what a watcher reports, paced by deliveries. What says the
+/// watched watcher is past everything the test caused before the wait
+/// began depends on what order its backend promises:
 ///
 /// * `inotify`, `kqueue` and Windows notify during the call that made the
 ///   change: the kernel queues the event before that call returns, for
@@ -52,14 +72,20 @@ const quiet_rounds = 2;
 ///   nothing held.
 ///
 /// The loop calls `poll` here, not on the watcher, so the wait sees what is
-/// delivered. No clock gives a wait up. A watcher that delivers nothing at
-/// all holds the test, and the run's watchdog names it.
+/// delivered. A clock ends a wait only where the deliveries stopped: a
+/// sentinel not reported within `Bounds.sentinel` fails it as
+/// `ControlNotDelivered`, and a wait not over within `Bounds.wait` as
+/// `NeverQuiet`, each after saying what the watchers hold.
 pub const Pace = struct {
     watched: *lookout.Watcher,
     how: How,
     /// Set by the round that ends the wait: one more look at the watched
     /// watcher, then `running` says no.
     last: bool = false,
+    /// When the wait began, for `Bounds.wait`.
+    began: Io.Timestamp,
+    /// Where the clock ends this wait; a test of the bounds sets them low.
+    bounds: Bounds = .{},
 
     const How = union(enum) {
         control: Control,
@@ -69,18 +95,22 @@ pub const Pace = struct {
 
     const Control = struct {
         watcher: lookout.Watcher,
+        /// The control's one watch, on `tmp`.
+        watch: lookout.WatchId,
         tmp: std.testing.TmpDir,
         sent: u32 = 0,
         pending: bool = false,
         quiet: u8 = 0,
         /// The watched watcher reported or held something this round.
         busy: bool = false,
+        /// When the sentinel awaited was written, for `Bounds.sentinel`.
+        sent_at: Io.Timestamp = .zero,
     };
 
     /// A wait over every watch `watched` holds.
     pub fn start(watched: *lookout.Watcher) !Pace {
         return switch (watched.backend()) {
-            .poll => .{ .watched = watched, .how = .empty_poll },
+            .poll => .{ .watched = watched, .how = .empty_poll, .began = .now(std.testing.io, .awake) },
             else => startControl(watched),
         };
     }
@@ -101,8 +131,8 @@ pub const Pace = struct {
             .debounce = options.debounce,
         });
         errdefer control.deinit(io);
-        _ = try add(&control, io, root, .{});
-        return .{ .watched = watched, .how = .{ .control = .{ .watcher = control, .tmp = tmp } } };
+        const watch = try add(&control, io, root, .{});
+        return .{ .watched = watched, .how = .{ .control = .{ .watcher = control, .watch = watch, .tmp = tmp } }, .began = .now(io, .awake) };
     }
 
     pub fn end(p: *Pace) void {
@@ -120,6 +150,7 @@ pub const Pace = struct {
     /// the wait began: true until the backend's bound says it is past it.
     pub fn running(p: *Pace) !bool {
         if (p.last) return false;
+        if (p.began.durationTo(.now(std.testing.io, .awake)).toMilliseconds() > p.bounds.wait) return p.stalled(error.NeverQuiet);
         switch (p.how) {
             .control => |*c| try p.controlRound(c),
             .empty_poll => {},
@@ -134,6 +165,7 @@ pub const Pace = struct {
             c.sent += 1;
             try c.tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&buffer, sentinel_prefix ++ "{d}", .{c.sent}), .data = "" });
             c.pending = true;
+            c.sent_at = .now(io, .awake);
         }
         if (p.watched.stats().held != 0) c.busy = true;
         const awaited = try std.mem.print(&buffer, sentinel_prefix ++ "{d}", .{c.sent});
@@ -155,7 +187,24 @@ pub const Pace = struct {
             c.quiet = if (c.busy) 0 else c.quiet + 1;
             c.busy = false;
             if (c.quiet == quiet_rounds) p.last = true;
+        } else if (c.sent_at.durationTo(.now(io, .awake)).toMilliseconds() > p.bounds.sentinel) {
+            return p.stalled(error.ControlNotDelivered);
         }
+    }
+
+    /// Says what stopped the wait and what the watchers hold, and returns
+    /// `err`.
+    fn stalled(p: *Pace, err: Stalled) Stalled {
+        switch (err) {
+            error.ControlNotDelivered => std.debug.print("{t}: the control watcher's sentinel {d} was not reported within {d} ms: the system did not deliver to its stream\n", .{ p.watched.backend(), p.how.control.sent, p.bounds.sentinel }),
+            error.NeverQuiet => std.debug.print("{t}: the wait was not over within {d} ms: the watched watcher was never quiet through {d} rounds in a row\n", .{ p.watched.backend(), p.bounds.wait, quiet_rounds }),
+        }
+        describeWatcher("watched", p.watched);
+        switch (p.how) {
+            .control => |*c| describeWatcher("control", &c.watcher),
+            .empty_poll => {},
+        }
+        return err;
     }
 
     /// `Watcher.poll` on the watched watcher. Valid until the next call, as
@@ -242,6 +291,34 @@ fn describeKqueue(k: anytype) void {
     };
     std.debug.print("kqueue: {d} event(s) unread on the queue, {d} read and not yet handled\n", .{ count, k.delivery_len - k.delivery_at });
     for (unread[0..count]) |event| std.debug.print("  unread: node {d} fflags 0x{x}\n", .{ event.udata, event.fflags });
+}
+
+/// Prints what `w` holds beside a stalled wait (`Pace.stalled`): its counts,
+/// and on FSEvents each stream's state, where whether the system finished
+/// reading its log back (`HistoryDone`) and how far the stream's and the
+/// system's event ids are apart tell a stream fseventsd stopped serving
+/// from one it never started.
+pub fn describeWatcher(label: []const u8, w: *lookout.Watcher) void {
+    const s = w.stats();
+    std.debug.print("{s} watcher ({t}): {d} watch(es), {d} registration(s), {d} held, {d} overflow notice(s)\n", .{ label, w.backend(), s.watches, s.registrations, s.held, s.overflows });
+    if (comptime @hasField(@TypeOf(w.impl), "kqueue")) {
+        if (w.impl == .kqueue) describeKqueue(&w.impl.kqueue);
+    }
+    if (comptime @hasField(@TypeOf(w.impl), "fsevents")) {
+        if (w.impl == .fsevents) {
+            const f = &w.impl.fsevents;
+            const cs = f.core_services;
+            for (f.streams.values()) |stream| {
+                std.debug.print("  stream {s}: history {s}, reported through event {d}, the stream's latest event {d}, the system's {d}\n", .{
+                    stream.root,
+                    if (stream.replayed == null) "still being read back" else "read back",
+                    stream.cursor,
+                    cs.FSEventStreamGetLatestEventId(stream.ref),
+                    cs.FSEventsGetCurrentEventId(),
+                });
+            }
+        }
+    }
 }
 
 /// `found`, or the failure of the wait that looked for it (`missed`).
@@ -344,3 +421,66 @@ pub const backends: []const lookout.Backend = all: {
     const final = list[0..len].*;
     break :all &final;
 };
+
+/// A watcher of `backend` on a directory of its own, for a wait to watch.
+const Watched = struct {
+    watcher: lookout.Watcher,
+    tmp: std.testing.TmpDir,
+
+    fn init(backend: lookout.Backend) !Watched {
+        const io = std.testing.io;
+        const gpa = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = backend });
+        errdefer watcher.deinit(io);
+        _ = try add(&watcher, io, root, .{});
+        return .{ .watcher = watcher, .tmp = tmp };
+    }
+
+    fn deinit(w: *Watched) void {
+        w.watcher.deinit(std.testing.io);
+        w.tmp.cleanup();
+    }
+};
+
+test "a wait whose control sentinel is never reported fails by name at its bound, and does not hold the run" {
+    const io = std.testing.io;
+    for (backends) |backend| {
+        if (backend == .poll) continue;
+        var watched: Watched = try .init(backend);
+        defer watched.deinit();
+        var pace: Pace = try .start(&watched.watcher);
+        defer pace.end();
+        pace.bounds.sentinel = 200;
+        // The control watches nothing now: no sentinel of its is reported.
+        pace.how.control.watcher.remove(io, pace.how.control.watch);
+        const ended = while (pace.running()) |going| {
+            if (!going) break error.TestUnexpectedResult;
+            _ = try pace.poll(io, ms(20));
+        } else |err| err;
+        try std.testing.expectEqual(error.ControlNotDelivered, ended);
+    }
+}
+
+test "a wait whose watched watcher is never quiet fails by name at its bound, and does not hold the run" {
+    const io = std.testing.io;
+    for (backends) |backend| {
+        var watched: Watched = try .init(backend);
+        defer watched.deinit();
+        var pace: Pace = try .start(&watched.watcher);
+        defer pace.end();
+        pace.bounds.wait = 500;
+        var round: u32 = 0;
+        const ended = while (pace.running()) |going| : (round += 1) {
+            if (!going) break error.TestUnexpectedResult;
+            // A change in every round: the watched watcher is never quiet.
+            var name: [16]u8 = undefined;
+            try watched.tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "busy-{d}", .{round}), .data = "" });
+            _ = try pace.poll(io, ms(20));
+        } else |err| err;
+        try std.testing.expectEqual(error.NeverQuiet, ended);
+    }
+}

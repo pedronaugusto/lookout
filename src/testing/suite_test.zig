@@ -979,8 +979,11 @@ test "writes after refilter are reported while a writer runs through the change"
                 writer.phase.store(true, .release);
                 thread.join();
             }
-            while (writer.progress.load(.acquire) == 0 and !writer.failed.load(.acquire))
+            const began: std.Io.Timestamp = .now(io, .awake);
+            while (writer.progress.load(.acquire) == 0 and !writer.failed.load(.acquire)) {
+                if (began.durationTo(.now(io, .awake)).toMilliseconds() > (wait.Bounds{}).wait) return error.WriterNeverWrote;
                 try io.sleep(.fromMilliseconds(1), .awake);
+            }
             try std.testing.expect(!writer.failed.load(.acquire));
             try f.watcher.refilter(f.io, id, .{ .ignore = &.{"skip"} });
             writer.phase.store(true, .release);
@@ -3157,9 +3160,15 @@ test "a polling task is stopped by a flag and a wake on every backend" {
             error.ConcurrencyUnavailable => return error.SkipZigTest,
         };
         // Readiness, rather than a sleep, puts stopping and wake after the
-        // task has entered its poll loop; a task that never starts holds the
-        // test, and the run's watchdog names it.
+        // task has entered its poll loop; a task that never starts fails the
+        // test by name at the bound a wait has (`wait.Bounds`).
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
         while (!task.entered.load(.acquire)) {
+            if (began.durationTo(.now(std.testing.io, .awake)).toMilliseconds() > (wait.Bounds{}).wait) {
+                // A task that never started is taken back unstarted.
+                future.cancel(std.testing.io) catch {};
+                return error.TaskNeverEntered;
+            }
             try std.testing.io.sleep(.fromMilliseconds(1), .awake);
         }
         task.stopping.store(true, .release);
@@ -3374,8 +3383,9 @@ test "what changed while nothing was watching is reported on resuming" {
     try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "one" });
     try tmp.dir.writeFile(io, .{ .sub_path = "gone.txt", .data = "one" });
 
-    var token: []u8 = undefined;
-    defer gpa.free(token);
+    // Set once the watcher gave one: a failure before then frees nothing.
+    var token: ?[]u8 = null;
+    defer if (token) |t| gpa.free(t);
     {
         var watcher: Watcher = try .init(gpa, std.testing.io, .{});
         defer watcher.deinit(io);
@@ -3393,7 +3403,7 @@ test "what changed while nothing was watching is reported on resuming" {
     try tmp.dir.writeFile(io, .{ .sub_path = "kept.txt", .data = "one and two" });
     try tmp.dir.deleteFile(io, "gone.txt");
 
-    var checkpoint = try lookout.Checkpoint.parse(gpa, token);
+    var checkpoint = try lookout.Checkpoint.parse(gpa, token.?);
     defer checkpoint.deinit();
     var watcher: Watcher = try .init(gpa, std.testing.io, .{ .checkpoint = checkpoint });
     defer watcher.deinit(io);
@@ -3474,8 +3484,9 @@ test "resuming retains a debounced change that poll has not handed out" {
     defer gpa.free(root);
     const wanted = try std.Io.Dir.path.join(gpa, &.{ root, "held.txt" });
     defer gpa.free(wanted);
-    var saved: lookout.Checkpoint = undefined;
-    defer saved.deinit();
+    // Set once the watcher gave one: a failure before then releases nothing.
+    var saved: ?lookout.Checkpoint = null;
+    defer if (saved) |*s| s.deinit();
     {
         var watcher = try Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .debounce = .fromMilliseconds(200), .latency = .fromMilliseconds(0) });
         defer watcher.deinit(io);
@@ -3493,7 +3504,7 @@ test "resuming retains a debounced change that poll has not handed out" {
         try seeded(&watcher, io);
         saved = (try watcher.checkpoint(gpa)).?;
     }
-    var resumed = try Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = saved, .latency = .fromMilliseconds(0) });
+    var resumed = try Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = saved.?, .latency = .fromMilliseconds(0) });
     defer resumed.deinit(io);
     _ = try wait.add(&resumed, io, root, .{});
     var saw = false;
@@ -3504,7 +3515,7 @@ test "resuming retains a debounced change that poll has not handed out" {
             if (std.mem.eql(u8, event.path, wanted)) saw = true;
         }
     }
-    if (!saw) std.debug.print("resume skipped unhanded path={s} checkpoint={any}\n", .{ wanted, saved.state.value });
+    if (!saw) std.debug.print("resume skipped unhanded path={s} checkpoint={any}\n", .{ wanted, saved.?.state.value });
     try std.testing.expect(saw);
 }
 

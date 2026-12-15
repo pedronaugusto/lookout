@@ -723,6 +723,8 @@ const Held = struct {
         defer seen.deinit(gpa);
 
         try dir.writeFile(io, .{ .sub_path = sentinel, .data = "" });
+        const began: std.Io.Timestamp = .now(io, .awake);
+        const bound = (wait.Bounds{}).sentinel;
         while (true) {
             const copy = try watcher.impl.fsevents.copyHeld(gpa);
             defer gpa.free(copy.bytes);
@@ -752,6 +754,13 @@ const Held = struct {
             if (past) {
                 std.debug.print("fsevents: {d}/{d} delivered before the file written after them, and no loss reported\n", .{ held.created, burst });
                 return error.TestBurstNotDelivered;
+            }
+            // The sentinel's stream stopped: the wait ends at the bound a
+            // control sentinel has (`wait.Bounds`), saying what it holds.
+            if (began.durationTo(.now(io, .awake)).toMilliseconds() > bound) {
+                std.debug.print("fsevents: the file written after the burst was not reported within {d} ms; {d}/{d} delivered\n", .{ bound, held.created, burst });
+                wait.describeWatcher("watched", watcher);
+                return error.SentinelNotDelivered;
             }
             try std.Io.sleep(io, .fromMilliseconds(20), .awake);
         }

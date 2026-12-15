@@ -15,6 +15,7 @@ test {
     _ = @import("Baseline_test.zig");
     _ = @import("ChangeLog.zig");
     _ = @import("testing/clock_test.zig");
+    _ = @import("testing/timeout.zig");
     _ = @import("Checkpoint/History.zig");
     if (comptime lookout.supported(.kqueue)) _ = @import("backend/Kqueue.zig");
     _ = @import("backend/windows/records.zig");
