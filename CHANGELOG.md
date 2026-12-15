@@ -34,6 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig.
 - Pins aegis 0.5.0, airlock 0.8.0, sweep 0.4.2 (the ignore stack's out-of-memory fix), reactor 1482daf and strand 4506032; development on shakedown 1f0ff62 and preflight fab26f2, each on aegis 0.5.0, and the workflow generated for that preflight's ci, release and nightly tiers.
 
 - lookout's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.

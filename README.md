@@ -9,7 +9,7 @@ and directory where supported; sweep parses and composes normalized filters.
 
 ## Install
 
-Requires Zig 0.17.0. Fetch with `zig fetch --save
+Requires Zig 0.17.1. Fetch with `zig fetch --save
 git+https://github.com/pedronaugusto/lookout`, then obtain the `lookout` module through
 `b.dependency` and add it to your executable's imports. Forward your target and optimize
 settings.
@@ -236,7 +236,7 @@ without CoreServices makes `Watcher.init` return `error.BackendUnavailable`.
 
 ## Built with
 
-- [Zig](https://ziglang.org) 0.17.0 and its standard library. On Apple targets the
+- [Zig](https://ziglang.org) 0.17.1 and its standard library. On Apple targets the
   module links libc and opens CoreServices at run time; nothing else is linked
   anywhere.
 - [aegis](https://github.com/pedronaugusto/aegis) supplies the watch and revision
