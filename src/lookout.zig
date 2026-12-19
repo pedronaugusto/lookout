@@ -2006,6 +2006,7 @@ test "auto chooses polling per network or FUSE watch and explicit backends retai
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
+    const wait = @import("testing/timeout.zig");
     const Fake = struct {
         fn read(_: Allocator, _: Io, subject: []const u8) Filesystem {
             if (std.mem.endsWith(u8, subject, "remote")) return .network;
@@ -2037,15 +2038,19 @@ test "auto chooses polling per network or FUSE watch and explicit backends retai
         try w.refilter(io, ids[1], .{ .ignore = &.{"*.tmp"} });
         try tmp.dir.writeFile(io, .{ .sub_path = "remote/kept", .data = "one" });
         try tmp.dir.writeFile(io, .{ .sub_path = "remote/excluded.tmp", .data = "one" });
+        // Paced by the backend's own bound, not a clock: on the default
+        // backend the remote watch is FSEvents, late by seconds on a loaded
+        // machine.
         var found = false;
-        const deadline = timing.within(5_000).toDeadline(io);
-        while (!found and !timing.expired(io, deadline)) {
-            for (try w.poll(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } })) |event| {
+        var pace: wait.Pace = try .start(&w);
+        defer pace.end();
+        while (try pace.running() and !found) {
+            for (try pace.poll(io, wait.ms(100))) |event| {
                 try testing.expect(!std.mem.endsWith(u8, event.path, "excluded.tmp"));
                 if (event.id == ids[1] and std.mem.endsWith(u8, event.path, "kept")) found = true;
             }
         }
-        try testing.expect(found);
+        try wait.seen(&w, found);
         w.remove(io, ids[1]);
         try testing.expect(w.capabilities(ids[1]) == null);
         try tmp.dir.deleteFile(io, "remote/kept");
@@ -2094,6 +2099,7 @@ test "a followed link the watcher has no id left for is a hole in the watch" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
+    const wait = @import("testing/timeout.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "watched");
@@ -2112,14 +2118,16 @@ test "a followed link the watcher has no id left for is a hole in the watch" {
     // One id is left, and the watch itself takes it.
     w.ids = .init(std.math.maxInt(u32) - 1);
     const id = try w.add(io, watched, .{ .recursive = true, .follow_symlinks = true });
+    // Paced by the polling backend's bound, its scan, not a clock.
     var told = false;
-    const deadline = timing.within(5_000).toDeadline(io);
-    while (!told and !timing.expired(io, deadline)) {
-        for (try w.poll(io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } })) |event| {
+    var pace: wait.Pace = try .start(&w);
+    defer pace.end();
+    while (try pace.running() and !told) {
+        for (try pace.poll(io, wait.ms(50))) |event| {
             if (event.id == id and event.kind == .unwatched and std.mem.eql(u8, event.path, link)) told = true;
         }
     }
-    try testing.expect(told);
+    try wait.seen(&w, told);
 }
 
 test "pending watches recheck filesystem facts when they move to their root" {
