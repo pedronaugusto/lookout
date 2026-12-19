@@ -98,7 +98,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) ParseError!strand.json.P
     Sha256.hash(bytes[header_size..], &digest, .{});
     if (!std.mem.eql(u8, &digest, bytes[digest_at..header_size])) return error.InvalidBaseline;
     // A baseline is bounded by its file: every name in it is spelled there.
-    var parsed = strand.json.parseOwned(State, gpa, bytes[header_size..], .{ .limits = .sized(bytes.len) }) catch |err| return switch (err) {
+    var parsed = strand.json.parseOwned(State, gpa, bytes[header_size..], .{}, .{ .limits = .sized(bytes.len) }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidBaseline,
     };
