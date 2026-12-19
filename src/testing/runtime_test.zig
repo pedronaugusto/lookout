@@ -8,6 +8,7 @@
 //! none of it went to the fallback.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const reactor = @import("reactor");
 const lookout = @import("../lookout.zig");
 const timeout = @import("timeout.zig");
@@ -129,7 +130,7 @@ test "a poll parked on a runtime is fed by a change made on another thread" {
         try timeout.seen(&f.watcher, seen);
         if (writer.failed) |err| return err;
         // Every wait was the runtime's own.
-        try std.testing.expectEqual(before, reactor.fallbacks());
+        try expect.equal(before, reactor.fallbacks());
     }
 }
 
@@ -147,8 +148,8 @@ test "a poll parked on a runtime is canceled while it waits" {
         const before = reactor.fallbacks();
         var future = try io.concurrent(pollOnce, .{ io, &f.watcher });
         try io.sleep(.fromMilliseconds(30), .awake);
-        try std.testing.expectError(error.Canceled, future.cancel(io));
-        try std.testing.expectEqual(before, reactor.fallbacks());
+        try expect.failure(error.Canceled, future.cancel(io));
+        try expect.equal(before, reactor.fallbacks());
 
         // Nothing was lost to it: the watcher goes on.
         try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "after.txt", .data = "x" });
@@ -182,7 +183,7 @@ test "a poll parked on a runtime is woken from another thread" {
         const before = reactor.fallbacks();
         const thread = try std.Thread.spawn(.{}, Waker.run, .{&f.watcher});
         defer thread.join();
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(io, .none)).len);
-        try std.testing.expectEqual(before, reactor.fallbacks());
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(io, .none)).len);
+        try expect.equal(before, reactor.fallbacks());
     }
 }

@@ -273,6 +273,7 @@ pub const Pairing = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 /// A file system and a scope, answered from a list.
 const Fake = struct {
@@ -303,12 +304,12 @@ test "a buffer of two records" {
 
     var it = iterate(buffer[0..len]);
     const first = (try it.next()).?;
-    try testing.expectEqual(@as(u64, 9), first.event);
+    try expect.equal(@as(u64, 9), first.event);
     try testing.expectEqualStrings("/a/one", first.path);
-    try testing.expectEqual(Target.file, first.target());
+    try expect.equal(Target.file, first.target());
     const second = (try it.next()).?;
-    try testing.expectEqual(Target.directory, second.target());
-    try testing.expectEqual(@as(?Record, null), try it.next());
+    try expect.equal(Target.directory, second.target());
+    try expect.equal(@as(?Record, null), try it.next());
 }
 
 test "a path that runs past the end of the buffer is a named error" {
@@ -316,7 +317,7 @@ test "a path that runs past the end of the buffer is a named error" {
     const len = encode(&buffer, .fromRaw(1), 0, 0, "/a/one");
 
     var it = iterate(buffer[0 .. len - 2]);
-    try testing.expectError(error.TruncatedRecord, it.next());
+    try expect.failure(error.TruncatedRecord, it.next());
 }
 
 test "the halves of a rename are the two that disagree about existing" {
@@ -341,7 +342,7 @@ test "a half waits for the delivery that brings its partner" {
     var pairing: Pairing = .{};
 
     var old: [6]u8 = "/a/old".*;
-    try testing.expectEqual(@as(?Half, null), pairing.carry(.{
+    try expect.equal(@as(?Half, null), pairing.carry(.{
         .id = .fromRaw(1),
         .path = &old,
         .flags = flag.item_renamed,
@@ -351,10 +352,10 @@ test "a half waits for the delivery that brings its partner" {
     const records: []const Record = &.{made(1, flag.item_renamed, "/a/new")};
     var used = [_]bool{false};
     const taken = (try pairing.take(records, &used, fake)).?;
-    try testing.expectEqual(@as(?usize, 0), taken.partner);
+    try expect.equal(@as(?usize, 0), taken.partner);
     try testing.expect(used[0]);
-    try testing.expectEqual(@as(?Half, null), pairing.held);
-    try testing.expectEqual(@as(?Pairing.Taken, null), try pairing.take(records, &used, fake));
+    try expect.equal(@as(?Half, null), pairing.held);
+    try expect.equal(@as(?Pairing.Taken, null), try pairing.take(records, &used, fake));
 }
 
 test "a cancel while looking for a held half's partner leaves it held" {
@@ -364,10 +365,10 @@ test "a cancel while looking for a held half's partner leaves it held" {
 
     const records: []const Record = &.{made(1, flag.item_renamed, "/a/new")};
     var used = [_]bool{false};
-    try testing.expectError(error.Canceled, pairing.take(records, &used, Fake{ .present = &.{"/a/new"}, .canceled = true }));
+    try expect.failure(error.Canceled, pairing.take(records, &used, Fake{ .present = &.{"/a/new"}, .canceled = true }));
     try testing.expectEqualStrings("/a/old", pairing.held.?.path);
     try testing.expect(!used[0]);
-    try testing.expectError(error.Canceled, pairs(made(1, flag.item_renamed, "/a/old"), records[0], Fake{ .present = &.{}, .canceled = true }));
+    try expect.failure(error.Canceled, pairs(made(1, flag.item_renamed, "/a/old"), records[0], Fake{ .present = &.{}, .canceled = true }));
 }
 
 test "a half whose partner never comes is given back alone" {
@@ -380,7 +381,7 @@ test "a half whose partner never comes is given back alone" {
     const records: []const Record = &.{made(1, flag.item_modified, "/a/other")};
     var used = [_]bool{false};
     const taken = (try pairing.take(records, &used, fake)).?;
-    try testing.expectEqual(@as(?usize, null), taken.partner);
+    try expect.equal(@as(?usize, null), taken.partner);
     try testing.expectEqualStrings("/a/old", taken.half.path);
 }
 
@@ -396,10 +397,10 @@ test "volume-relative records retain their absolute namespace and event identity
         var it = iterate(bytes[0..len]);
         const record = (try it.next()).?;
         try std.testing.expectEqualStrings(case.absolute, record.path);
-        try std.testing.expectEqual(id, record.id);
-        try std.testing.expectEqual(@as(u64, 42), record.event);
-        try std.testing.expectEqual(flag.item_modified, record.flags);
-        try std.testing.expectEqual(@as(?Record, null), try it.next());
+        try expect.equal(id, record.id);
+        try expect.equal(@as(u64, 42), record.event);
+        try expect.equal(flag.item_modified, record.flags);
+        try expect.equal(@as(?Record, null), try it.next());
     }
 }
 

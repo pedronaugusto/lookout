@@ -11,6 +11,7 @@
 //! allocator is not used from a thread that merely drops a checkpoint while
 //! the watcher runs.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const path = @import("../path.zig");
 const WatchId = @import("../types.zig").WatchId;
@@ -342,7 +343,7 @@ test "path revisions survive removal, recreation and owner release" {
             try std.testing.expectEqualStrings(root, name);
             found += 1;
         }
-        try std.testing.expectEqual(count, found);
+        try expect.equal(count, found);
     }
 }
 
@@ -357,15 +358,15 @@ test "releasing the oldest revision compacts obsolete paths" {
     h.remove(node);
     const after = try h.snapshot(gpa, .fromRaw(1), root);
     defer after.release();
-    try std.testing.expectEqual(@as(usize, 1), tombstones(h));
+    try expect.equal(@as(usize, 1), tombstones(h));
     before.release();
     // Released on whatever thread held it, the tombstone is freed by the
     // next change the watcher's thread makes, and never by the release.
-    try std.testing.expectEqual(@as(usize, 1), tombstones(h));
+    try expect.equal(@as(usize, 1), tombstones(h));
     const later = try h.prepare(.fromRaw(1), root);
     h.publish(later);
-    try std.testing.expectEqual(@as(usize, 0), tombstones(h));
-    try std.testing.expectEqual(later, firstNode(h).?);
+    try expect.equal(@as(usize, 0), tombstones(h));
+    try expect.equal(later, firstNode(h).?);
     h.remove(later);
 }
 
@@ -399,7 +400,7 @@ test "a lease read on another thread while the watcher changes the history" {
     for (nodes[0..32]) |node| h.remove(node);
     for (0..32) |_| h.publish(try h.prepare(.fromRaw(1), root));
     reader.join();
-    try std.testing.expectEqual(@as(usize, nodes.len), seen);
+    try expect.equal(@as(usize, nodes.len), seen);
     for (nodes[32..]) |node| h.remove(node);
     var node = firstNode(h);
     while (node) |n| {

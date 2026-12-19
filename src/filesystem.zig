@@ -1,5 +1,6 @@
 //! The filesystem fact behind automatic per-watch backend selection.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const aegis = @import("aegis");
 const stamp = @import("stamp.zig");
@@ -257,15 +258,15 @@ extern "kernel32" fn GetVolumePathNameW([*:0]const u16, [*]u16, u32) callconv(.w
 extern "kernel32" fn GetDriveTypeW([*:0]const u16) callconv(.winapi) u32;
 
 test "filesystem types select network and FUSE without misclassifying tmpfs" {
-    try std.testing.expectEqual(Kind.fuse, linuxType(0x65735546));
-    try std.testing.expectEqual(Kind.network, linuxType(0x6969));
-    try std.testing.expectEqual(Kind.network, linuxType(0xff534d42));
-    try std.testing.expectEqual(Kind.local, linuxType(0x01021994)); // tmpfs
-    try std.testing.expectEqual(Kind.local, named("apfs", true));
-    try std.testing.expectEqual(Kind.network, named("nfs", false));
-    try std.testing.expectEqual(Kind.fuse, named("osxfuse", true));
+    try expect.equal(Kind.fuse, linuxType(0x65735546));
+    try expect.equal(Kind.network, linuxType(0x6969));
+    try expect.equal(Kind.network, linuxType(0xff534d42));
+    try expect.equal(Kind.local, linuxType(0x01021994)); // tmpfs
+    try expect.equal(Kind.local, named("apfs", true));
+    try expect.equal(Kind.network, named("nfs", false));
+    try expect.equal(Kind.fuse, named("osxfuse", true));
     // FreeBSD's 9p client marks its mounts local.
-    try std.testing.expectEqual(Kind.network, named("p9fs", true));
+    try expect.equal(Kind.network, named("p9fs", true));
 }
 
 test "a real scratch filesystem is local on each supported host" {
@@ -275,11 +276,11 @@ test "a real scratch filesystem is local on each supported host" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
     defer gpa.free(root);
-    try std.testing.expectEqual(Kind.local, read(gpa, std.testing.io, root));
+    try expect.equal(Kind.local, read(gpa, std.testing.io, root));
 }
 
 test "procfs is local while the legacy network filesystem types require polling" {
-    try std.testing.expectEqual(Kind.local, linuxType(0x9fa0));
-    try std.testing.expectEqual(Kind.network, linuxType(0x564c));
-    try std.testing.expectEqual(Kind.network, linuxType(0x6B414653));
+    try expect.equal(Kind.local, linuxType(0x9fa0));
+    try expect.equal(Kind.network, linuxType(0x564c));
+    try expect.equal(Kind.network, linuxType(0x6B414653));
 }

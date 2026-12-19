@@ -384,6 +384,7 @@ const Bulk = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a walk visits every entry it is let into, and nothing below one it is not" {
     const gpa = testing.allocator;
@@ -449,12 +450,12 @@ test "a walk of an empty or unreadable tree visits nothing and does not fail" {
     };
     var count: Count = .{};
     try tree(*Count, Count.visit, gpa, io, root, &count);
-    try testing.expectEqual(@as(usize, 0), count.seen);
+    try expect.equal(@as(usize, 0), count.seen);
 
     const absent = try std.Io.Dir.path.join(gpa, &.{ root, "not-there" });
     defer gpa.free(absent);
     try tree(*Count, Count.visit, gpa, io, absent, &count);
-    try testing.expectEqual(@as(usize, 0), count.seen);
+    try expect.equal(@as(usize, 0), count.seen);
 }
 
 test "a walk fails with its visitor's own errors, as they are, never anyerror" {
@@ -475,7 +476,7 @@ test "a walk fails with its visitor's own errors, as they are, never anyerror" {
         if (std.mem.eql(u8, name, "Stopped")) break true;
     } else false;
     try testing.expect(named);
-    try testing.expectError(error.Stopped, tree(void, Stopping.visit, gpa, io, root, {}));
+    try expect.failure(error.Stopped, tree(void, Stopping.visit, gpa, io, root, {}));
 }
 
 test "a walk with metadata reads what lstat reads, across listing batches" {
@@ -502,15 +503,15 @@ test "a walk with metadata reads what lstat reads, across listing batches" {
         fn visit(c: *Self, entry: Entry) !Step {
             c.seen += 1;
             const stat = try Io.Dir.cwd().statFile(testing.io, entry.path, .{ .follow_symlinks = false });
-            try testing.expectEqual(stat.kind, entry.kind);
-            try testing.expectEqual(Meta.of(stat), entry.meta.?);
+            try expect.equal(stat.kind, entry.kind);
+            try expect.equal(Meta.of(stat), entry.meta.?);
             return .into;
         }
     };
     var check: Check = .{};
     try treeWithMeta(*Check, Check.visit, gpa, io, root, &check);
     const links: usize = if (builtin.target.os.tag == .windows) 0 else 1;
-    try testing.expectEqual(300 + 2 + links, check.seen);
+    try expect.equal(300 + 2 + links, check.seen);
 }
 
 test "a failed walk frontier allocation releases its root" {
@@ -520,8 +521,8 @@ test "a failed walk frontier allocation releases its root" {
         }
     };
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
-    try testing.expectError(error.OutOfMemory, tree(void, Visitor.visit, failing.allocator(), testing.io, "/unused", {}));
-    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try expect.failure(error.OutOfMemory, tree(void, Visitor.visit, failing.allocator(), testing.io, "/unused", {}));
+    try expect.equal(failing.allocated_bytes, failing.freed_bytes);
 }
 
 test "a walker lists one directory a step, and says what it has yet to reach" {
@@ -551,14 +552,14 @@ test "a walker lists one directory a step, and says what it has yet to reach" {
     try testing.expect(walker.ahead(in_a));
     try testing.expect(!walker.ahead(root));
     try testing.expect(try walker.step(*Count, false, Count.visit, gpa, io, &count));
-    try testing.expectEqual(@as(usize, 1), count.seen);
+    try expect.equal(@as(usize, 1), count.seen);
     // The root is listed and `a` is not: what is in `a` is ahead.
     try testing.expect(walker.ahead(in_a));
     try testing.expect(try walker.step(*Count, false, Count.visit, gpa, io, &count));
     try testing.expect(!walker.ahead(in_a));
     try testing.expect(walker.ahead(in_b));
     try testing.expect(!try walker.step(*Count, false, Count.visit, gpa, io, &count));
-    try testing.expectEqual(@as(usize, 3), count.seen);
+    try expect.equal(@as(usize, 3), count.seen);
     try testing.expect(walker.done());
     try testing.expect(!walker.ahead(in_b));
 }
@@ -585,15 +586,15 @@ test "a directory not ours to read is skipped; a cancel, or a listing that fails
     var count: Count = .{};
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 2 } }, .fault = .{ .fail = error.AccessDenied } }});
     try tree(*Count, Count.visit, gpa, io, root, &count);
-    try testing.expectEqual(@as(usize, 1), count.seen);
+    try expect.equal(@as(usize, 1), count.seen);
     // Before, a cancel there was a walk that ended early and said nothing.
     count = .{};
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 2 } }, .fault = .{ .fail = error.Canceled } }});
-    try testing.expectError(error.Canceled, tree(*Count, Count.visit, gpa, io, root, &count));
+    try expect.failure(error.Canceled, tree(*Count, Count.visit, gpa, io, root, &count));
     count = .{};
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirRead, .n = 1 } }, .fault = .{ .fail = error.Canceled } }});
-    try testing.expectError(error.Canceled, tree(*Count, Count.visit, gpa, io, root, &count));
-    try testing.expectEqual(@as(usize, 0), count.seen);
+    try expect.failure(error.Canceled, tree(*Count, Count.visit, gpa, io, root, &count));
+    try expect.equal(@as(usize, 0), count.seen);
 }
 
 test "a walker follows a rename of what it has yet to list, and drops what the rename replaced" {
@@ -605,9 +606,9 @@ test "a walker follows a rename of what it has yet to list, and drops what the r
     try walker.add(gpa, "/w/ab");
     try walker.add(gpa, "/w/z/old");
     try walker.add(gpa, "/w/a");
-    try testing.expectEqual(@as(usize, 5), walker.frontier.items.len);
+    try expect.equal(@as(usize, 5), walker.frontier.items.len);
     try walker.rename(gpa, "/w/a", "/w/z");
-    try testing.expectEqual(@as(usize, 4), walker.frontier.items.len);
+    try expect.equal(@as(usize, 4), walker.frontier.items.len);
     try testing.expectEqualStrings("/w/z", walker.frontier.items[1]);
     try testing.expectEqualStrings("/w/z/b", walker.frontier.items[2]);
     // A sibling whose name only starts the same is not moved.

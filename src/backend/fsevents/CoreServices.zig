@@ -9,6 +9,7 @@
 //! lookout linked the framework.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const aegis = @import("aegis");
 
@@ -137,13 +138,13 @@ fn open(framework: []const u8, table: *CoreServices) error{BackendUnavailable}!v
 
 test "every symbol resolves from the system framework" {
     const table = try load(std.testing.io);
-    try std.testing.expectEqual(table, try load(std.testing.io));
+    try expect.equal(table, try load(std.testing.io));
     try std.testing.expect(table.FSEventsGetCurrentEventId() > 0);
 }
 
 test "a missing framework or symbol is an error, not a crash" {
     var table: CoreServices = undefined;
-    try std.testing.expectError(error.BackendUnavailable, open("/System/Library/Frameworks/Missing.framework/Missing", &table));
+    try expect.failure(error.BackendUnavailable, open("/System/Library/Frameworks/Missing.framework/Missing", &table));
     // CoreFoundation is there, and FSEvents is not in it.
-    try std.testing.expectError(error.BackendUnavailable, open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", &table));
+    try expect.failure(error.BackendUnavailable, open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", &table));
 }

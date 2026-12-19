@@ -11,6 +11,7 @@ const wait = @import("timeout.zig");
 const ms = wait.ms;
 const Watcher = lookout.Watcher;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 /// Polls until the system is past what was caused before, and says whether
 /// an event named `expected` among what was reported.
@@ -85,7 +86,7 @@ test "a .gitignore added, changed and removed under a live watch admits and drop
         try wait.drain(&watcher, io);
         try expectWrite(&watcher, io, tmp.dir, root, "removed", "build/d.txt", true);
         try expectWrite(&watcher, io, tmp.dir, root, "removed", "kept/d.txt", true);
-        try testing.expectEqual(@as(usize, 0), watcher.unreadIgnoreFiles(id).len);
+        try expect.equal(@as(usize, 0), watcher.unreadIgnoreFiles(id).len);
     }
 }
 
@@ -127,7 +128,7 @@ test "an unreadable ignore file is listed, not silently skipped" {
         const listed = watcher.unreadIgnoreFiles(id);
         const expected = try std.Io.Dir.path.join(gpa, &.{ root, ".gitignore" });
         defer gpa.free(expected);
-        try testing.expectEqual(@as(usize, 1), listed.len);
+        try expect.equal(@as(usize, 1), listed.len);
         try testing.expectEqualStrings(expected, listed[0]);
     }
 }

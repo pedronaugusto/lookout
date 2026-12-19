@@ -9,6 +9,7 @@
 //! holds the run.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const lookout = @import("../lookout.zig");
 
@@ -461,7 +462,7 @@ test "a wait whose control sentinel is never reported fails by name at its bound
             if (!going) break error.TestUnexpectedResult;
             _ = try pace.poll(io, ms(20));
         } else |err| err;
-        try std.testing.expectEqual(error.ControlNotDelivered, ended);
+        try expect.equal(error.ControlNotDelivered, ended);
     }
 }
 
@@ -481,6 +482,6 @@ test "a wait whose watched watcher is never quiet fails by name at its bound, an
             try watched.tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "busy-{d}", .{round}), .data = "" });
             _ = try pace.poll(io, ms(20));
         } else |err| err;
-        try std.testing.expectEqual(error.NeverQuiet, ended);
+        try expect.equal(error.NeverQuiet, ended);
     }
 }

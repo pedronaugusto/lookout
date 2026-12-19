@@ -8,6 +8,7 @@
 //! the same assertions on the same machine.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const wait = @import("timeout.zig");
 const builtin = @import("builtin");
 const lookout = @import("../lookout.zig");
@@ -174,7 +175,7 @@ const Fixture = struct {
     fn expectQuiet(f: *Fixture) !void {
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) try std.testing.expectEqual(@as(usize, 0), (try pace.poll(f.io, ms(200))).len);
+        while (try pace.running()) try expect.equal(@as(usize, 0), (try pace.poll(f.io, ms(200))).len);
     }
 };
 
@@ -518,7 +519,7 @@ test "settling holds a modification back until the writing stops" {
     defer f.deinit();
     try f.write("a.txt", "one");
     const id = try wait.add(&f.watcher, f.io, f.root, .{});
-    try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
 
     const wanted = try f.path("a.txt");
     defer std.testing.allocator.free(wanted);
@@ -530,27 +531,27 @@ test "settling holds a modification back until the writing stops" {
     for (chunks, 0..) |chunk, i| {
         at(&clock, first_write + @as(i64, @intCast(i)) * 200);
         try f.write("a.txt", chunk);
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
         clock.advance(.fromMilliseconds(199));
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
     }
 
     const last_write = first_write + @as(i64, chunks.len - 1) * 200;
     at(&clock, last_write + 399);
-    try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
     at(&clock, last_write + 400);
     const events = try f.watcher.poll(f.io, ms(0));
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(id, events[0].id);
-    try std.testing.expectEqual(Kind.modified, events[0].kind);
-    try std.testing.expectEqual(lookout.Target.file, events[0].target);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(id, events[0].id);
+    try expect.equal(Kind.modified, events[0].kind);
+    try expect.equal(lookout.Target.file, events[0].target);
     try std.testing.expectEqualStrings(wanted, events[0].path);
-    try std.testing.expectEqual(@as(i96, first_write) * std.time.ns_per_ms, events[0].time.nanoseconds);
+    try expect.equal(@as(i96, first_write) * std.time.ns_per_ms, events[0].time.nanoseconds);
 
     // The deadline hands the change out once, including in later windows.
-    try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
     clock.advance(.fromMilliseconds(400));
-    try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
 }
 
 test "a watch on a single file reports writes to it" {
@@ -588,7 +589,7 @@ test "removing a directly watched file reports a file target" {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id != id or event.kind != .removed or
                     !std.mem.eql(u8, event.path, target)) continue;
-                try std.testing.expectEqual(lookout.Target.file, event.target);
+                try expect.equal(lookout.Target.file, event.target);
                 found = true;
             }
         }
@@ -654,7 +655,7 @@ test "a burst of writes on one path is one event" {
             }
             if (seen != 0) break;
         }
-        try std.testing.expectEqual(@as(usize, 1), seen);
+        try expect.equal(@as(usize, 1), seen);
     }
 }
 
@@ -801,11 +802,11 @@ test "refilter changes a live watch's admitted paths and registrations" {
         try f.settle();
         const before = f.watcher.stats().registrations;
         try f.watcher.refilter(f.io, id, .{ .ignore = &.{"old"} });
-        try std.testing.expectEqual(before, f.watcher.stats().registrations);
+        try expect.equal(before, f.watcher.stats().registrations);
         const infos = try f.watcher.watches(gpa);
         defer gpa.free(infos);
-        try std.testing.expectEqual(@as(usize, 1), infos.len);
-        try std.testing.expectEqual(id, infos[0].id);
+        try expect.equal(@as(usize, 1), infos.len);
+        try expect.equal(id, infos[0].id);
         try std.testing.expect(infos[0].recursive);
 
         const excluded = try f.path("old/deep/excluded.txt");
@@ -826,7 +827,7 @@ test "refilter changes a live watch's admitted paths and registrations" {
             if (saw) break;
         }
         try std.testing.expect(saw);
-        try std.testing.expectError(error.UnknownWatch, f.watcher.refilter(f.io, .fromRaw(0xffffffff), .none));
+        try expect.failure(error.UnknownWatch, f.watcher.refilter(f.io, .fromRaw(0xffffffff), .none));
     }
 }
 
@@ -1233,7 +1234,7 @@ test "an ignored subtree costs nothing where lookout does the recursion" {
         if (lookout.prunesIgnored(backend)) {
             try std.testing.expect(filtered.stats().registrations < plain.stats().registrations);
         } else {
-            try std.testing.expectEqual(
+            try expect.equal(
                 plain.stats().registrations,
                 filtered.stats().registrations,
             );
@@ -1287,7 +1288,7 @@ test "a tree the filter ignores gets no registration however it grows" {
         // trees -- plus, on `kqueue`, the one file it holds open to see
         // it written.
         const before = f.watcher.stats().registrations;
-        try std.testing.expectEqual(@as(usize, if (backend == .kqueue) 3 else 2), before);
+        try expect.equal(@as(usize, if (backend == .kqueue) 3 else 2), before);
         try std.testing.expect(asked > 0);
 
         // The ignored trees grow, deep, and new ones appear beside them,
@@ -1327,7 +1328,7 @@ test "a tree the filter ignores gets no registration however it grows" {
         for (try pace.poll(f.io, ms(200))) |event| {
             for (roots) |r| try std.testing.expect(!std.mem.startsWith(u8, event.path, r));
         }
-        try std.testing.expectEqual(before, f.watcher.stats().registrations);
+        try expect.equal(before, f.watcher.stats().registrations);
     }
 }
 
@@ -1384,9 +1385,9 @@ test "an overflow is returned before the debounce window closes" {
     // A non-blocking poll must return the scan's actual loss notice,
     // even though no ordinary change has had time to go quiet.
     const events = try f.watcher.poll(f.io, ms(0));
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(Kind.overflow, events[0].kind);
-    try std.testing.expectEqual(id, events[0].id);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(Kind.overflow, events[0].kind);
+    try expect.equal(id, events[0].id);
     try std.testing.expectEqualStrings(f.root, events[0].path);
 }
 
@@ -1438,7 +1439,7 @@ test "what an overflow lost can be read back from a baseline" {
         for (try base.diff(io)) |change| {
             if (change.kind == .created) created += 1;
         }
-        try std.testing.expectEqual(@as(usize, 6), created);
+        try expect.equal(@as(usize, 6), created);
     }
 }
 
@@ -1605,17 +1606,17 @@ test "the descriptor is present exactly when the backend has one" {
 
     var polling: Watcher = try .init(gpa, std.testing.io, .{ .backend = .poll });
     defer polling.deinit(io);
-    try std.testing.expectEqual(lookout.Backend.poll, polling.backend());
-    try std.testing.expectEqual(@as(?std.posix.fd_t, null), polling.fd());
+    try expect.equal(lookout.Backend.poll, polling.backend());
+    try expect.equal(@as(?std.posix.fd_t, null), polling.fd());
 
     for (backends) |backend| {
         if (backend == .poll) continue;
         var kernel: Watcher = try .init(gpa, std.testing.io, .{ .backend = backend });
         defer kernel.deinit(io);
-        try std.testing.expectEqual(backend, kernel.backend());
+        try expect.equal(backend, kernel.backend());
         // Windows waits on a completion port, which nothing else can
         // wait on, so it has no descriptor to give either.
-        try std.testing.expectEqual(backend != .windows, kernel.fd() != null);
+        try expect.equal(backend != .windows, kernel.fd() != null);
     }
 }
 
@@ -1623,7 +1624,7 @@ test "a backend this target was not built with is refused, not a compile error" 
     const gpa = std.testing.allocator;
     const absent: lookout.Backend = if (lookout.supported(.inotify)) .kqueue else .inotify;
     try std.testing.expect(!lookout.supported(absent));
-    try std.testing.expectError(
+    try expect.failure(
         error.BackendUnavailable,
         Watcher.init(gpa, std.testing.io, .{ .backend = absent }),
     );
@@ -1634,7 +1635,7 @@ test "one watcher watches a path once" {
         var f = try Fixture.init(backend);
         defer f.deinit();
         _ = try wait.add(&f.watcher, f.io, f.root, .{});
-        try std.testing.expectError(
+        try expect.failure(
             error.PathAlreadyWatched,
             wait.add(&f.watcher, f.io, f.root, .{}),
         );
@@ -1703,10 +1704,10 @@ test "removing a watch discards events held for a quiet window" {
             }
         }
         if (f.watcher.stats().held == 0) return wait.missed(&f.watcher);
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().held);
+        try expect.equal(@as(usize, 1), f.watcher.stats().held);
 
         f.watcher.remove(io, id);
-        try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().held);
+        try expect.equal(@as(usize, 0), f.watcher.stats().held);
         try f.expectQuiet();
     }
 }
@@ -1718,7 +1719,7 @@ test "a zero timeout is one check, not a refusal to look" {
         _ = try wait.add(&f.watcher, f.io, f.root, .{});
         // Nothing has happened, so a zero timeout must come straight back
         // empty rather than block.
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
 
         try f.write("a.txt", "one");
 
@@ -1757,7 +1758,7 @@ test "a path that does not exist yet can be watched" {
             .recursive = true,
             .filter = .{ .ignore = &.{"skip"} },
         });
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(200))).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(200))).len);
 
         // The tree appears one level at a time; the watch steps down with
         // it and reports the path it was asked about, not the steps.
@@ -1766,14 +1767,14 @@ test "a path that does not exist yet can be watched" {
         try f.expectEvent("later/inside", .created);
         for (f.watcher.batch.events.items) |event| {
             if (std.mem.eql(u8, event.path, target)) {
-                try std.testing.expectEqual(id, event.id);
+                try expect.equal(id, event.id);
             }
         }
 
         // The promoted watch is the one watch the watcher holds. A
         // backend that took the parked watch's cancelled registration for
         // the new one's would have closed it again here.
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 1), f.watcher.stats().watches);
         try std.testing.expect(f.watcher.stats().registrations >= 1);
         try f.settle();
 
@@ -1814,7 +1815,7 @@ test "what is made in a pending path as it appears is reported by the watch it b
         defer gpa.free(target);
 
         const id = try wait.add(&f.watcher, f.io, target, .{ .pending = true, .recursive = true });
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(200))).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(200))).len);
 
         try f.tmp.dir.createDirPath(std.testing.io, "later/sub");
         try f.write("later/a.txt", "one");
@@ -1838,7 +1839,7 @@ test "what is made in a pending path as it appears is reported by the watch it b
         for ([_][]const u8{ "later/a.txt", "later/sub/b.txt" }) |sub_path| {
             const p = try f.path(sub_path);
             defer gpa.free(p);
-            try std.testing.expectEqual(@as(usize, 1), ledger.count(id, .created, p));
+            try expect.equal(@as(usize, 1), ledger.count(id, .created, p));
         }
 
         // and the watch is the real one from then on
@@ -1864,7 +1865,7 @@ test "a pending file is promoted with its file target" {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id != id or event.kind != .created or
                     !std.mem.eql(u8, event.path, target)) continue;
-                try std.testing.expectEqual(lookout.Target.file, event.target);
+                try expect.equal(lookout.Target.file, event.target);
                 found = true;
             }
         }
@@ -1891,7 +1892,7 @@ test "what happens to the ancestor of a pending watch is not reported" {
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
         while (try pace.running()) {
-            try std.testing.expectEqual(@as(usize, 0), (try pace.poll(f.io, ms(200))).len);
+            try expect.equal(@as(usize, 0), (try pace.poll(f.io, ms(200))).len);
         }
 
         try f.tmp.dir.createDirPath(std.testing.io, "later");
@@ -1913,12 +1914,12 @@ test "a pending watch holds one watch and gives it back" {
         // Parked on an ancestor is still one watch, and one registration
         // -- a caller counting what it holds sees the same thing before
         // and after the path appears.
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 1), f.watcher.stats().watches);
         try std.testing.expect(f.watcher.stats().registrations >= 1);
 
         f.watcher.remove(io, id);
-        try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().watches);
-        try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().registrations);
+        try expect.equal(@as(usize, 0), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 0), f.watcher.stats().registrations);
 
         // And nothing is left waiting for it: the path appearing now is
         // nobody's business.
@@ -2053,7 +2054,7 @@ test "a pending watch does not take the folder it waits in" {
         // nothing: the kernel tells it when its path appears, rather than
         // the next poll happening to look.
         try std.testing.expect(f.watcher.table.get(waiting).?.registered != null);
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, dir, .{}));
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, dir, .{}));
         try f.settle();
 
         var ledger: Ledger = .{};
@@ -2072,7 +2073,7 @@ test "a pending watch does not take the folder it waits in" {
             .{ .id = waiting, .sub_path = "dir/later", .kind = .created },
             .{ .id = folder, .sub_path = "dir/later", .kind = .created },
         });
-        try std.testing.expectEqual(@as(usize, 2), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 2), f.watcher.stats().watches);
         try f.settle();
 
         // Both are real watches now, each of its own path.
@@ -2095,7 +2096,7 @@ test "a pending watch does not take the folder it waits in" {
         // Nothing heard twice, and nothing heard by the wrong watch.
         for (ledger.seen.items) |key| {
             if (key.kind == .created or key.kind == .removed) {
-                try std.testing.expectEqual(@as(usize, 1), ledger.count(key.id, key.kind, key.path));
+                try expect.equal(@as(usize, 1), ledger.count(key.id, key.kind, key.path));
             }
             if (key.id == waiting) {
                 try std.testing.expect(std.mem.startsWith(u8, key.path, later));
@@ -2143,13 +2144,13 @@ test "the path a pending watch waits for is taken by it" {
 
         const waiting = try wait.add(&f.watcher, f.io, later, .{ .pending = true });
         // Before it appears, a second wait for it is refused.
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{ .pending = true }));
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{ .pending = true }));
 
         try f.tmp.dir.createDirPath(std.testing.io, "later");
         // After it appears and before the promotion, so is a watch of it.
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{}));
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{ .pending = true }));
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().watches);
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{}));
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{ .pending = true }));
+        try expect.equal(@as(usize, 1), f.watcher.stats().watches);
 
         var ledger: Ledger = .{};
         defer ledger.deinit();
@@ -2157,15 +2158,15 @@ test "the path a pending watch waits for is taken by it" {
         try f.settle();
         const registrations = f.watcher.stats().registrations;
         // And after the promotion too.
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{}));
-        try std.testing.expectEqual(registrations, f.watcher.stats().registrations);
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, later, .{}));
+        try expect.equal(registrations, f.watcher.stats().registrations);
 
         try f.write("later/a.txt", "one");
         try ledger.await(&f, &.{.{ .id = waiting, .sub_path = "later/a.txt", .kind = .created }});
         try ledger.drain(&f);
         for (ledger.seen.items) |key| {
-            try std.testing.expectEqual(waiting, key.id);
-            try std.testing.expectEqual(@as(usize, 1), ledger.count(key.id, key.kind, key.path));
+            try expect.equal(waiting, key.id);
+            try expect.equal(@as(usize, 1), ledger.count(key.id, key.kind, key.path));
         }
     }
 }
@@ -2195,22 +2196,22 @@ test "a pending path that leads to one already watched is not watched twice" {
         const waiting = try wait.add(&f.watcher, f.io, through, .{ .pending = true });
 
         try f.tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
-        try std.testing.expectError(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, through, .{}));
+        try expect.failure(error.PathAlreadyWatched, wait.add(&f.watcher, f.io, through, .{}));
 
         var ledger: Ledger = .{};
         defer ledger.deinit();
         try ledger.await(&f, &.{.{ .id = waiting, .sub_path = "real/inside", .kind = .unwatched }});
-        try std.testing.expectEqual(@as(usize, 0), ledger.count(waiting, .created, real));
-        try std.testing.expectEqual(@as(usize, 0), ledger.count(waiting, .created, through));
-        try std.testing.expectEqual(registrations, f.watcher.stats().registrations);
-        try std.testing.expectEqual(@as(usize, 2), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 0), ledger.count(waiting, .created, real));
+        try expect.equal(@as(usize, 0), ledger.count(waiting, .created, through));
+        try expect.equal(registrations, f.watcher.stats().registrations);
+        try expect.equal(@as(usize, 2), f.watcher.stats().watches);
 
         // Changes inside are reported once, to the watch that has them.
         try f.write("real/inside/a.txt", "one");
         try ledger.await(&f, &.{.{ .id = held, .sub_path = "real/inside/a.txt", .kind = .created }});
         try ledger.drain(&f);
         for (ledger.seen.items) |key| {
-            if (key.id == waiting) try std.testing.expectEqual(Kind.unwatched, key.kind);
+            if (key.id == waiting) try expect.equal(Kind.unwatched, key.kind);
         }
 
         // The id stays valid until it is removed.
@@ -2226,7 +2227,7 @@ test "a pending path that leads to one already watched is not watched twice" {
         }
         try std.testing.expect(found);
         f.watcher.remove(io, waiting);
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 1), f.watcher.stats().watches);
     }
 }
 
@@ -2503,7 +2504,7 @@ test "a watch on a file holds no entry budget for its folder" {
         defer ledger.deinit();
         const again = try wait.add(&f.watcher, f.io, dir, .{});
         try ledger.drain(&f);
-        try std.testing.expectEqual(@as(usize, 0), ledger.count(again, .overflow, dir));
+        try expect.equal(@as(usize, 0), ledger.count(again, .overflow, dir));
 
         // The fifth is past it: the folder's watch is told, and the
         // file's is not. Where a watch is told of a count, every watch
@@ -2522,7 +2523,7 @@ test "a watch on a file holds no entry budget for its folder" {
         };
         const listing = backend == .kqueue or backend == .poll;
         try ledger.await(&f, if (listing) told[0..1] else told);
-        try std.testing.expectEqual(@as(usize, 0), ledger.count(single, .overflow, file));
+        try expect.equal(@as(usize, 0), ledger.count(single, .overflow, file));
     }
 }
 
@@ -2531,7 +2532,7 @@ test "adding a path that does not exist fails" {
     const io = std.testing.io;
     var watcher: Watcher = try .init(gpa, std.testing.io, .{});
     defer watcher.deinit(io);
-    try std.testing.expectError(
+    try expect.failure(
         error.FileNotFound,
         wait.add(&watcher, io, "lookout-no-such-path-exists-here", .{}),
     );
@@ -2542,7 +2543,7 @@ test "polling a watcher with nothing to report returns nothing" {
     const io = std.testing.io;
     var watcher: Watcher = try .init(gpa, std.testing.io, .{ .poll_interval = .fromMilliseconds(20) });
     defer watcher.deinit(io);
-    try std.testing.expectEqual(@as(usize, 0), (try watcher.poll(io, ms(100))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(100))).len);
 }
 
 test "the watched path's own removal is reported against it" {
@@ -2623,7 +2624,7 @@ test "Windows retires a renamed root before reporting stale child paths" {
         }
     }
     try wait.seen(&f.watcher, unwatched);
-    try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().registrations);
+    try expect.equal(@as(usize, 0), f.watcher.stats().registrations);
 }
 
 test "stats count what the watcher holds" {
@@ -2633,12 +2634,12 @@ test "stats count what the watcher holds" {
         defer f.deinit();
         try f.tmp.dir.createDirPath(std.testing.io, "sub");
 
-        try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().watches);
-        try std.testing.expectEqual(@as(usize, 0), f.watcher.stats().registrations);
+        try expect.equal(@as(usize, 0), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 0), f.watcher.stats().registrations);
 
         const id = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true });
         const added = f.watcher.stats();
-        try std.testing.expectEqual(@as(usize, 1), added.watches);
+        try expect.equal(@as(usize, 1), added.watches);
         // How many registrations one watch costs is the whole difference
         // between the backends -- one stream, one handle, or one per
         // directory -- so the contract is only that it holds at least one
@@ -2647,8 +2648,8 @@ test "stats count what the watcher holds" {
 
         f.watcher.remove(io, id);
         const removed = f.watcher.stats();
-        try std.testing.expectEqual(@as(usize, 0), removed.watches);
-        try std.testing.expectEqual(@as(usize, 0), removed.registrations);
+        try expect.equal(@as(usize, 0), removed.watches);
+        try expect.equal(@as(usize, 0), removed.registrations);
     }
 }
 
@@ -2729,7 +2730,7 @@ test "debouncing reports one event per path carrying the kind seen last" {
     // `created`, which outranks `modified`; a debounce reports the end
     // state, which is the whole point of having both.
     try f.write("a.txt", "one");
-    try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(100))).len);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(100))).len);
     try f.write("a.txt", "one and two");
 
     var seen: usize = 0;
@@ -2744,8 +2745,8 @@ test "debouncing reports one event per path carrying the kind seen last" {
         }
     }
     if (seen == 0) return wait.missed(&f.watcher);
-    try std.testing.expectEqual(@as(usize, 1), seen);
-    try std.testing.expectEqual(Kind.modified, kind);
+    try expect.equal(@as(usize, 1), seen);
+    try expect.equal(Kind.modified, kind);
 }
 
 test "a watcher torn down with deliveries in flight does not outlive them" {
@@ -2863,8 +2864,8 @@ test "an event says whether the path is a file or a directory" {
         if ((dir_target == null or file_target == null)) return wait.missed(&f.watcher);
         // "From the path" is not an answer once the path is gone, which
         // is why this is on the event and not left to the caller.
-        try std.testing.expectEqual(lookout.Target.directory, dir_target.?);
-        try std.testing.expectEqual(lookout.Target.file, file_target.?);
+        try expect.equal(lookout.Target.directory, dir_target.?);
+        try expect.equal(lookout.Target.file, file_target.?);
     }
 }
 
@@ -2929,8 +2930,8 @@ test "a watcher can be woken from another thread" {
         // this blocks for as long as the caller is prepared to wait --
         // and with `null`, forever.
         const events = try f.watcher.poll(f.io, .none);
-        try std.testing.expectEqual(@as(usize, 0), events.len);
-        try std.testing.expectEqual(@as(usize, 1), waker.calls.load(.acquire));
+        try expect.equal(@as(usize, 0), events.len);
+        try expect.equal(@as(usize, 1), waker.calls.load(.acquire));
 
         // And the watcher still works afterwards.
         try f.write("a.txt", "one");
@@ -2980,10 +2981,10 @@ test "a cancellation requested before poll gathers no work" {
         }} });
         defer fio.deinit();
         const revision = f.watcher.batch.revision;
-        try std.testing.expectError(error.Canceled, f.watcher.poll(fio.io(), ms(0)));
-        try std.testing.expectEqual(@as(u64, 1), fio.count(.checkCancel));
-        try std.testing.expectEqual(@as(u64, 0), fio.count(.now));
-        try std.testing.expectEqual(revision, f.watcher.batch.revision);
+        try expect.failure(error.Canceled, f.watcher.poll(fio.io(), ms(0)));
+        try expect.equal(@as(u64, 1), fio.count(.checkCancel));
+        try expect.equal(@as(u64, 0), fio.count(.now));
+        try expect.equal(revision, f.watcher.batch.revision);
     }
 }
 
@@ -3022,7 +3023,7 @@ test "a cancellation that arrives while a poll waits costs no event" {
         {
             const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
             defer thread.join();
-            try std.testing.expectError(error.Canceled, future.cancel(std.testing.io));
+            try expect.failure(error.Canceled, future.cancel(std.testing.io));
         }
         if (writer.failed) |err| return err;
         // Handed out by the next poll rather than dropped with the one
@@ -3070,7 +3071,7 @@ test "a cancellation ends a blocked poll without waiting for a change" {
         const thread = try std.Thread.spawn(.{}, Late.run, .{&late});
         errdefer thread.join();
         try std.testing.io.sleep(.fromMilliseconds(50), .awake);
-        try std.testing.expectError(error.Canceled, future.cancel(std.testing.io));
+        try expect.failure(error.Canceled, future.cancel(std.testing.io));
         try std.testing.expect(!late.wrote.load(.acquire));
         thread.join();
         if (late.failed) |err| return err;
@@ -3084,7 +3085,7 @@ test "a wake answered at the start of a poll leaves the next poll waiting normal
         _ = try wait.add(&f.watcher, f.io, f.root, .{});
 
         f.watcher.wake();
-        try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, .none)).len);
+        try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, .none)).len);
 
         // Nothing is left over that would end the next poll early and
         // empty: it waits for the change it was given time for.
@@ -3124,10 +3125,10 @@ test "a cancellation requested before add is refused, and nothing is added" {
         const thread = try std.Thread.spawn(.{}, Task.release, .{ &task, 20 });
         defer thread.join();
 
-        try std.testing.expectError(error.Canceled, future.cancel(std.testing.io));
+        try expect.failure(error.Canceled, future.cancel(std.testing.io));
         const held = try f.watcher.watches(std.testing.allocator);
         defer std.testing.allocator.free(held);
-        try std.testing.expectEqual(@as(usize, 0), held.len);
+        try expect.equal(@as(usize, 0), held.len);
     }
 }
 
@@ -3192,12 +3193,12 @@ test "a watcher says what it is watching" {
 
         const held = try f.watcher.watches(gpa);
         defer gpa.free(held);
-        try std.testing.expectEqual(@as(usize, 2), held.len);
-        try std.testing.expectEqual(here, held[0].id);
+        try expect.equal(@as(usize, 2), held.len);
+        try expect.equal(here, held[0].id);
         try std.testing.expectEqualStrings(f.root, held[0].path);
         try std.testing.expect(held[0].recursive);
         try std.testing.expect(!held[0].waiting);
-        try std.testing.expectEqual(waiting, held[1].id);
+        try expect.equal(waiting, held[1].id);
         try std.testing.expectEqualStrings(later, held[1].path);
         // Parked on an ancestor is still not watching what was asked
         // for, and a program diffing what it meant to watch against
@@ -3207,7 +3208,7 @@ test "a watcher says what it is watching" {
         f.watcher.remove(io, waiting);
         const after = try f.watcher.watches(gpa);
         defer gpa.free(after);
-        try std.testing.expectEqual(@as(usize, 1), after.len);
+        try expect.equal(@as(usize, 1), after.len);
     }
 }
 
@@ -3248,7 +3249,7 @@ test "the descriptor becomes readable when there is something to report" {
         // right after one the descriptor is quiet.
         try f.settle();
         fds[0].revents = 0;
-        try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+        try expect.equal(@as(usize, 0), try std.posix.poll(&fds, 0));
         // A tree nobody touches has nothing to report, though the system
         // may still deliver late what resolves to nothing -- FSEvents
         // does. Each such wake drains to no event and leaves the
@@ -3258,9 +3259,9 @@ test "the descriptor becomes readable when there is something to report" {
             fds[0].revents = 0;
             if (try std.posix.poll(&fds, 500) == 0) break;
             try std.testing.expect(wakes < 3);
-            try std.testing.expectEqual(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
+            try expect.equal(@as(usize, 0), (try f.watcher.poll(f.io, ms(0))).len);
             fds[0].revents = 0;
-            try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&fds, 0));
+            try expect.equal(@as(usize, 0), try std.posix.poll(&fds, 0));
         }
     }
 }
@@ -3352,7 +3353,7 @@ test "a watch can be removed from inside a poll loop" {
             }
         }
         try wait.seen(&f.watcher, removed);
-        try std.testing.expectEqual(@as(usize, 1), f.watcher.stats().watches);
+        try expect.equal(@as(usize, 1), f.watcher.stats().watches);
 
         // The other watch still works.
         try f.write("two/c.txt", "three");
@@ -3367,7 +3368,7 @@ test "a watcher offers checkpoints exactly where it can resume" {
         try seeded(&f.watcher, f.io);
         var saved = try f.watcher.checkpoint(std.testing.allocator);
         defer if (saved) |*checkpoint| checkpoint.deinit();
-        try std.testing.expectEqual(lookout.tracksCheckpoint(backend), saved != null);
+        try expect.equal(lookout.tracksCheckpoint(backend), saved != null);
     }
 }
 
@@ -3546,7 +3547,7 @@ test "checkpoints keep settling and rename changes beside handed deliveries" {
 
         try f.watcher.batch.deferChange(gpa, f.io, id, handed, .overflow, null, .file);
         const delivered = try f.watcher.poll(f.io, ms(0));
-        try std.testing.expectEqual(@as(usize, 1), delivered.len);
+        try expect.equal(@as(usize, 1), delivered.len);
         // The next changes are unhanded even though a prior delivery
         // remains borrowed by the caller. Staging avoids clock races.
         try f.watcher.batch.push(gpa, io, id, held, .modified, .file);
@@ -3639,7 +3640,7 @@ test "a crash before checkpoint persistence replays the uncommitted delivery" {
             if (saw and should_replay) break;
         }
         if (saw != should_replay) std.debug.print("checkpoint crash replay wanted={} saw={} path={s}\n", .{ should_replay, saw, wanted });
-        try std.testing.expectEqual(should_replay, saw);
+        try expect.equal(should_replay, saw);
     }
 }
 
@@ -3660,10 +3661,10 @@ test "checkpoint allocation failures leave the delivery and snapshot owned" {
             saved.deinit();
             break;
         } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(@as(usize, 1), f.watcher.batch.deferred.items.len);
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 1), f.watcher.batch.deferred.items.len);
             try std.testing.expectEqualStrings(f.root, f.watcher.batch.deferred.items[0].from.?);
-            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         }
     }
     try std.testing.expect(failures > 0);
@@ -3680,8 +3681,8 @@ test "checkpoint allocation failures leave the delivery and snapshot owned" {
             watcher.deinit(io);
             break;
         } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         }
     }
     try std.testing.expect(failures > 0);
@@ -3719,14 +3720,14 @@ test "checkpoint restoration rolls back a failed add and preserves prior slices"
             const prior_id = try wait.add(&resumed, io, f.root, .{});
             try resumed.batch.deferChange(failing.allocator(), f.io, prior_id, f.root, .overflow, null, .directory);
             const prior = try resumed.poll(io, ms(0));
-            try std.testing.expectEqual(@as(usize, 1), prior.len);
+            try expect.equal(@as(usize, 1), prior.len);
             const borrowed = prior.ptr;
             const borrowed_path = prior[0].path.ptr;
             failing.fail_index = failing.alloc_index + failures;
             const answer = wait.add(&resumed, io, later, .{});
             failing.fail_index = std.math.maxInt(usize);
-            try std.testing.expectEqual(borrowed, resumed.batch.events.items.ptr);
-            try std.testing.expectEqual(borrowed_path, prior[0].path.ptr);
+            try expect.equal(borrowed, resumed.batch.events.items.ptr);
+            try expect.equal(borrowed_path, prior[0].path.ptr);
             try std.testing.expectEqualStrings(f.root, prior[0].path);
             if (answer) |_| {
                 var saw = false;
@@ -3739,14 +3740,14 @@ test "checkpoint restoration rolls back a failed add and preserves prior slices"
                 try std.testing.expect(saw);
                 succeeded = true;
             } else |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                try std.testing.expectEqual(@as(usize, 1), resumed.stats().watches);
-                try std.testing.expectEqual(@as(usize, 0), resumed.batch.deferred.items.len);
+                try expect.equal(error.OutOfMemory, err);
+                try expect.equal(@as(usize, 1), resumed.stats().watches);
+                try expect.equal(@as(usize, 0), resumed.batch.deferred.items.len);
                 _ = try wait.add(&resumed, io, later, .{});
-                try std.testing.expectEqual(@as(usize, 1), resumed.batch.deferred.items.len);
+                try expect.equal(@as(usize, 1), resumed.batch.deferred.items.len);
             }
         }
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         if (succeeded) break;
     }
     try std.testing.expect(failures > 0);
@@ -3769,9 +3770,9 @@ test "the watches are listed in the order they were added, after a removal too" 
     f.watcher.remove(io, ids[0]);
     const held = try f.watcher.watches(gpa);
     defer gpa.free(held);
-    try std.testing.expectEqual(@as(usize, 3), held.len);
+    try expect.equal(@as(usize, 3), held.len);
     for (held, ids[1..], paths[1..]) |info, id, p| {
-        try std.testing.expectEqual(id, info.id);
+        try expect.equal(id, info.id);
         try std.testing.expectEqualStrings(p, info.path);
     }
 }

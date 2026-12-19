@@ -74,11 +74,12 @@ pub fn ready(io: Io, set: []const reactor.Waitable, timeout: Io.Timeout) Error!?
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 
 test "a timeout that never runs out never expires" {
     try testing.expect(!expired(testing.io, .none));
-    try testing.expectEqual(@as(?u32, null), remainingMs(testing.io, .none));
+    try expect.equal(@as(?u32, null), remainingMs(testing.io, .none));
 }
 
 test "a timeout that has run out is expired and has nothing left" {
@@ -88,7 +89,7 @@ test "a timeout that has run out is expired and has nothing left" {
     try testing.expect(!expired(io, timeout));
     clock.advance(.fromMilliseconds(100));
     try testing.expect(expired(io, timeout));
-    try testing.expectEqual(@as(?u32, 0), remainingMs(io, timeout));
+    try expect.equal(@as(?u32, 0), remainingMs(io, timeout));
     try testing.expect(expired(io, within(0)));
 }
 
@@ -96,10 +97,10 @@ test "what is left rounds up, so a wait never ends before its deadline" {
     var clock: shakedown.Clock = .init(testing.io, .{});
     const io = clock.io();
     const one_ns: Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(1), .clock = .awake } };
-    try testing.expectEqual(@as(?u32, 1), remainingMs(io, one_ns));
-    try testing.expectEqual(@as(?u32, 2_500), remainingMs(io, within(2_500)));
+    try expect.equal(@as(?u32, 1), remainingMs(io, one_ns));
+    try expect.equal(@as(?u32, 2_500), remainingMs(io, within(2_500)));
     // Past what a completion port takes is the largest it does.
-    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), remainingMs(io, .{ .duration = .{ .raw = .fromSeconds(std.math.maxInt(u32)), .clock = .awake } }));
+    try expect.equal(@as(?u32, std.math.maxInt(u32)), remainingMs(io, .{ .duration = .{ .raw = .fromSeconds(std.math.maxInt(u32)), .clock = .awake } }));
 }
 
 test "the sooner of two timeouts, and a timeout that never ends gives way" {
@@ -107,8 +108,8 @@ test "the sooner of two timeouts, and a timeout that never ends gives way" {
     const io = clock.io();
     const short = within(5);
     const long = within(500);
-    try testing.expectEqual(short, soonest(io, short, long));
-    try testing.expectEqual(short, soonest(io, long, short));
-    try testing.expectEqual(short, soonest(io, .none, short));
-    try testing.expectEqual(long, soonest(io, long, .none));
+    try expect.equal(short, soonest(io, short, long));
+    try expect.equal(short, soonest(io, long, short));
+    try expect.equal(short, soonest(io, .none, short));
+    try expect.equal(long, soonest(io, long, .none));
 }

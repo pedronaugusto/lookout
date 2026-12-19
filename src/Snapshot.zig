@@ -6,6 +6,7 @@
 //! `inotify` is told the name by the kernel and does not use this.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const aegis = @import("aegis");
@@ -313,7 +314,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     const reads = fio.count(.fileReadPositional);
     const quiet = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), true, aged.racy);
     try testing.expect(!quiet.racy);
-    try testing.expectEqual(reads, fio.count(.fileReadPositional));
+    try expect.equal(reads, fio.count(.fileReadPositional));
 
     try file.setLength(io, content_hash_cap + 1);
     stat.size = content_hash_cap + 1;
@@ -321,7 +322,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     try testing.expect(large.racy);
     try testing.expect(large.content_hash == null);
     try testing.expect(large.contentChanged(large));
-    try testing.expectEqual(reads, fio.count(.fileReadPositional));
+    try expect.equal(reads, fio.count(.fileReadPositional));
 
     stat.size = content_hash_cap;
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 }});
@@ -331,7 +332,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     try testing.expect(before.contentChanged(unreadable));
     // A cancel is the caller's, not a modification: before, it read as one.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.Canceled } }});
-    try testing.expectError(error.Canceled, capture(io, tmp.dir, "file", stat, taken, true, false));
+    try expect.failure(error.Canceled, capture(io, tmp.dir, "file", stat, taken, true, false));
     try fio.setPlan(&.{});
 
     // Equality, ctime alone, the tick before and future times all stay
@@ -365,25 +366,25 @@ test "first refresh reports every entry, second reports the difference" {
 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
     try snapshot.refresh(gpa, io, tmp.dir, 128, &changes);
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
+    try expect.equal(@as(usize, 1), changes.items.len);
     try std.testing.expectEqualStrings("a.txt", changes.items[0].name);
-    try std.testing.expectEqual(Kind.created, changes.items[0].kind);
+    try expect.equal(Kind.created, changes.items[0].kind);
 
     freeChanges(gpa, &changes);
     try snapshot.refresh(gpa, io, tmp.dir, 128, &changes);
-    try std.testing.expectEqual(@as(usize, 0), changes.items.len);
+    try expect.equal(@as(usize, 0), changes.items.len);
 
     freeChanges(gpa, &changes);
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one and two" });
     try snapshot.refresh(gpa, io, tmp.dir, 128, &changes);
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
-    try std.testing.expectEqual(Kind.modified, changes.items[0].kind);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(Kind.modified, changes.items[0].kind);
 
     freeChanges(gpa, &changes);
     try tmp.dir.deleteFile(io, "a.txt");
     try snapshot.refresh(gpa, io, tmp.dir, 128, &changes);
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
-    try std.testing.expectEqual(Kind.removed, changes.items[0].kind);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(Kind.removed, changes.items[0].kind);
 }
 
 test "a directory over the limit is tracked up to it and marked truncated" {
@@ -411,7 +412,7 @@ test "a directory over the limit is tracked up to it and marked truncated" {
 
     try snapshot.refresh(gpa, io, tmp.dir, 3, &changes);
     try std.testing.expect(snapshot.truncated);
-    try std.testing.expectEqual(@as(usize, 3), changes.items.len);
+    try expect.equal(@as(usize, 3), changes.items.len);
 }
 
 test "a truncated refresh keeps the last listing for later comparison" {
@@ -431,10 +432,10 @@ test "a truncated refresh keeps the last listing for later comparison" {
     freeChanges(gpa, &changes);
     try snapshot.refresh(gpa, io, tmp.dir, 0, &changes);
     try std.testing.expect(snapshot.truncated);
-    try std.testing.expectEqual(@as(usize, 0), changes.items.len);
+    try expect.equal(@as(usize, 0), changes.items.len);
     try std.testing.expect(snapshot.entries.contains("kept"));
     try tmp.dir.deleteFile(io, "kept");
     try snapshot.refresh(gpa, io, tmp.dir, 1, &changes);
-    try std.testing.expectEqual(@as(usize, 1), changes.items.len);
-    try std.testing.expectEqual(Kind.removed, changes.items[0].kind);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(Kind.removed, changes.items[0].kind);
 }

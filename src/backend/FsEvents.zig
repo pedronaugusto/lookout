@@ -30,6 +30,7 @@
 //!   and the two dropped-event flags all become `lookout.Kind.overflow`.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const assert = aegis.assert.invariant;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -2102,21 +2103,21 @@ test "a seeding walk that runs out of memory leaves no watch behind at add, and 
             // The walk behind the stream fails part of the way through, or
             // not; one that failed goes on from where it was.
             const seeded = if (f.seedWhole(io, &batch)) |_| true else |err| fail: {
-                try testing.expectEqual(error.OutOfMemory, err);
+                try expect.equal(error.OutOfMemory, err);
                 break :fail false;
             };
             const induced = failing.has_induced_failure;
             f.gpa = gpa;
             f.budget.gpa = gpa;
             if (!seeded) try f.seedWhole(io, &batch);
-            try testing.expectEqual(@as(usize, 4), f.known.count());
-            try testing.expectEqual(@as(usize, 0), f.seeding.count());
+            try expect.equal(@as(usize, 4), f.known.count());
+            try expect.equal(@as(usize, 0), f.seeding.count());
             if (!induced) break;
         } else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(@as(usize, 0), f.streams.count());
-            try testing.expectEqual(@as(usize, 0), f.known.count());
-            try testing.expectEqual(@as(usize, 0), f.budget.counts.count());
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 0), f.streams.count());
+            try expect.equal(@as(usize, 0), f.known.count());
+            try expect.equal(@as(usize, 0), f.budget.counts.count());
         }
     }
 }
@@ -2152,7 +2153,7 @@ test "add returns before its walk, and a path the walk has not reached is judged
     const id: WatchId = .fromRaw(0);
     try f.add(io, id, root, .{ .recursive = true }, &batch);
     // The stream runs; nothing below the root is known yet.
-    try testing.expectEqual(@as(usize, 1), f.seeding.count());
+    try expect.equal(@as(usize, 1), f.seeding.count());
     try testing.expect(try f.capture(gpa, &batch, true, &.{}) == null);
     try testing.expect(try f.seedSlice(io, &batch));
     try testing.expect(f.aheadOfWalk(id, old));
@@ -2168,17 +2169,17 @@ test "add returns before its walk, and a path the walk has not reached is judged
         .{ .path = new, .flags = flag.item_created | flag.item_modified },
     });
     try f.drain(io, &batch);
-    try testing.expectEqual(lookout.Kind.modified, kindAt(&batch, old).?);
-    try testing.expectEqual(lookout.Kind.removed, kindAt(&batch, gone).?);
-    try testing.expectEqual(lookout.Kind.created, kindAt(&batch, new).?);
+    try expect.equal(lookout.Kind.modified, kindAt(&batch, old).?);
+    try expect.equal(lookout.Kind.removed, kindAt(&batch, gone).?);
+    try expect.equal(lookout.Kind.created, kindAt(&batch, new).?);
     // Untouched since the stream started: history it replayed.
-    try testing.expectEqual(@as(?lookout.Kind, null), kindAt(&batch, kept));
+    try expect.equal(@as(?lookout.Kind, null), kindAt(&batch, kept));
 
     // The walk reaches them after, and reports nothing again.
     const reported = batch.events.items.len;
     try f.seedWhole(io, &batch);
-    try testing.expectEqual(@as(usize, 0), f.seeding.count());
-    try testing.expectEqual(reported, batch.events.items.len);
+    try expect.equal(@as(usize, 0), f.seeding.count());
+    try expect.equal(reported, batch.events.items.len);
     try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
     try testing.expect(f.known.contains(.{ .id = id, .path = new }));
 }
@@ -2213,15 +2214,15 @@ test "what the walk finds changed since its stream started is left to the change
     try tmp.dir.writeFile(io, .{ .sub_path = "a/new", .data = "made" });
     try f.seedWhole(io, &batch);
     try testing.expect(!f.known.contains(.{ .id = id, .path = new }));
-    try testing.expectEqual(@as(?Initial, null), f.known.get(.{ .id = id, .path = old }).?);
+    try expect.equal(@as(?Initial, null), f.known.get(.{ .id = id, .path = old }).?);
     try testing.expect(f.known.get(.{ .id = id, .path = kept }).? != null);
     try synthesize(gpa, f.streams.get(id).?, &.{
         .{ .path = old, .flags = flag.item_created | flag.item_modified },
         .{ .path = new, .flags = flag.item_created | flag.item_modified },
     });
     try f.drain(io, &batch);
-    try testing.expectEqual(lookout.Kind.modified, kindAt(&batch, old).?);
-    try testing.expectEqual(lookout.Kind.created, kindAt(&batch, new).?);
+    try expect.equal(lookout.Kind.modified, kindAt(&batch, old).?);
+    try expect.equal(lookout.Kind.created, kindAt(&batch, new).?);
 }
 
 test "a folder renamed before the walk lists it is listed where it went" {
@@ -2256,7 +2257,7 @@ test "a folder renamed before the walk lists it is listed where it went" {
         .{ .path = to, .flags = flag.item_renamed | flag.item_is_dir },
     });
     try f.drain(io, &batch);
-    try testing.expectEqual(lookout.Kind.renamed, kindAt(&batch, to).?);
+    try expect.equal(lookout.Kind.renamed, kindAt(&batch, to).?);
     try f.seedWhole(io, &batch);
     // Known under its new name, so a write to it is a change, not a creation.
     try testing.expect(f.known.get(.{ .id = id, .path = moved }).? != null);
@@ -2282,10 +2283,10 @@ test "seeding remembers each entry with the metadata an lstat reads" {
     try f.seedWhole(io, &batch);
     // A replayed record is compared with a later lstat: the seeded value
     // must be exactly what that lstat reads for an unchanged entry.
-    try testing.expectEqual(@as(usize, 6), f.known.count());
+    try expect.equal(@as(usize, 6), f.known.count());
     for (f.known.keys(), f.known.values()) |key, initial| {
         const stat = try Io.Dir.cwd().statFile(io, key.path, .{ .follow_symlinks = false });
-        try testing.expectEqual(Initial.of(stat), initial.?);
+        try expect.equal(Initial.of(stat), initial.?);
     }
 }
 
@@ -2326,14 +2327,14 @@ test "removing an FSEvents stream releases its unreported delivery state" {
     _ = records.encode(f.staging.items[first..], kept, flag.item_modified, 4, root);
     f.pairing.held = .{ .id = gone, .path = try gpa.dupe(u8, root), .flags = flag.item_renamed, .event = 5 };
     f.remove(io, gone);
-    try testing.expectEqual(@as(?records.Half, null), f.pairing.held);
+    try expect.equal(@as(?records.Half, null), f.pairing.held);
     const held = try f.copyHeld(gpa);
     defer gpa.free(held.bytes);
     for ([_][]const u8{ held.bytes, f.staging.items }) |bytes| {
         var it = records.iterate(bytes);
         const record = (try it.next()).?;
-        try testing.expectEqual(kept, record.id);
-        try testing.expectEqual(@as(?Record, null), try it.next());
+        try expect.equal(kept, record.id);
+        try expect.equal(@as(?Record, null), try it.next());
     }
     try f.add(io, gone, root, .{}, &batch);
     try f.drain(io, &batch);
@@ -2425,9 +2426,9 @@ test "only ambiguous plain records query the filesystem" {
 }
 
 test "stream latency follows the watcher latency" {
-    try std.testing.expectEqual(@as(f64, 0.0), latencySeconds(0));
-    try std.testing.expectEqual(@as(f64, 0.05), latencySeconds(50));
-    try std.testing.expectEqual(@as(f64, 1.5), latencySeconds(1_500));
+    try expect.equal(@as(f64, 0.0), latencySeconds(0));
+    try expect.equal(@as(f64, 0.05), latencySeconds(50));
+    try expect.equal(@as(f64, 1.5), latencySeconds(1_500));
 }
 
 /// One record of a delivery made by hand.
@@ -2497,11 +2498,11 @@ test "a failed FSEvents rekey keeps every remembered name" {
             try testing.expect(backend.known.contains(.{ .id = id, .path = "/new/child" }));
             break;
         } else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(@as(usize, 2), backend.known.count());
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 2), backend.known.count());
             try testing.expect(backend.known.contains(.{ .id = id, .path = "/old" }));
             try testing.expect(backend.known.contains(.{ .id = id, .path = "/old/child" }));
-            try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         }
     }
 }
@@ -2537,8 +2538,8 @@ test "allocation failure during delivery retains FSEvents bytes and position" {
         const answer = f.drain(io, &batch);
         failing.fail_index = std.math.maxInt(usize);
         if (answer) |_| break else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(before, f.streams.get(id).?.cursor);
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(before, f.streams.get(id).?.cursor);
         }
         try f.drain(io, &batch);
         var saw_first = false;
@@ -2574,7 +2575,7 @@ test "a file stream accepts the replay sentinel outside its event scope" {
     try backend.drain(io, &batch);
     if (stream.replayed == null) std.debug.print("file replay sentinel discarded root={s} parent={s} scope={s}\n", .{ root, parent, @tagName(stream.scope) });
     try testing.expect(stream.replayed != null);
-    try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+    try expect.equal(@as(usize, 0), batch.events.items.len);
 }
 
 // Integration fixtures use the adapter’s own callback and native declarations.

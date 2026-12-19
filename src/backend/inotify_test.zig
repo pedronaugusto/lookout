@@ -1,5 +1,6 @@
 //! Watcher integration scenarios for inotify.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const wait = @import("../testing/timeout.zig");
 const posix = std.posix;
 const linux = std.os.linux;
@@ -40,7 +41,7 @@ test "the kernel's queue overflow record is an overflow against every watch" {
     const len = records.encode(&bytes, .{ .wd = -1, .mask = linux.IN.Q_OVERFLOW, .cookie = 0, .name = null });
     var it = records.iterate(bytes[0..len]);
     _ = (try it.next()).?;
-    try testing.expectEqual(@as(?records.Record, null), try it.next());
+    try expect.equal(@as(?records.Record, null), try it.next());
 
     // Straight into the batch the next poll returns, which is where a
     // read puts it.
@@ -50,20 +51,20 @@ test "the kernel's queue overflow record is an overflow against every watch" {
     var dir_overflows: usize = 0;
     var file_overflows: usize = 0;
     for (watcher.batch.events.items) |event| {
-        try testing.expectEqual(lookout.Kind.overflow, event.kind);
+        try expect.equal(lookout.Kind.overflow, event.kind);
         if (event.id == dir) {
             try testing.expectEqualStrings(root, event.path);
-            try testing.expectEqual(Target.directory, event.target);
+            try expect.equal(Target.directory, event.target);
             dir_overflows += 1;
         } else {
-            try testing.expectEqual(single, event.id);
+            try expect.equal(single, event.id);
             try testing.expectEqualStrings(file, event.path);
-            try testing.expectEqual(Target.file, event.target);
+            try expect.equal(Target.file, event.target);
             file_overflows += 1;
         }
     }
-    try testing.expectEqual(@as(usize, 1), dir_overflows);
-    try testing.expectEqual(@as(usize, 1), file_overflows);
+    try expect.equal(@as(usize, 1), dir_overflows);
+    try expect.equal(@as(usize, 1), file_overflows);
 
     // And nothing about the watches themselves changed: the next write
     // is reported to both.
@@ -123,10 +124,10 @@ test "a queue overflow reads the entry counts again, so the budget holds after i
     var bytes: [records.header_len]u8 = undefined;
     const len = records.encode(&bytes, .{ .wd = -1, .mask = linux.IN.Q_OVERFLOW, .cookie = 0, .name = null });
     try Inotify.test_access.handleRead(n, io, bytes[0..len], &watcher.batch);
-    try testing.expectEqual(@as(usize, 1), watcher.batch.events.items.len);
-    try testing.expectEqual(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
     // Three entries: at the budget, as the folder is.
-    try testing.expectEqual(@as(usize, 3), n.budget.count(root).?);
+    try expect.equal(@as(usize, 3), n.budget.count(root).?);
 
     // So the fourth is past it, and the watch is told.
     _ = try watcher.poll(io, ms(0));

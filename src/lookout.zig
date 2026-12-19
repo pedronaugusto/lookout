@@ -18,6 +18,7 @@
 //! `Watcher.wake` ends a blocked `poll` from another thread on every backend.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const builtin = @import("builtin");
 const reactor = @import("reactor");
@@ -77,13 +78,13 @@ test "failed overflow reporting leaves the lost watch queued for retry" {
     {
         watcher.gpa = failing.allocator();
         defer watcher.gpa = gpa;
-        try testing.expectError(error.OutOfMemory, watcher.collect(io));
+        try expect.failure(error.OutOfMemory, watcher.collect(io));
         try testing.expect(watcher.batch.dropped.contains(id));
     }
     try watcher.collect(io);
-    try testing.expectEqual(@as(usize, 0), watcher.batch.dropped.count());
-    try testing.expectEqual(@as(usize, 1), watcher.batch.events.items.len);
-    try testing.expectEqual(Kind.overflow, watcher.batch.events.items[0].kind);
+    try expect.equal(@as(usize, 0), watcher.batch.dropped.count());
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(Kind.overflow, watcher.batch.events.items[0].kind);
 }
 
 /// Which paths under a watch the caller wants. See `Watcher.AddOptions.filter`.
@@ -1847,7 +1848,7 @@ test "the Apple default preserves paired renames" {
         .visionos,
         .watchos,
         => {
-            try std.testing.expectEqual(Backend.fsevents, default_backend);
+            try expect.equal(Backend.fsevents, default_backend);
             try std.testing.expect(pairsRenames(.auto));
         },
         else => return error.SkipZigTest,
@@ -1886,11 +1887,11 @@ test "a failed pending promotion keeps each registered path owned" {
                 // the list entry only after that successful return.
                 _ = watcher.pending.orderedRemove(0);
             } else |err| {
-                try testing.expectEqual(error.OutOfMemory, err);
+                try expect.equal(error.OutOfMemory, err);
                 failed = true;
             }
         }
-        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         if (!failed) break;
     }
     try testing.expect(fail_index > 0);
@@ -1935,11 +1936,11 @@ test "a pending promotion refused its checkpoint releases its path once under al
             if (answer) |promoted| {
                 try testing.expect(!promoted);
             } else |err| {
-                try testing.expectEqual(error.OutOfMemory, err);
+                try expect.equal(error.OutOfMemory, err);
                 failed = true;
             }
         }
-        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         if (!failed) break;
     }
     try testing.expect(fail_index > 0);
@@ -1979,8 +1980,8 @@ test "a pending watch whose way down cannot be watched says so" {
             // watches by path -- still hears the path appear.
             try testing.expect(watcher.backend() == .fsevents);
         } else |err| {
-            try testing.expectEqual(error.AccessDenied, err);
-            try testing.expectEqual(@as(usize, 0), watcher.stats().watches);
+            try expect.equal(error.AccessDenied, err);
+            try expect.equal(@as(usize, 0), watcher.stats().watches);
         }
     }
 
@@ -1994,11 +1995,11 @@ test "a pending watch whose way down cannot be watched says so" {
     try tmp.dir.createDirPath(io, "locked");
     try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o300), .{});
     const events = try watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } });
-    try testing.expectEqual(@as(usize, 1), events.len);
-    try testing.expectEqual(Kind.unwatched, events[0].kind);
-    try testing.expectEqual(id, events[0].id);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(Kind.unwatched, events[0].kind);
+    try expect.equal(id, events[0].id);
     try testing.expectEqualStrings(target, events[0].path);
-    try testing.expectEqual(@as(usize, 0), watcher.pending.items.len);
+    try expect.equal(@as(usize, 0), watcher.pending.items.len);
 }
 
 test "auto chooses polling per network or FUSE watch and explicit backends retain their choice" {
@@ -2028,8 +2029,8 @@ test "auto chooses polling per network or FUSE watch and explicit backends retai
             defer gpa.free(absolute);
             ids[index] = try w.add(io, absolute, .{ .recursive = true });
             const caps = w.capabilities(ids[index]).?;
-            try testing.expectEqual(if (index == 0) Filesystem.local else if (index == 1) Filesystem.network else Filesystem.fuse, caps.filesystem);
-            try testing.expectEqual(if (selected == .auto and index != 0) Backend.poll else if (selected == .auto) default_backend else selected, caps.backend);
+            try expect.equal(if (index == 0) Filesystem.local else if (index == 1) Filesystem.network else Filesystem.fuse, caps.filesystem);
+            try expect.equal(if (selected == .auto and index != 0) Backend.poll else if (selected == .auto) default_backend else selected, caps.backend);
         }
         if (selected == .auto) try testing.expect(w.fd() == null);
         // Polling selection still uses the same batching, filtering and removal.
@@ -2074,18 +2075,18 @@ test "a watcher that has issued every id refuses another instead of reusing one"
     try testing.expect(ids[0] != ids[1]);
     const c = try std.Io.Dir.path.join(gpa, &.{ root, "c" });
     defer gpa.free(c);
-    try testing.expectError(error.IdExhausted, w.add(io, c, .{}));
+    try expect.failure(error.IdExhausted, w.add(io, c, .{}));
     // A watch parked on a path that is not there needs an id as well.
     const later = try std.Io.Dir.path.join(gpa, &.{ root, "c", "later" });
     defer gpa.free(later);
-    try testing.expectError(error.IdExhausted, w.add(io, later, .{ .pending = true }));
+    try expect.failure(error.IdExhausted, w.add(io, later, .{ .pending = true }));
     // Removing a watch gives nothing back: its id may still be in an event.
     w.remove(io, ids[0]);
-    try testing.expectError(error.IdExhausted, w.add(io, c, .{}));
+    try expect.failure(error.IdExhausted, w.add(io, c, .{}));
     const held = try w.watches(gpa);
     defer gpa.free(held);
-    try testing.expectEqual(@as(usize, 1), held.len);
-    try testing.expectEqual(ids[1], held[0].id);
+    try expect.equal(@as(usize, 1), held.len);
+    try expect.equal(ids[1], held[0].id);
 }
 
 test "a followed link the watcher has no id left for is a hole in the watch" {
@@ -2141,13 +2142,13 @@ test "pending watches recheck filesystem facts when they move to their root" {
     var w = try Watcher.init(gpa, std.testing.io, .{ .latency = .fromMilliseconds(0) });
     defer w.deinit(io);
     const id = try w.add(io, absent, .{ .pending = true });
-    try testing.expectEqual(Filesystem.local, w.capabilities(id).?.filesystem);
+    try expect.equal(Filesystem.local, w.capabilities(id).?.filesystem);
     try tmp.dir.createDirPath(io, "appeared");
     _ = try w.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } });
-    try testing.expectEqual(Filesystem.network, w.capabilities(id).?.filesystem);
-    try testing.expectEqual(Backend.poll, w.capabilities(id).?.backend);
+    try expect.equal(Filesystem.network, w.capabilities(id).?.filesystem);
+    try expect.equal(Backend.poll, w.capabilities(id).?.backend);
     w.remove(io, id);
-    try testing.expectEqual(@as(usize, 0), w.polling.registrationCount());
+    try expect.equal(@as(usize, 0), w.polling.registrationCount());
 }
 
 test "filesystem identity keeps requested roots and explicit policy separate from facts" {
@@ -2171,15 +2172,15 @@ test "filesystem identity keeps requested roots and explicit policy separate fro
     defer gpa.free(info);
     try testing.expectEqualStrings(asked, info[0].requested);
     try testing.expectEqualStrings(kernel, info[0].path);
-    try testing.expectEqual(policy, w.capabilities(id).?.policy);
-    try testing.expectEqual(identity.read(io, kernel), w.capabilities(id).?.names);
+    try expect.equal(policy, w.capabilities(id).?.policy);
+    try expect.equal(identity.read(io, kernel), w.capabilities(id).?.names);
     const missing = try std.Io.Dir.path.join(gpa, &.{ kernel, "missing" });
     defer gpa.free(missing);
     const unknown = w.directoryCapabilities(io, id, missing).?;
-    try testing.expectEqual(@as(?bool, null), unknown.names.case_sensitive);
-    try testing.expectEqual(policy, unknown.policy);
+    try expect.equal(@as(?bool, null), unknown.names.case_sensitive);
+    try expect.equal(policy, unknown.policy);
     try testing.expect(w.directoryCapabilities(io, id, base) == null);
-    try testing.expectError(error.PathAlreadyWatched, w.add(io, kernel, .{}));
+    try expect.failure(error.PathAlreadyWatched, w.add(io, kernel, .{}));
 }
 
 test "normalized pending refilter retains explicit policy before promotion" {
@@ -2194,10 +2195,10 @@ test "normalized pending refilter retains explicit policy before promotion" {
     var watcher = try Watcher.init(testing.allocator, std.testing.io, .{ .backend = .poll });
     defer watcher.deinit(io);
     const id = try watcher.add(io, missing, .{ .pending = true, .identity = .{ .normalization = .nfc } });
-    try testing.expectError(error.InvalidPattern, watcher.refilter(io, id, .{ .ignore = &.{"[x\u{301}]"} }));
+    try expect.failure(error.InvalidPattern, watcher.refilter(io, id, .{ .ignore = &.{"[x\u{301}]"} }));
     try watcher.refilter(io, id, .{ .ignore = &.{"[é]"} });
     const pending = watcher.pending.items[0];
-    try testing.expectEqual(NamePolicy.Normalization.nfc, pending.filter.policy.normalization);
+    try expect.equal(NamePolicy.Normalization.nfc, pending.filter.policy.normalization);
     const composed = try Io.Dir.path.join(testing.allocator, &.{ missing, "e\u{301}" });
     defer testing.allocator.free(composed);
     try testing.expect(try pending.filter.excludes(io, missing, composed));
@@ -2306,7 +2307,7 @@ test "a cancel at any point of add, of a pending add, of refilter and of a promo
                 try s.operate(std.testing.io);
             }
             if (s.scenario == .poll_promotes) {
-                try std.testing.expectEqual(@as(usize, 0), s.watcher.pending.items.len);
+                try expect.equal(@as(usize, 0), s.watcher.pending.items.len);
                 try std.testing.expect(s.watcher.followingOf(s.id.?) != null);
             }
         }

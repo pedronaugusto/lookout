@@ -3,6 +3,7 @@
 //! std's stat gives them.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Io = std.Io;
 
@@ -30,7 +31,7 @@ pub fn ofTimespec(seconds: i64, nanoseconds: i64) Stamp {
 }
 
 test "a timespec's seconds and nanoseconds are one stamp, before the epoch too" {
-    try std.testing.expectEqual(@as(i96, 1_500_000_002), ofTimespec(1, 500_000_002).raw());
-    try std.testing.expectEqual(@as(i96, -999_999_999), ofTimespec(-1, 1).raw());
-    try std.testing.expectEqual(of(.fromNanoseconds(7)), ofTimespec(0, 7));
+    try expect.equal(@as(i96, 1_500_000_002), ofTimespec(1, 500_000_002).raw());
+    try expect.equal(@as(i96, -999_999_999), ofTimespec(-1, 1).raw());
+    try expect.equal(of(.fromNanoseconds(7)), ofTimespec(0, 7));
 }

@@ -6,6 +6,7 @@ const Checkpoint = @import("Checkpoint.zig");
 const types = @import("types.zig");
 const Backend = types.Backend;
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const aegis = @import("aegis");
 
@@ -287,12 +288,11 @@ pub fn milliseconds(span: Io.Duration) u32 {
 }
 
 test "spans round up to whole milliseconds and clamp at both ends" {
-    const testing = std.testing;
-    try testing.expectEqual(@as(u32, 0), milliseconds(.zero));
-    try testing.expectEqual(@as(u32, 0), milliseconds(.fromMilliseconds(-5)));
-    try testing.expectEqual(@as(u32, 1), milliseconds(.fromNanoseconds(1)));
-    try testing.expectEqual(@as(u32, 1), milliseconds(.fromMilliseconds(1)));
-    try testing.expectEqual(@as(u32, 2), milliseconds(.fromNanoseconds(1_000_001)));
-    try testing.expectEqual(@as(u32, 500), milliseconds(.fromMilliseconds(500)));
-    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), milliseconds(.max));
+    try expect.equal(@as(u32, 0), milliseconds(.zero));
+    try expect.equal(@as(u32, 0), milliseconds(.fromMilliseconds(-5)));
+    try expect.equal(@as(u32, 1), milliseconds(.fromNanoseconds(1)));
+    try expect.equal(@as(u32, 1), milliseconds(.fromMilliseconds(1)));
+    try expect.equal(@as(u32, 2), milliseconds(.fromNanoseconds(1_000_001)));
+    try expect.equal(@as(u32, 500), milliseconds(.fromMilliseconds(500)));
+    try expect.equal(@as(u32, std.math.maxInt(u32)), milliseconds(.max));
 }

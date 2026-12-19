@@ -15,6 +15,7 @@ const path_cmp = @import("path.zig");
 const Kind = lookout.Kind;
 const Watcher = lookout.Watcher;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const gpa = testing.allocator;
 const io = testing.io;
 
@@ -111,7 +112,7 @@ const Fixture = struct {
     /// Polls until `sub_path` is reported -- as `kind`, or as anything
     /// when `kind` is null -- failing on any event at or below one of
     /// `forbidden` on the way.
-    fn expect(f: *Fixture, sub_path: []const u8, kind: ?Kind, forbidden: []const []const u8) !void {
+    fn waitFor(f: *Fixture, sub_path: []const u8, kind: ?Kind, forbidden: []const []const u8) !void {
         const want = try f.path(sub_path);
         defer gpa.free(want);
         var pace: wait.Pace = try .start(&f.watcher);
@@ -250,10 +251,10 @@ test "a followed link reports what happens below it under its own path" {
         _ = try f.watch(.{});
 
         try f.write("outside/target/inside.txt");
-        try f.expect("watched/link/inside.txt", .created, &.{"outside"});
+        try f.waitFor("watched/link/inside.txt", .created, &.{"outside"});
         try f.tmp.dir.createDirPath(io, "outside/target/sub");
         try f.write("outside/target/sub/deep.txt");
-        try f.expect("watched/link/sub/deep.txt", .created, &.{"outside"});
+        try f.waitFor("watched/link/sub/deep.txt", .created, &.{"outside"});
     }
 }
 
@@ -270,11 +271,11 @@ test "a link that leads back into the watch, or above it, is not walked again" {
         _ = try f.watch(.{});
         // Every link here leads where the watch already is: following
         // none of them costs nothing beyond the watch itself.
-        try testing.expectEqual(plain, f.watcher.stats().registrations);
+        try expect.equal(plain, f.watcher.stats().registrations);
 
         const through = [_][]const u8{ "watched/a/up", "watched/a/self", "watched/twin", "watched/a/top" };
         try f.write("watched/a/file.txt");
-        try f.expect("watched/a/file.txt", .created, &through);
+        try f.waitFor("watched/a/file.txt", .created, &through);
         try f.quiet(&through);
     }
 }
@@ -288,16 +289,16 @@ test "a link to a directory another link reached first takes over when that one 
         const plain = try f.plainRegistrations(backend, .none);
         _ = try f.watch(.{});
         try f.link("outside/target", "watched/second");
-        try f.expect("watched/second", null, &.{});
+        try f.waitFor("watched/second", null, &.{});
 
         try f.write("outside/target/one.txt");
-        try f.expect("watched/first/one.txt", .created, &.{"watched/second/one.txt"});
+        try f.waitFor("watched/first/one.txt", .created, &.{"watched/second/one.txt"});
 
         try f.unlink("watched/first");
-        try f.expect("watched/first", null, &.{});
+        try f.waitFor("watched/first", null, &.{});
         try f.await(plain, true);
         try f.write("outside/target/two.txt");
-        try f.expect("watched/second/two.txt", .created, &.{"watched/first/two.txt"});
+        try f.waitFor("watched/second/two.txt", .created, &.{"watched/first/two.txt"});
     }
 }
 
@@ -309,13 +310,13 @@ test "a link made after the watch is followed" {
         _ = try f.watch(.{});
         const plain = f.watcher.stats().registrations;
         try f.link("outside/target", "watched/link");
-        try f.expect("watched/link", null, &.{});
+        try f.waitFor("watched/link", null, &.{});
         try f.await(plain, true);
 
         try f.write("outside/target/new.txt");
-        try f.expect("watched/link/new.txt", .created, &.{"outside"});
+        try f.waitFor("watched/link/new.txt", .created, &.{"outside"});
         try f.write("outside/target/old/deeper.txt");
-        try f.expect("watched/link/old/deeper.txt", .created, &.{"outside"});
+        try f.waitFor("watched/link/old/deeper.txt", .created, &.{"outside"});
     }
 }
 
@@ -333,15 +334,15 @@ test "a link changed to lead elsewhere is reported on its path and follows the n
 
         try f.unlink("watched/link");
         try f.link("outside/second", "watched/link");
-        try f.expect("watched/link", null, &.{});
+        try f.waitFor("watched/link", null, &.{});
         try f.await(followed, false);
 
         try f.write("outside/one/old.txt");
         try f.write("outside/second/new.txt");
-        try f.expect("watched/link/new.txt", .created, &.{ "outside", "watched/link/old.txt" });
+        try f.waitFor("watched/link/new.txt", .created, &.{ "outside", "watched/link/old.txt" });
         try f.quiet(&.{"watched/link/old.txt"});
         f.watcher.remove(f.io, id);
-        try testing.expectEqual(@as(usize, 0), f.watcher.stats().registrations);
+        try expect.equal(@as(usize, 0), f.watcher.stats().registrations);
     }
 }
 
@@ -353,14 +354,14 @@ test "a link that leads nowhere is an entry until it is changed to lead somewher
         try f.link("outside/missing", "watched/link");
         _ = try f.watch(.{});
         const plain = try f.plainRegistrations(backend, .none);
-        try testing.expectEqual(plain, f.watcher.stats().registrations);
+        try expect.equal(plain, f.watcher.stats().registrations);
 
         try f.unlink("watched/link");
         try f.link("outside/target", "watched/link");
-        try f.expect("watched/link", null, &.{});
+        try f.waitFor("watched/link", null, &.{});
         try f.await(plain, true);
         try f.write("outside/target/now.txt");
-        try f.expect("watched/link/now.txt", .created, &.{"outside"});
+        try f.waitFor("watched/link/now.txt", .created, &.{"outside"});
     }
 }
 
@@ -375,7 +376,7 @@ test "removing a followed link stops watching what it led to" {
         try testing.expect(f.watcher.stats().registrations > plain);
 
         try f.unlink("watched/link");
-        try f.expect("watched/link", null, &.{});
+        try f.waitFor("watched/link", null, &.{});
         try f.await(plain, false);
         try f.write("outside/target/after.txt");
         try f.quiet(&.{ "watched/link", "outside" });
@@ -412,7 +413,7 @@ test "a link past the most a watch follows is reported unwatched" {
         const written: []const u8 = if (first_is_hole) "outside/two/seen.txt" else "outside/one/seen.txt";
         const expected: []const u8 = if (first_is_hole) "watched/second/seen.txt" else "watched/first/seen.txt";
         try f.write(written);
-        try f.expect(expected, .created, &.{});
+        try f.waitFor(expected, .created, &.{});
     }
 }
 
@@ -432,11 +433,11 @@ test "a followed link's changes pass through the watch's filter" {
         try f.write("outside/target/a.tmp");
         try f.write("outside/target/b.txt");
         try f.write("outside/other/c.txt");
-        try f.expect("watched/link/b.txt", .created, &.{ "watched/link/a.tmp", "watched/skipped", "outside" });
+        try f.waitFor("watched/link/b.txt", .created, &.{ "watched/link/a.tmp", "watched/skipped", "outside" });
 
         // A filter that leaves the link out lets go of what it led to.
         try f.watcher.refilter(f.io, id, .{ .ignore = &.{ "*.tmp", "skipped", "link" } });
-        try testing.expectEqual(plain, f.watcher.stats().registrations);
+        try expect.equal(plain, f.watcher.stats().registrations);
         try f.write("outside/target/d.txt");
         try f.quiet(&.{ "watched/link", "outside" });
     }
@@ -452,11 +453,11 @@ test "a pending watch follows the links of the directory it becomes" {
         _ = try wait.add(&f.watcher, f.io, later, .{ .pending = true, .recursive = true, .follow_symlinks = true });
         try f.tmp.dir.createDirPath(io, "later");
         try f.link("outside/target", "later/link");
-        try f.expect("later", .created, &.{});
+        try f.waitFor("later", .created, &.{});
         try f.settle();
 
         try f.write("outside/target/x.txt");
-        try f.expect("later/link/x.txt", .created, &.{"outside"});
+        try f.waitFor("later/link/x.txt", .created, &.{"outside"});
     }
 }
 
@@ -471,7 +472,7 @@ test "a watch that follows a link produces no checkpoint" {
         before.deinit();
         const plain = f.watcher.stats().registrations;
         try f.link("outside/target", "watched/link");
-        try f.expect("watched/link", null, &.{});
+        try f.waitFor("watched/link", null, &.{});
         try f.await(plain, true);
         try testing.expect(try f.watcher.checkpoint(gpa) == null);
     }

@@ -2,6 +2,7 @@
 //! its own log cursor and the changes already read from that log but not handed out by poll.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Checkpoint = @This();
 const Allocator = std.mem.Allocator;
 const format = @import("Checkpoint/format.zig");
@@ -47,10 +48,10 @@ test "checkpoint tokens own their paths and refuse unknown formats" {
     var parsed = try parse(gpa, text);
     gpa.free(text);
     defer parsed.deinit();
-    try testing.expectEqual(@as(u64, 1234), parsed.state.value.watches[0].cursor);
+    try expect.equal(@as(u64, 1234), parsed.state.value.watches[0].cursor);
     try testing.expectEqualStrings(root, parsed.state.value.watches[0].changes[0].path);
     for ([_][]const u8{ "", "1.fsevents.1234", "{}", "{\"version\":1,\"backend\":\"fsevents\",\"watches\":[]}", "{\"version\":1,\"backend\":\"poll\",\"watches\":[]}", "{\"version\":2,\"backend\":\"fsevents\",\"watches\":[]}" }) |bad| {
-        try testing.expectError(error.InvalidCheckpoint, parse(gpa, bad));
+        try expect.failure(error.InvalidCheckpoint, parse(gpa, bad));
     }
 }
 
@@ -63,7 +64,7 @@ test "checkpoint tokens require volume and log identity" {
         var accepted = value;
         accepted.deinit();
         return error.IdentityMissing;
-    } else |err| try std.testing.expectEqual(error.InvalidCheckpoint, err);
+    } else |err| try expect.equal(error.InvalidCheckpoint, err);
 }
 
 test "checkpoint paths cannot omit their baseline or escape the root" {
@@ -74,10 +75,10 @@ test "checkpoint paths cannot omit their baseline or escape the root" {
     const identity: format.Identity = .{ .volume = @splat('1'), .log = @splat('2') };
     const text = try std.json.Stringify.valueAlloc(gpa, format.Wire.State{ .version = 3, .backend = .fsevents, .watches = &.{.{ .root = root, .cursor = 1, .identity = identity, .recursive = true, .baseline = &.{escaped} }} }, .{});
     defer gpa.free(text);
-    try std.testing.expectError(error.InvalidCheckpoint, parse(gpa, text));
+    try expect.failure(error.InvalidCheckpoint, parse(gpa, text));
     const missing = try std.json.Stringify.valueAlloc(gpa, .{ .version = 3, .backend = "fsevents", .watches = &.{.{ .root = root, .cursor = 1, .identity = identity, .recursive = true }} }, .{});
     defer gpa.free(missing);
-    try std.testing.expectError(error.InvalidCheckpoint, parse(gpa, missing));
+    try expect.failure(error.InvalidCheckpoint, parse(gpa, missing));
 }
 
 test "a checkpoint token naming one root twice is refused" {
@@ -91,5 +92,5 @@ test "a checkpoint token naming one root twice is refused" {
     parsed.deinit();
     const twice = try std.json.Stringify.valueAlloc(gpa, format.Wire.State{ .version = 3, .backend = .fsevents, .watches = &.{ watch, watch } }, .{});
     defer gpa.free(twice);
-    try std.testing.expectError(error.InvalidCheckpoint, parse(gpa, twice));
+    try expect.failure(error.InvalidCheckpoint, parse(gpa, twice));
 }

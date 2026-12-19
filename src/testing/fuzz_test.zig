@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 const fsevents_records = @import("../backend/fsevents/records.zig");
 const inotify_records = @import("../backend/inotify/records.zig");
@@ -220,7 +221,7 @@ fn fuzzDelivery(_: void, c: *Case) !void {
         for (delivered.items) |b| {
             // The matching is a relation between two records and not a
             // question one of them answers about the other.
-            try testing.expectEqual(
+            try expect.equal(
                 try fsevents_records.pairs(a, b, fake),
                 try fsevents_records.pairs(b, a, fake),
             );
@@ -275,7 +276,7 @@ fn fuzzCarry(_: void, c: *Case) !void {
 
         if (try pairing.take(delivered.items, used, fake)) |taken| {
             defer gpa.free(taken.half.path);
-            try testing.expectEqual(@as(?fsevents_records.Half, null), pairing.held);
+            try expect.equal(@as(?fsevents_records.Half, null), pairing.held);
             if (taken.partner) |at| {
                 try testing.expect(at < delivered.items.len);
                 try testing.expect(used[at]);
@@ -310,7 +311,7 @@ fn fuzzCarry(_: void, c: *Case) !void {
         }
     }
 
-    try testing.expectEqual(carried, joined + alone + @intFromBool(pairing.held != null));
+    try expect.equal(carried, joined + alone + @intFromBool(pairing.held != null));
 }
 
 /// A file system and a filter, answered from the path itself.
@@ -432,23 +433,23 @@ fn checkPaths(a: []const u8, b: []const u8) !void {
 
     // One spelling, one answer, from every function that compares.
     const same = path_cmp.eql(a, b);
-    try testing.expectEqual(std.mem.eql(u21, sa.points.items, sb.points.items), same);
-    try testing.expectEqual(same, path_cmp.eql(b, a));
+    try expect.equal(std.mem.eql(u21, sa.points.items, sb.points.items), same);
+    try expect.equal(same, path_cmp.eql(b, a));
     try testing.expect(path_cmp.eql(a, a));
-    if (same) try testing.expectEqual(path_cmp.hash(a), path_cmp.hash(b));
-    try testing.expectEqual(std.mem.eql(u8, a, b), same);
+    if (same) try expect.equal(path_cmp.hash(a), path_cmp.hash(b));
+    try expect.equal(std.mem.eql(u8, a, b), same);
 
     for ([_][2][]const u8{ .{ a, b }, .{ b, a }, .{ a, a } }) |pair| {
         const root = pair[0];
         const p = pair[1];
         const rest = path_cmp.relative(root, p);
         const expected = try referenceRelative(gpa, root, p);
-        try testing.expectEqual(expected == null, rest == null);
-        try testing.expectEqual(rest != null, path_cmp.within(root, p));
+        try expect.equal(expected == null, rest == null);
+        try expect.equal(rest != null, path_cmp.within(root, p));
         const r = rest orelse continue;
         // A slice of the path, its tail, and never starting at a
         // separator.
-        try testing.expectEqual(@intFromPtr(p.ptr) + p.len, @intFromPtr(r.ptr) + r.len);
+        try expect.equal(@intFromPtr(p.ptr) + p.len, @intFromPtr(r.ptr) + r.len);
         try testing.expectEqualStrings(expected.?, r);
         if (r.len != 0) try testing.expect(!path_cmp.isSep(r[0]));
         // And what was cut off it is the root: the rest never begins
@@ -666,7 +667,7 @@ test "an ignore list agrees with the reference over every short pattern and path
             }
             if (!valid or end == root.len + 1 or subject_buf[end - 1] == std.Io.Dir.path.sep) continue;
             const subject = subject_buf[0..end];
-            testing.expectEqual(try referenceExcludes(gpa, root, pattern, subject), try ignore.excludes(testing.io, root, subject)) catch |err| {
+            expect.equal(try referenceExcludes(gpa, root, pattern, subject), try ignore.excludes(testing.io, root, subject)) catch |err| {
                 std.debug.print("pattern '{s}' subject '{s}'\n", .{ pattern, subject });
                 return err;
             };
@@ -743,7 +744,7 @@ fn fuzzFilter(_: void, c: *Case) !void {
 
     // An ignore list excludes exactly what the reference names, on the
     // path or on any directory above it.
-    try testing.expectEqual(try referenceExcludes(gpa, root, pattern, subject), try ignore.excludes(testing.io, root, subject));
+    try expect.equal(try referenceExcludes(gpa, root, pattern, subject), try ignore.excludes(testing.io, root, subject));
 
     // The root is what was asked for, whatever the patterns say.
     try testing.expect(!try ignore.excludes(testing.io, root, root));
@@ -818,7 +819,7 @@ fn fuzzBaseline(_: void, c: *Case) !void {
     const found = try base.diff(io);
     try matchDiff(root, &expected, found);
     // And the tree is now the baseline: nothing more to say.
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 /// Up to a dozen paths, each a file or a directory below an existing
@@ -934,8 +935,8 @@ fn matchDiff(root: []const u8, expected: *const std.array_hash_map.String(Expect
             std.debug.print("unexpected {t} {s}\n", .{ change.kind, rel });
             return error.TestUnexpectedChange;
         };
-        try testing.expectEqual(wanted.kind, change.kind);
-        try testing.expectEqual(wanted.target, change.target);
+        try expect.equal(wanted.kind, change.kind);
+        try expect.equal(wanted.target, change.target);
     }
     for (expected.keys()) |key| {
         for (found) |change| {
@@ -945,7 +946,7 @@ fn matchDiff(root: []const u8, expected: *const std.array_hash_map.String(Expect
             return error.TestMissedChange;
         }
     }
-    try testing.expectEqual(expected.count(), found.len);
+    try expect.equal(expected.count(), found.len);
 }
 
 test "a checkpoint token reads back as itself or not at all" {
@@ -977,7 +978,7 @@ fn fuzzCheckpoint(_: void, c: *Case) !void {
         end += piece.len;
     }
     var parsed = Checkpoint.parse(gpa, buf[0..end]) catch |err| {
-        try testing.expectEqual(error.InvalidCheckpoint, err);
+        try expect.equal(error.InvalidCheckpoint, err);
         return;
     };
     defer parsed.deinit();
@@ -1009,7 +1010,7 @@ fn fuzzBaselineStorage(_: void, c: *Case) !void {
         const wrapped = try baseline_format.encode(gpa, .{ .platform = baseline_format.platform, .root = root, .recursive = true, .max_dir_entries = 4096, .ignore = &.{}, .only = &.{}, .dirs = &.{.{ .path = root, .truncated = false, .check_contents = false, .entries = &.{.{ .name = bytes, .meta = .of(meta) }} }} });
         defer gpa.free(wrapped);
         var structured = baseline_format.parse(gpa, wrapped) catch |err| {
-            try testing.expectEqual(error.InvalidBaseline, err);
+            try expect.equal(error.InvalidBaseline, err);
             return;
         };
         defer structured.deinit();

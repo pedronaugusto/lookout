@@ -337,6 +337,7 @@ const Matcher = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 
 fn sep(comptime p: []const u8) []const u8 {
@@ -424,7 +425,7 @@ test "a question mark is one character, not one byte" {
     var f = try expectCompiled(.{ .ignore = &.{"caf?"} });
     defer f.deinit();
     // Exact UTF-8 mode keeps the precomposed scalar intact.
-    try testing.expectEqual(true, try f.excludes(testing.io, sep("/w"), sep("/w/caf\u{e9}")));
+    try expect.equal(true, try f.excludes(testing.io, sep("/w"), sep("/w/caf\u{e9}")));
     try testing.expect(try f.excludes(testing.io, sep("/w"), sep("/w/caf\u{3b1}")));
 }
 
@@ -453,11 +454,11 @@ test "two stars inside a name are one star, as in git" {
 
 test "a pattern git refuses is refused by name" {
     for ([_][]const u8{ "[abc", "[[:nope:]]" }) |pattern| {
-        try testing.expectError(error.InvalidPattern, compile(testing.allocator, .{ .ignore = &.{pattern} }));
-        try testing.expectError(error.InvalidPattern, compile(testing.allocator, .{ .only = &.{pattern} }));
+        try expect.failure(error.InvalidPattern, compile(testing.allocator, .{ .ignore = &.{pattern} }));
+        try expect.failure(error.InvalidPattern, compile(testing.allocator, .{ .only = &.{pattern} }));
     }
     if (builtin.target.os.tag != .windows) {
-        try testing.expectError(error.InvalidPattern, compile(testing.allocator, .{ .ignore = &.{"a\\"} }));
+        try expect.failure(error.InvalidPattern, compile(testing.allocator, .{ .ignore = &.{"a\\"} }));
         // An escape makes a wildcard literal.
         var f = try expectCompiled(.{ .ignore = &.{"\\*.tmp"} });
         defer f.deinit();
@@ -480,7 +481,7 @@ test "a name built against the wildcards costs no more than its length" {
     inline for (.{ "*a*a*a*a*a*a*a*a*b", "*a*a*a*a*a*a*a*a*" }, .{ false, true }) |pattern, expected| {
         var f = try expectCompiled(.{ .ignore = &.{pattern} });
         defer f.deinit();
-        try testing.expectEqual(expected, try f.excludes(testing.io, root, name));
+        try expect.equal(expected, try f.excludes(testing.io, root, name));
     }
     var g = try expectCompiled(.{ .ignore = &.{sep("**/a*a*a*a*a*a*b")} });
     defer g.deinit();
@@ -570,17 +571,17 @@ test "the predicate is asked about every ancestor" {
 test "a pattern is matched the way the file system compares names" {
     var f = try expectCompiled(.{ .ignore = &.{"*.TMP"} });
     defer f.deinit();
-    try testing.expectEqual(false, try f.excludes(testing.io, sep("/w"), sep("/w/notes.tmp")));
+    try expect.equal(false, try f.excludes(testing.io, sep("/w"), sep("/w/notes.tmp")));
 
     var g = try expectCompiled(.{ .ignore = &.{"Node_Modules"} });
     defer g.deinit();
-    try testing.expectEqual(false, try g.excludes(testing.io, sep("/w"), sep("/w/node_modules/a.js")));
+    try expect.equal(false, try g.excludes(testing.io, sep("/w"), sep("/w/node_modules/a.js")));
 
     // A Latin-1 letter written composed in the pattern and decomposed in
     // the name, as a volume that stores it decomposed spells it.
     var h = try expectCompiled(.{ .ignore = &.{"caf\u{e9}"} });
     defer h.deinit();
-    try testing.expectEqual(false, try h.excludes(testing.io, sep("/w"), sep("/w/cafe\u{301}/a")));
+    try expect.equal(false, try h.excludes(testing.io, sep("/w"), sep("/w/cafe\u{301}/a")));
     // A name that is not UTF-8 is matched byte for byte.
     var raw = try expectCompiled(.{ .ignore = &.{"\xff*"} });
     defer raw.deinit();
@@ -648,7 +649,7 @@ test "normalized root policies preserve grammar classes and raw patterns" {
     var override = try compilePolicy(gpa, .{ .ignore = &.{"[É]"}, .case = .sensitive, .normalization = .nfc }, .{ .case_sensitive = false });
     defer override.deinit();
     try testing.expect(!try override.excludes(testing.io, sep("/w"), sep("/w/e\u{301}")));
-    try testing.expectError(error.InvalidPattern, compilePolicy(gpa, .{ .ignore = &.{"[q\u{301}]"} }, .{ .normalization = .nfc }));
+    try expect.failure(error.InvalidPattern, compilePolicy(gpa, .{ .ignore = &.{"[q\u{301}]"} }, .{ .normalization = .nfc }));
     var multi = try compilePolicy(gpa, .{ .ignore = &.{"[q\u{301}]"} }, .{});
     defer multi.deinit();
 }

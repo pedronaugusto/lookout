@@ -11,6 +11,7 @@
 //! deleted between two ticks is never seen at all.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -50,7 +51,7 @@ test "a zero polling interval still sleeps between quiet scans" {
     const io = std.testing.io;
     var p = try Poll.init(std.testing.allocator, io, .{ .poll_interval = .fromMilliseconds(0) });
     defer p.deinit(io);
-    try std.testing.expectEqual(@as(u32, 1), p.interval_ms);
+    try expect.equal(@as(u32, 1), p.interval_ms);
 }
 
 const shakedown = @import("shakedown");
@@ -108,7 +109,7 @@ test "polling racy entries compare bytes even when size and timestamps match" {
             const watch_path = if (scope == 2) file_path else if (scope == 1) root else nested;
             try p.add(timed, .fromRaw(0), watch_path, .{ .recursive = scope == 1 }, &batch);
             try p.scan(timed, &batch);
-            try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+            try expect.equal(@as(usize, 0), batch.events.items.len);
 
             const file = try tmp.dir.openFile(io, "nested/file", .{ .mode = .read_write });
             defer file.close(io);
@@ -119,13 +120,13 @@ test "polling racy entries compare bytes even when size and timestamps match" {
                 // where the timestamps first become strictly older.
                 if (index == 2) clock.advance(.fromMilliseconds(500));
                 try p.scan(timed, &batch);
-                try testing.expectEqual(@as(usize, 1), batch.events.items.len);
-                try testing.expectEqual(lookout.Kind.modified, batch.events.items[0].kind);
+                try expect.equal(@as(usize, 1), batch.events.items.len);
+                try expect.equal(lookout.Kind.modified, batch.events.items[0].kind);
                 try testing.expectEqualStrings(file_path, batch.events.items[0].path);
             }
             batch.reset(gpa);
             try p.scan(timed, &batch);
-            try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+            try expect.equal(@as(usize, 0), batch.events.items.len);
         }
     };
 }
@@ -300,13 +301,13 @@ test "a failed polling removal allocation releases its staged path" {
 
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     poll.gpa = failing.allocator();
-    try testing.expectError(error.OutOfMemory, poll.checkRoots(io, &batch));
-    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    try testing.expectEqual(@as(usize, 0), batch.events.items.len);
-    try testing.expectEqual(@as(usize, 1), poll.registrationCount());
+    try expect.failure(error.OutOfMemory, poll.checkRoots(io, &batch));
+    try expect.equal(failing.allocated_bytes, failing.freed_bytes);
+    try expect.equal(@as(usize, 0), batch.events.items.len);
+    try expect.equal(@as(usize, 1), poll.registrationCount());
     poll.gpa = testing.allocator;
     try poll.checkRoots(io, &batch);
-    try testing.expectEqual(@as(usize, 1), batch.events.items.len);
-    try testing.expectEqual(lookout.Kind.removed, batch.events.items[0].kind);
-    try testing.expectEqual(@as(usize, 0), poll.registrationCount());
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(lookout.Kind.removed, batch.events.items[0].kind);
+    try expect.equal(@as(usize, 0), poll.registrationCount());
 }

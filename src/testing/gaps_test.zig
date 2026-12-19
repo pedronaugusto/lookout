@@ -6,6 +6,7 @@
 //! one backend, or one shared rule, was wrong.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const wait = @import("timeout.zig");
 const builtin = @import("builtin");
 
@@ -319,12 +320,12 @@ test "a slow write is one event, and it arrives after the writing stops" {
     while (try pace.running()) {
         for (try pace.poll(io, ms(100))) |event| {
             if (!std.mem.eql(u8, event.path, wanted)) continue;
-            try std.testing.expectEqual(Kind.modified, event.kind);
+            try expect.equal(Kind.modified, event.kind);
             seen += 1;
         }
     }
     if (seen == 0) return wait.missed(&watcher);
-    try std.testing.expectEqual(@as(usize, 1), seen);
+    try expect.equal(@as(usize, 1), seen);
 }
 
 test "a burst of renames is paired across the reads it is split over" {
@@ -417,9 +418,9 @@ test "a burst of renames is paired across the reads it is split over" {
     if (overflow != 0 or unpaired != 0) {
         std.debug.print("{d} paired, {d} unpaired, {d} overflow\n", .{ renamed, unpaired, overflow });
     }
-    try std.testing.expectEqual(@as(usize, 0), overflow);
-    try std.testing.expectEqual(@as(usize, 0), unpaired);
-    try std.testing.expectEqual(pairs, renamed);
+    try expect.equal(@as(usize, 0), overflow);
+    try expect.equal(@as(usize, 0), unpaired);
+    try expect.equal(pairs, renamed);
 }
 
 test "the entry budget is one directory's, not a whole recursive watch's" {
@@ -482,7 +483,7 @@ test "the entry budget is one directory's, not a whole recursive watch's" {
                 @tagName(backend), tally.overflow,
             });
         }
-        try std.testing.expectEqual(@as(usize, 0), tally.overflow);
+        try expect.equal(@as(usize, 0), tally.overflow);
     }
 }
 
@@ -530,7 +531,7 @@ test "a root deleted and recreated inside one window is not a move" {
             for (try pace.poll(io, ms(200))) |event| {
                 if (!std.mem.eql(u8, event.path, target)) continue;
                 if (event.kind != .renamed) continue;
-                try std.testing.expectEqual(
+                try expect.equal(
                     lookout.reportsRootMove(backend),
                     lookout.RootMove.renamed,
                 );
@@ -583,7 +584,7 @@ test "the inotify queue filled past its limit is one overflow, and the watch goe
     // much was dropped while it sat there.
     var tally: Tally = .{};
     try tally.drain(io, &watcher);
-    try std.testing.expectEqual(@as(usize, 1), tally.overflow);
+    try expect.equal(@as(usize, 1), tally.overflow);
     try std.testing.expect(tally.created <= limit);
 
     // The watch is what it was: what happens next is reported.
@@ -682,7 +683,7 @@ test "the delivery buffer is the size the caller asked for" {
         if (tally.created != burst) try std.testing.expect(tally.overflow > 0);
         // And the overflow is the system's: reported when it said it lost
         // track, and only then, since lookout's buffer lost nothing.
-        try std.testing.expectEqual(held.lost_track, tally.overflow > 0);
+        try expect.equal(held.lost_track, tally.overflow > 0);
         // What arrived between the look and the poll is reported too.
         try std.testing.expect(tally.created >= held.created);
         try std.testing.expect(tally.created <= burst);
@@ -843,7 +844,7 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
             if (answer) |events| {
                 try testing.expect(events.len != 0);
                 break;
-            } else |err| try testing.expectEqual(error.OutOfMemory, err);
+            } else |err| try expect.equal(error.OutOfMemory, err);
 
             // A wake must not let a retry return before its loss notice.
             watcher.wake();
@@ -851,7 +852,7 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
             var last = false;
             var overflow = false;
             for (try watcher.poll(io, ms(0))) |event| {
-                try testing.expectEqual(id, event.id);
+                try expect.equal(id, event.id);
                 if (event.kind == .overflow) {
                     try testing.expectEqualStrings(root, event.path);
                     overflow = true;
@@ -902,7 +903,7 @@ test "allocation failure during delivery keeps every root pending through failed
         const last = try wait.add(&watcher, io, b, .{});
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "a/change", .data = "x" });
         failing.fail_index = failing.alloc_index;
-        try testing.expectError(error.OutOfMemory, watcher.poll(io, ms(0)));
+        try expect.failure(error.OutOfMemory, watcher.poll(io, ms(0)));
         failing.fail_index = failing.alloc_index + fail_index;
         watcher.wake();
         const answer = watcher.poll(io, ms(0));
@@ -910,11 +911,11 @@ test "allocation failure during delivery keeps every root pending through failed
         if (answer) |events| {
             try expectRecoveredRoots(events, first, last);
             break;
-        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        } else |err| try expect.equal(error.OutOfMemory, err);
         watcher.wake();
         try expectRecoveredRoots(try watcher.poll(io, ms(0)), first, last);
         watcher.remove(io, first);
-        try testing.expectEqual(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+        try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
     }
     try testing.expect(fail_index > 0);
 }
@@ -923,7 +924,7 @@ fn expectRecoveredRoots(events: []const lookout.Event, first: lookout.WatchId, l
     var saw_first = false;
     var saw_last = false;
     for (events) |event| {
-        try std.testing.expectEqual(Kind.overflow, event.kind);
+        try expect.equal(Kind.overflow, event.kind);
         if (event.id == first) saw_first = true;
         if (event.id == last) saw_last = true;
     }
@@ -948,12 +949,12 @@ test "recovery remains visible while a watch is waiting for its path" {
     defer watcher.deinit(io);
     const id = try wait.add(&watcher, io, waiting, .{ .pending = true });
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, watcher.poll(io, ms(0)));
+    try expect.failure(error.OutOfMemory, watcher.poll(io, ms(0)));
     failing.fail_index = std.math.maxInt(usize);
     const events = try watcher.poll(io, ms(1));
-    try testing.expectEqual(@as(usize, 1), events.len);
-    try testing.expectEqual(id, events[0].id);
-    try testing.expectEqual(Kind.overflow, events[0].kind);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(id, events[0].id);
+    try expect.equal(Kind.overflow, events[0].kind);
     try testing.expectEqualStrings(waiting, events[0].path);
 }
 
@@ -1035,5 +1036,5 @@ test "filesystem identity canonicalizes existing Unicode root aliases before cla
     var watcher = try Watcher.init(gpa, std.testing.io, .{ .backend = .poll });
     defer watcher.deinit(io);
     _ = try wait.add(&watcher, io, stored, .{});
-    try std.testing.expectError(error.PathAlreadyWatched, wait.add(&watcher, io, alias, .{}));
+    try expect.failure(error.PathAlreadyWatched, wait.add(&watcher, io, alias, .{}));
 }

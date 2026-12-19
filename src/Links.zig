@@ -15,6 +15,7 @@
 //! under two names by one watch.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const assert = aegis.assert.invariant;
@@ -603,17 +604,17 @@ test "a link is followed only into a directory the watch does not reach" {
         defer gpa.free(subject);
         const verdict = try l.consider(io, subject);
         defer if (verdict == .follow) gpa.free(verdict.follow.target);
-        try testing.expectEqual(case.verdict, std.meta.activeTag(verdict));
+        try expect.equal(case.verdict, std.meta.activeTag(verdict));
     }
     const plain = try std.Io.Dir.path.join(gpa, &.{ root, "plain" });
     defer gpa.free(plain);
-    try testing.expectEqual(Verdict.none, try l.consider(io, plain));
+    try expect.equal(Verdict.none, try l.consider(io, plain));
 
     // Past the most a watch follows, the one link that would be followed is not.
     l.limit = .init(0);
     const out = try std.Io.Dir.path.join(gpa, &.{ root, "out" });
     defer gpa.free(out);
-    try testing.expectEqual(Verdict.full, try l.consider(io, out));
+    try expect.equal(Verdict.full, try l.consider(io, out));
 }
 
 test "one directory has one identity by every name, and another has its own" {

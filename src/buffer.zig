@@ -62,6 +62,7 @@ fn wholeWords(size: Bytes) Bytes {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 const example: Bounds = .{ .min = .fromRaw(4 * 1024), .max = .fromRaw(16 * 1024 * 1024), .default = .fromRaw(64 * 1024) };
 
@@ -70,20 +71,20 @@ fn bytes(n: usize) Bytes {
 }
 
 test "zero is the default, and the default is passed on unchanged" {
-    try testing.expectEqual(example.default, clamp(bytes(0), example));
-    try testing.expectEqual(example.default, clamp(example.default, example));
+    try expect.equal(example.default, clamp(bytes(0), example));
+    try expect.equal(example.default, clamp(example.default, example));
 }
 
 test "a size outside the range is brought to the nearer end" {
-    try testing.expectEqual(example.min, clamp(bytes(1), example));
-    try testing.expectEqual(example.min, clamp(try example.min.sub(bytes(1)), example));
-    try testing.expectEqual(example.max, clamp(try example.max.add(bytes(1)), example));
-    try testing.expectEqual(example.max, clamp(bytes(std.math.maxInt(usize)), example));
+    try expect.equal(example.min, clamp(bytes(1), example));
+    try expect.equal(example.min, clamp(try example.min.sub(bytes(1)), example));
+    try expect.equal(example.max, clamp(try example.max.add(bytes(1)), example));
+    try expect.equal(example.max, clamp(bytes(std.math.maxInt(usize)), example));
 }
 
 test "a size that is not a whole number of words is rounded down" {
-    try testing.expectEqual(bytes(8 * 1024), clamp(bytes(8 * 1024 + 3), example));
-    try testing.expectEqual(bytes(8 * 1024 + 4), clamp(bytes(8 * 1024 + 7), example));
+    try expect.equal(bytes(8 * 1024), clamp(bytes(8 * 1024 + 3), example));
+    try expect.equal(bytes(8 * 1024 + 4), clamp(bytes(8 * 1024 + 7), example));
     // Rounding never takes a size below the floor.
     try testing.expect(clamp(try example.min.add(bytes(1)), example).compare(example.min) != .lt);
 }

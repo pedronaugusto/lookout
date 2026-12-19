@@ -3,6 +3,7 @@
 //! git's file-monitor question asks them.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 
 const lookout = @import("../lookout.zig");
@@ -94,7 +95,7 @@ test "since answers what changed after a clock, and sync makes it reach a write 
         defer outside.cleanup();
         const elsewhere = try outside.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(elsewhere);
-        try testing.expectError(error.SyncTimeout, watcher.sync(io, elsewhere, ms(50)));
+        try expect.failure(error.SyncTimeout, watcher.sync(io, elsewhere, ms(50)));
 
         poller.stop(thread);
         stopped = true;
@@ -115,10 +116,10 @@ test "a sync no poll answers times out and leaves no file behind" {
     var watcher = try Watcher.init(gpa, io, .{ .history = 10 });
     defer watcher.deinit(io);
     _ = try watcher.add(io, root, .{});
-    try testing.expectError(error.SyncTimeout, watcher.sync(io, root, ms(20)));
+    try expect.failure(error.SyncTimeout, watcher.sync(io, root, ms(20)));
     var it = tmp.dir.iterate();
     try testing.expect(try it.next(io) == null);
-    try testing.expectError(error.RelativePath, watcher.sync(io, "relative", ms(20)));
+    try expect.failure(error.RelativePath, watcher.sync(io, "relative", ms(20)));
     // What the timed-out sync wrote and removed is never handed out.
     var pace: shared.Pace = try .start(&watcher);
     defer pace.end();
@@ -140,5 +141,5 @@ test "a watcher without a history has no clock and answers nothing" {
     const id = try watcher.add(io, root, .{});
     try testing.expect(watcher.clock(io) == null);
     try testing.expect(try watcher.since(io, gpa, id, .{ .epoch = 0, .tick = 0 }) == null);
-    try testing.expectError(error.NoHistory, watcher.sync(io, root, ms(20)));
+    try expect.failure(error.NoHistory, watcher.sync(io, root, ms(20)));
 }

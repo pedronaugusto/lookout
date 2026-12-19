@@ -94,6 +94,7 @@ pub fn encode(out: []u8, record: Record) usize {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "two records in one read" {
     var buffer: [128]u8 = undefined;
@@ -103,12 +104,12 @@ test "two records in one read" {
 
     var it = iterate(buffer[0..len]);
     const first = (try it.next()).?;
-    try testing.expectEqual(@as(i32, 3), first.wd);
+    try expect.equal(@as(i32, 3), first.wd);
     try testing.expectEqualStrings("one.txt", first.name.?);
     const second = (try it.next()).?;
-    try testing.expectEqual(@as(u32, 7), second.cookie);
+    try expect.equal(@as(u32, 7), second.cookie);
     try testing.expectEqualStrings("two.txt", second.name.?);
-    try testing.expectEqual(@as(?Record, null), try it.next());
+    try expect.equal(@as(?Record, null), try it.next());
 }
 
 test "an event about the watched path itself names nothing" {
@@ -117,7 +118,7 @@ test "an event about the watched path itself names nothing" {
 
     var it = iterate(buffer[0..len]);
     const record = (try it.next()).?;
-    try testing.expectEqual(@as(?[]const u8, null), record.name);
+    try expect.equal(@as(?[]const u8, null), record.name);
 }
 
 test "a name that runs past the end of the read is a named error" {
@@ -125,7 +126,7 @@ test "a name that runs past the end of the read is a named error" {
     const len = encode(&buffer, .{ .wd = 1, .mask = 0x100, .cookie = 0, .name = "notes.txt" });
 
     var it = iterate(buffer[0 .. len - 3]);
-    try testing.expectError(error.TruncatedRecord, it.next());
+    try expect.failure(error.TruncatedRecord, it.next());
 }
 
 test "a read that ends part-way through a header is a named error" {
@@ -133,5 +134,5 @@ test "a read that ends part-way through a header is a named error" {
     _ = encode(&buffer, .{ .wd = 1, .mask = 0x100, .cookie = 0, .name = "a" });
 
     var it = iterate(buffer[0 .. header_len - 1]);
-    try testing.expectError(error.TruncatedRecord, it.next());
+    try expect.failure(error.TruncatedRecord, it.next());
 }

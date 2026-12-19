@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const seam = @import("airlock.testing");
 const Baseline = @import("Baseline.zig");
@@ -53,7 +54,7 @@ test "a seeded baseline has nothing to report until something changes" {
 
     var base = try Baseline.seed(gpa, io, root, .{});
     defer base.deinit();
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 test "a diff names what was created, changed and removed" {
@@ -74,14 +75,14 @@ test "a diff names what was created, changed and removed" {
     try tmp.dir.deleteFile(io, "old.txt");
 
     const changes = try base.diff(io);
-    try testing.expectEqual(@as(usize, 3), changes.len);
+    try expect.equal(@as(usize, 3), changes.len);
     try testing.expect(try holds(changes, root, "new.txt", .created));
     try testing.expect(try holds(changes, root, "kept.txt", .modified));
     try testing.expect(try holds(changes, root, "old.txt", .removed));
 
     // The baseline is now what it found, so the same diff twice says
     // nothing the second time.
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 test "a rewrite that keeps the size and the modification time is a modification" {
@@ -105,7 +106,7 @@ test "a rewrite that keeps the size and the modification time is a modification"
     try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = was.mtime } });
 
     const changes = try base.diff(io);
-    try testing.expectEqual(@as(usize, 1), changes.len);
+    try expect.equal(@as(usize, 1), changes.len);
     try testing.expect(try holds(changes, root, "a.txt", .modified));
 }
 
@@ -132,7 +133,7 @@ test "a recursive baseline follows subdirectories" {
     var shallow = try Baseline.seed(gpa, io, root, .{});
     defer shallow.deinit();
     try tmp.dir.writeFile(io, .{ .sub_path = "sub/deeper/b.txt", .data = "two" });
-    try testing.expectEqual(@as(usize, 0), (try shallow.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try shallow.diff(io)).len);
 }
 
 test "a removed directory takes everything it held with it" {
@@ -202,15 +203,15 @@ test "a change says whether its path is a file or a directory, gone or not" {
     try tmp.dir.createDir(io, "turns.txt", .default_dir);
 
     const changes = try base.diff(io);
-    try testing.expectEqual(Target.directory, try targetOf(changes, root, "tree"));
-    try testing.expectEqual(Target.directory, try targetOf(changes, root, "tree/deep"));
-    try testing.expectEqual(Target.file, try targetOf(changes, root, "tree/a.txt"));
-    try testing.expectEqual(Target.file, try targetOf(changes, root, "tree/deep/b.txt"));
-    try testing.expectEqual(Target.file, try targetOf(changes, root, "edited.txt"));
-    try testing.expectEqual(Target.directory, try targetOf(changes, root, "made"));
-    try testing.expectEqual(Target.directory, try targetOf(changes, root, "made/inner"));
+    try expect.equal(Target.directory, try targetOf(changes, root, "tree"));
+    try expect.equal(Target.directory, try targetOf(changes, root, "tree/deep"));
+    try expect.equal(Target.file, try targetOf(changes, root, "tree/a.txt"));
+    try expect.equal(Target.file, try targetOf(changes, root, "tree/deep/b.txt"));
+    try expect.equal(Target.file, try targetOf(changes, root, "edited.txt"));
+    try expect.equal(Target.directory, try targetOf(changes, root, "made"));
+    try expect.equal(Target.directory, try targetOf(changes, root, "made/inner"));
     // A name that changed kind is what it is now.
-    try testing.expectEqual(Target.directory, try targetOf(changes, root, "turns.txt"));
+    try expect.equal(Target.directory, try targetOf(changes, root, "turns.txt"));
     for (changes) |change| try testing.expect(change.target != .unknown);
 }
 
@@ -235,7 +236,7 @@ test "a filter keeps a subtree out of the diff" {
     try tmp.dir.writeFile(io, .{ .sub_path = "keep/b.txt", .data = "three" });
 
     const changes = try base.diff(io);
-    try testing.expectEqual(@as(usize, 1), changes.len);
+    try expect.equal(@as(usize, 1), changes.len);
     try testing.expect(try holds(changes, root, "keep/b.txt", .created));
 }
 
@@ -258,7 +259,7 @@ test "an only filter traverses ancestors of matching descendants" {
     try tmp.dir.writeFile(io, .{ .sub_path = "src/deep/notes.txt", .data = "ignored" });
 
     const changes = try base.diff(io);
-    try testing.expectEqual(@as(usize, 1), changes.len);
+    try expect.equal(@as(usize, 1), changes.len);
     try testing.expect(try holds(changes, root, "src/deep/main.zig", .created));
 }
 
@@ -303,9 +304,9 @@ test "a baseline whose root is gone says so" {
 
     try tmp.dir.deleteTree(io, "target");
     const changes = try base.diff(io);
-    try testing.expectEqual(@as(usize, 1), changes.len);
+    try expect.equal(@as(usize, 1), changes.len);
     try testing.expectEqualStrings(root, changes[0].path);
-    try testing.expectEqual(Kind.removed, changes[0].kind);
+    try expect.equal(Kind.removed, changes[0].kind);
 }
 
 test "a baseline reports its root removal only once" {
@@ -319,13 +320,13 @@ test "a baseline reports its root removal only once" {
     var base = try Baseline.seed(gpa, io, root, .{});
     defer base.deinit();
     try tmp.dir.deleteTree(io, "target");
-    try testing.expectEqual(@as(usize, 1), (try base.diff(io)).len);
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 1), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
     try tmp.dir.createDirPath(io, "target");
     _ = try base.diff(io);
     try tmp.dir.deleteTree(io, "target");
-    try testing.expectEqual(@as(usize, 1), (try base.diff(io)).len);
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 1), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 test "seeding a file rather than a directory is refused" {
@@ -337,7 +338,7 @@ test "seeding a file rather than a directory is refused" {
     const path = try tmp.dir.realPathFileAlloc(io, "a.txt", gpa);
     defer gpa.free(path);
 
-    try testing.expectError(error.NotDir, Baseline.seed(gpa, io, path, .{}));
+    try expect.failure(error.NotDir, Baseline.seed(gpa, io, path, .{}));
 }
 
 test "directory access failures are not removals" {
@@ -361,10 +362,10 @@ test "directory access failures are not removals" {
                 .times = 0,
             }} });
             defer fio.deinit();
-            try testing.expectError(failure, base.diff(fio.io()));
-            try testing.expectEqual(before, base.dirs.count());
-            try testing.expectEqual(@as(usize, 0), count(base.changes.items, .removed));
-            try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+            try expect.failure(failure, base.diff(fio.io()));
+            try expect.equal(before, base.dirs.count());
+            try expect.equal(@as(usize, 0), count(base.changes.items, .removed));
+            try expect.equal(@as(usize, 0), (try base.diff(io)).len);
         }
     }
 }
@@ -388,11 +389,11 @@ test "a failed baseline traversal leaves changes for the retry" {
         .times = 0,
     }} });
     defer fio.deinit();
-    try testing.expectError(error.AccessDenied, base.diff(fio.io()));
+    try expect.failure(error.AccessDenied, base.diff(fio.io()));
     const changes = try base.diff(io);
     try testing.expect(try holds(changes, root, "new", .created));
     try testing.expect(try holds(changes, root, "blocked/new", .created));
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 test "a failed baseline allocation leaves every change for the retry" {
@@ -423,12 +424,12 @@ test "a failed baseline allocation leaves every change for the retry" {
             try testing.expect(!failing.has_induced_failure);
             break;
         } else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
+            try expect.equal(error.OutOfMemory, err);
             const changes = try base.diff(io);
             try testing.expect(try holds(changes, root, "old", .removed));
             try testing.expect(try holds(changes, root, "new", .created));
             try testing.expect(try holds(changes, root, "sub/changed", .modified));
-            try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+            try expect.equal(@as(usize, 0), (try base.diff(io)).len);
         }
     }
 }
@@ -450,13 +451,13 @@ test "a truncated baseline keeps remembered subtrees until a complete scan" {
     base.max_dir_entries = 0;
     const incomplete = try base.diff(io);
     try testing.expect(count(incomplete, .overflow) > 0);
-    try testing.expectEqual(@as(usize, 0), count(incomplete, .removed));
-    try testing.expectEqual(@as(usize, 3), base.dirs.count());
+    try expect.equal(@as(usize, 0), count(incomplete, .removed));
+    try expect.equal(@as(usize, 3), base.dirs.count());
     try tmp.dir.deleteFile(io, "sub/deep/kept");
     base.max_dir_entries = 4096;
     const complete = try base.diff(io);
     try testing.expect(try holds(complete, root, "sub/deep/kept", .removed));
-    try testing.expectEqual(@as(usize, 0), (try base.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
 }
 
 test "a saved baseline reports changes since last run and replaces its file" {
@@ -486,23 +487,23 @@ test "a saved baseline reports changes since last run and replaces its file" {
     var loaded = try Baseline.load(gpa, io, file, root, options);
     defer loaded.deinit();
     const changes = try loaded.diff(io);
-    try testing.expectEqual(@as(usize, 4), changes.len);
+    try expect.equal(@as(usize, 4), changes.len);
     try testing.expect(try holds(changes, root, "sub/gone", .removed));
-    try testing.expectEqual(Target.file, try targetOf(changes, root, "sub/gone"));
+    try expect.equal(Target.file, try targetOf(changes, root, "sub/gone"));
     try testing.expect(try holds(changes, root, "sub", .removed));
     try testing.expect(try holds(changes, root, "kept", .modified));
     try testing.expect(try holds(changes, root, "new", .created));
     try loaded.save(io, file, .{});
     var again = try Baseline.load(gpa, io, file, root, options);
     defer again.deinit();
-    try testing.expectEqual(@as(usize, 0), (try again.diff(io)).len);
-    try testing.expectError(error.ForeignBaseline, Baseline.load(gpa, io, file, parent, options));
-    try testing.expectError(error.ForeignBaseline, Baseline.load(gpa, io, file, root, .{}));
+    try expect.equal(@as(usize, 0), (try again.diff(io)).len);
+    try expect.failure(error.ForeignBaseline, Baseline.load(gpa, io, file, parent, options));
+    try expect.failure(error.ForeignBaseline, Baseline.load(gpa, io, file, root, .{}));
     try tmp.dir.deleteTree(io, "tree");
     var missing = try Baseline.load(gpa, io, file, root, options);
     defer missing.deinit();
-    try testing.expectEqual(@as(usize, 1), (try missing.diff(io)).len);
-    try testing.expectEqual(@as(usize, 0), (try missing.diff(io)).len);
+    try expect.equal(@as(usize, 1), (try missing.diff(io)).len);
+    try expect.equal(@as(usize, 0), (try missing.diff(io)).len);
 }
 
 test "a cancel that lands on a saved baseline's length is load's Canceled" {
@@ -526,7 +527,7 @@ test "a cancel that lands on a saved baseline's length is load's Canceled" {
         .fault = .cancel,
     }} });
     defer fio.deinit();
-    try testing.expectError(error.Canceled, Baseline.load(gpa, fio.io(), file, root, .{}));
+    try expect.failure(error.Canceled, Baseline.load(gpa, fio.io(), file, root, .{}));
     var loaded = try Baseline.load(gpa, testing.io, file, root, .{});
     defer loaded.deinit();
 }
@@ -552,8 +553,8 @@ test "a cancel while the root's names are measured is returned, not taken for na
         if (Baseline.seed(gpa, fio.io(), root, .{})) |seeded| {
             var base = seeded;
             defer base.deinit();
-            try testing.expectEqual(@as(usize, 0), fio.fired().len);
-        } else |err| try testing.expectEqual(error.Canceled, err);
+            try expect.equal(@as(usize, 0), fio.fired().len);
+        } else |err| try expect.equal(error.Canceled, err);
     }
 }
 
@@ -564,15 +565,15 @@ test "baseline storage refuses corrupt foreign and old files by name" {
     const bytes = try format.encode(gpa, state);
     defer gpa.free(bytes);
     bytes[bytes.len - 1] ^= 1;
-    try testing.expectError(error.InvalidBaseline, format.parse(gpa, bytes));
+    try expect.failure(error.InvalidBaseline, format.parse(gpa, bytes));
     bytes[bytes.len - 1] ^= 1;
     bytes[8] = 0;
-    try testing.expectError(error.UnsupportedBaselineVersion, format.parse(gpa, bytes));
+    try expect.failure(error.UnsupportedBaselineVersion, format.parse(gpa, bytes));
     var foreign = state;
     foreign.platform = "foreign";
     const other = try format.encode(gpa, foreign);
     defer gpa.free(other);
-    try testing.expectError(error.ForeignBaseline, format.parse(gpa, other));
+    try expect.failure(error.ForeignBaseline, format.parse(gpa, other));
 }
 
 test "a failed baseline replacement leaves the previous file intact" {
@@ -598,11 +599,11 @@ test "a failed baseline replacement leaves the previous file intact" {
         .{ .at = .{ .nth = .{ .call = .fileWritePositional, .n = 2 } }, .fault = .{ .fail = error.NoSpaceLeft } },
     } });
     defer fio.deinit();
-    try testing.expectError(error.NoSpaceLeft, b.save(fio.io(), filename, .{}));
+    try expect.failure(error.NoSpaceLeft, b.save(fio.io(), filename, .{}));
     const after = try tmp.dir.readFileAlloc(io, "saved", gpa, .unlimited);
     defer gpa.free(after);
-    try testing.expectEqualSlices(u8, original, after);
-    try testing.expectEqual(@as(usize, 2), try countEntries(tmp.dir)); // tree and saved; no leaked temporary file
+    try expect.equalSlices(u8, original, after);
+    try expect.equal(@as(usize, 2), try countEntries(tmp.dir)); // tree and saved; no leaked temporary file
 }
 
 test "baseline storage validates checksummed paths before trusting them" {
@@ -614,7 +615,7 @@ test "baseline storage validates checksummed paths before trusting them" {
     const state: format.State = .{ .platform = format.platform, .root = root, .recursive = true, .max_dir_entries = 4096, .ignore = &.{}, .only = &.{}, .dirs = &.{directory} };
     const bytes = try format.encode(gpa, state);
     defer gpa.free(bytes);
-    try testing.expectError(error.InvalidBaseline, format.parse(gpa, bytes));
+    try expect.failure(error.InvalidBaseline, format.parse(gpa, bytes));
 }
 
 test "a durable save syncs the file before the replacement and its directory after" {
@@ -651,32 +652,32 @@ test "a durable save syncs the file before the replacement and its directory aft
     {
         const hooked = try seam.Seam.create(gpa, io, .{ .plan = &file_sync });
         defer hooked.destroy();
-        try testing.expectError(error.InputOutput, b.save(hooked.io(), filename, .{ .durable = true }));
+        try expect.failure(error.InputOutput, b.save(hooked.io(), filename, .{ .durable = true }));
         const unchanged = try tmp.dir.readFileAlloc(io, "saved", gpa, .unlimited);
         defer gpa.free(unchanged);
-        try testing.expectEqualSlices(u8, original, unchanged);
-        try testing.expectEqual(@as(usize, 2), try countEntries(tmp.dir));
+        try expect.equalSlices(u8, original, unchanged);
+        try expect.equal(@as(usize, 2), try countEntries(tmp.dir));
     }
     // A failed directory sync comes after the replacement: the new file
     // is what a reader sees, and the save says it is not durable.
     {
         const hooked = try seam.Seam.create(gpa, io, .{ .plan = &.{seam.fail(.sync_dir, 1, seam.io_error)} });
         defer hooked.destroy();
-        try testing.expectError(error.PublishedNotDurable, b.save(hooked.io(), filename, .{ .durable = true }));
+        try expect.failure(error.PublishedNotDurable, b.save(hooked.io(), filename, .{ .durable = true }));
         var replaced = try Baseline.load(gpa, io, filename, root, .{});
         defer replaced.deinit();
-        try testing.expectEqual(@as(usize, 0), (try replaced.diff(io)).len);
+        try expect.equal(@as(usize, 0), (try replaced.diff(io)).len);
     }
     // Two syncs make a durable save, on every platform, and none a plain one.
     {
         const hooked = try seam.Seam.create(gpa, io, .{});
         defer hooked.destroy();
         try b.save(hooked.io(), filename, .{ .durable = true });
-        try testing.expectEqual(@as(u32, 2), hooked.syncs());
+        try expect.equal(@as(u32, 2), hooked.syncs());
         hooked.reset();
         try b.save(hooked.io(), filename, .{});
-        try testing.expectEqual(@as(u32, 0), hooked.syncs());
-        try testing.expectEqual(@as(usize, 2), try countEntries(tmp.dir));
+        try expect.equal(@as(u32, 0), hooked.syncs());
+        try expect.equal(@as(usize, 2), try countEntries(tmp.dir));
     }
 }
 
@@ -713,7 +714,7 @@ test "a save keeps the permissions of the baseline it replaces" {
     for ([_]bool{ false, true }) |durable| {
         try b.save(io, filename, .{ .durable = durable });
         const stat = try tmp.dir.statFile(io, "saved", .{});
-        try testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+        try expect.equal(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
     }
 }
 
@@ -737,14 +738,14 @@ test "baseline storage retains explicit name policy and normalized filter prefer
     defer after.deinit();
     var changed = options;
     changed.filter.normalization = .exact;
-    try testing.expectError(error.ForeignBaseline, Baseline.load(gpa, io, file, root, changed));
+    try expect.failure(error.ForeignBaseline, Baseline.load(gpa, io, file, root, changed));
     changed = options;
     changed.identity = null;
-    try testing.expectError(error.ForeignBaseline, Baseline.load(gpa, io, file, root, changed));
+    try expect.failure(error.ForeignBaseline, Baseline.load(gpa, io, file, root, changed));
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/e\u{301}", .data = "accent" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/e", .data = "plain" });
     const changes = try after.diff(io);
-    try testing.expectEqual(@as(usize, 1), changes.len);
+    try expect.equal(@as(usize, 1), changes.len);
     try testing.expect(std.mem.endsWith(u8, changes[0].path, std.Io.Dir.path.sep_str ++ "e"));
 }
 
@@ -765,7 +766,7 @@ test "a baseline reads and writes the bytes std.json wrote, names that are not U
     try std.testing.expect(std.mem.find(u8, bytes, "{\"size\":3,\"mtime_ns\":1761300000123456789,\"ctime_ns\":-1,\"file_kind\":\"file\",\"racy\":true,\"content_hash\":7}") != null);
     var parsed = try format.parse(gpa, bytes);
     defer parsed.deinit();
-    try std.testing.expectEqualSlices(u8, "a\xffb", parsed.value.dirs[0].entries[1].name);
-    try std.testing.expectEqualSlices(u8, "\xfe", parsed.value.ignore[1]);
-    try std.testing.expectEqual(meta, parsed.value.dirs[0].entries[1].meta.snapshot());
+    try expect.equalSlices(u8, "a\xffb", parsed.value.dirs[0].entries[1].name);
+    try expect.equalSlices(u8, "\xfe", parsed.value.ignore[1]);
+    try expect.equal(meta, parsed.value.dirs[0].entries[1].meta.snapshot());
 }

@@ -1,5 +1,6 @@
 //! Watcher integration scenarios for windows.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const wait = @import("../testing/timeout.zig");
 const windows = std.os.windows;
 const lookout = @import("../lookout.zig");
@@ -43,14 +44,14 @@ test "a read that completes with nothing is an overflow, and the watch reads on"
     while (try pace.running() and overflows == 0) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind != .overflow) continue;
-            try testing.expectEqual(id, event.id);
+            try expect.equal(id, event.id);
             try testing.expectEqualStrings(root, event.path);
-            try testing.expectEqual(Target.directory, event.target);
+            try expect.equal(Target.directory, event.target);
             overflows += 1;
         }
     }
     if (overflows == 0) return wait.missed(&watcher);
-    try testing.expectEqual(@as(usize, 1), overflows);
+    try expect.equal(@as(usize, 1), overflows);
 
     // Re-armed: the watch is still held, and the next change is read.
     try testing.expect(w.watches.contains(id));
@@ -103,7 +104,7 @@ test "a lost read reads the entry counts again, so the budget holds after it" {
         }
     }
     if (created < 3) return wait.missed(&watcher);
-    try testing.expectEqual(@as(usize, 3), created);
+    try expect.equal(@as(usize, 3), created);
     try w.budget.misread(root, true, 0);
 
     try w.overflowForTest(io, id);
@@ -118,7 +119,7 @@ test "a lost read reads the entry counts again, so the budget holds after it" {
     }
     try wait.seen(&watcher, overflowed);
     // Three entries: at the budget, as the folder is.
-    try testing.expectEqual(@as(usize, 3), w.budget.count(root).?);
+    try expect.equal(@as(usize, 3), w.budget.count(root).?);
 
     // So the fourth is past it, and the watch is told.
     try tmp.dir.writeFile(io, .{ .sub_path = "d", .data = "x" });
@@ -147,7 +148,7 @@ test "allocation failure during delivery releases a removed Windows completion" 
     const id = try watcher.add(io, root, .{});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "change", .data = "x" });
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, watcher.poll(io, ms(10_000)));
+    try expect.failure(error.OutOfMemory, watcher.poll(io, ms(10_000)));
     failing.fail_index = std.math.maxInt(usize);
     // The packet has been taken and no replacement read is outstanding.
     // Removing it has no later completion to wait for before freeing it.

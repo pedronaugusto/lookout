@@ -1,5 +1,6 @@
 //! Watcher integration scenarios for fsevents.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const wait = @import("../testing/timeout.zig");
 const Io = std.Io;
 const lookout = @import("../lookout.zig");
@@ -67,8 +68,8 @@ test "FSEvents access failures preserve known paths and report an incomplete ans
             Asking{ .f = f, .io = failing },
         ));
         try access.reportPlain(f, failing, &watcher.batch, .{ .id = id, .path = kept, .flags = flag.item_removed, .event = 0 }, stream);
-        try testing.expectEqual(@as(usize, 1), watcher.batch.events.items.len);
-        try testing.expectEqual(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expect.equal(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
         try testing.expectEqualStrings(root, watcher.batch.events.items[0].path);
         try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
         watcher.batch.reset(gpa);
@@ -82,13 +83,13 @@ test "FSEvents access failures preserve known paths and report an incomplete ans
     }} });
     defer fio.deinit();
     const canceling = fio.io();
-    try testing.expectError(error.Canceled, records.pairs(
+    try expect.failure(error.Canceled, records.pairs(
         .{ .id = id, .path = kept, .flags = flag.item_renamed, .event = 0 },
         .{ .id = id, .path = root, .flags = flag.item_renamed, .event = 0 },
         Asking{ .f = f, .io = canceling },
     ));
-    try testing.expectError(error.Canceled, access.reportPlain(f, canceling, &watcher.batch, .{ .id = id, .path = kept, .flags = flag.item_removed, .event = 0 }, stream));
-    try testing.expectEqual(@as(usize, 0), watcher.batch.events.items.len);
+    try expect.failure(error.Canceled, access.reportPlain(f, canceling, &watcher.batch, .{ .id = id, .path = kept, .flags = flag.item_removed, .event = 0 }, stream));
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
     try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
 }
 
@@ -217,9 +218,9 @@ test "a loss the system reports reads the entry counts again, so the budget hold
         }
     }
     if (created < 3) return wait.missed(&watcher);
-    try testing.expectEqual(@as(usize, 3), created);
+    try expect.equal(@as(usize, 3), created);
     try wait.drain(&watcher, io);
-    try testing.expectEqual(@as(usize, 3), f.budget.count(sub).?);
+    try expect.equal(@as(usize, 3), f.budget.count(sub).?);
     const root_count = f.budget.count(root).?;
 
     // Lost track at `sub`: its count is read again, and nothing above it.
@@ -229,8 +230,8 @@ test "a loss the system reports reads the entry counts again, so the budget hold
         .{ .path = sub, .flags = flag.must_scan_sub_dirs | flag.user_dropped },
     });
     try expectOneOverflow(io, &watcher, tree, root, .directory);
-    try testing.expectEqual(@as(usize, 3), f.budget.count(sub).?);
-    try testing.expectEqual(root_count + 5, f.budget.count(root).?);
+    try expect.equal(@as(usize, 3), f.budget.count(sub).?);
+    try expect.equal(root_count + 5, f.budget.count(root).?);
     try f.budget.misread(root, false, 0);
 
     // So the fourth is past it, and the watch is told.
@@ -260,7 +261,7 @@ test "a loss the system reports reads the entry counts again, so the budget hold
         access.signal(f.sink);
     }
     try expectOneOverflow(io, &watcher, tree, root, .directory);
-    try testing.expectEqual(@as(usize, 4), f.budget.count(sub).?);
+    try expect.equal(@as(usize, 4), f.budget.count(sub).?);
 }
 
 /// No delivery of the system's from here on: the stream stopped, the
@@ -340,9 +341,9 @@ test "a rename whose halves arrive in two deliveries is one rename" {
 
     // Every pair one `renamed`, from its old name to its new one, and
     // nothing else.
-    try testing.expectEqual(@as(usize, pairs), watcher.batch.events.items.len);
+    try expect.equal(@as(usize, pairs), watcher.batch.events.items.len);
     for (watcher.batch.events.items, 0..) |event, i| {
-        try testing.expectEqual(lookout.Kind.renamed, event.kind);
+        try expect.equal(lookout.Kind.renamed, event.kind);
         try testing.expectEqualStrings(after[i], event.path);
         try testing.expectEqualStrings(before[i], event.from.?);
     }
@@ -404,13 +405,13 @@ test "the entry budget is one directory's, with every creation delivered" {
         .overflow => overflow += 1,
         else => {},
     };
-    try testing.expectEqual(@as(usize, 0), overflow);
-    try testing.expectEqual(@as(usize, dirs * files), created);
+    try expect.equal(@as(usize, 0), overflow);
+    try expect.equal(@as(usize, dirs * files), created);
     for (0..dirs) |d| {
         var name: [16]u8 = undefined;
         const dir = try std.Io.Dir.path.join(gpa, &.{ root, std.mem.print(&name, "d{d}", .{d}) catch unreachable });
         defer gpa.free(dir);
-        try testing.expectEqual(@as(usize, files), f.budget.count(dir).?);
+        try expect.equal(@as(usize, files), f.budget.count(dir).?);
     }
 }
 
@@ -463,17 +464,17 @@ test "a poll that expires before the replay begins is not the end of it" {
 
     // The boundary: a wait before the stream has said anything.
     const initial = try watcher.poll(clocked, ms(0));
-    try testing.expectEqual(@as(usize, 1), initial.len);
-    try testing.expectEqual(lookout.Kind.removed, initial[0].kind);
+    try expect.equal(@as(usize, 1), initial.len);
+    try expect.equal(lookout.Kind.removed, initial[0].kind);
     try testing.expectEqualStrings(deleted, initial[0].path);
     // The sentinel, alone in its delivery: nothing happened to a path.
     try synthesize(gpa, stream, &.{.{ .path = root, .flags = flag.history_done }});
-    try testing.expectEqual(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
     try testing.expect(stream.replayed != null);
     // The tail, live after the sentinel.
     try synthesize(gpa, stream, &.{.{ .path = deleted, .flags = flag.item_created | flag.item_removed }});
     const events = try watcher.poll(clocked, ms(0));
-    try testing.expectEqual(@as(usize, 0), events.len);
+    try expect.equal(@as(usize, 0), events.len);
 }
 
 test "a deletion numbered after the checkpoint marker is reported exactly once however late" {
@@ -526,12 +527,12 @@ test "a deletion numbered after the checkpoint marker is reported exactly once h
 
     // The boundary: a wait before the stream has said anything.
     const initial = try watcher.poll(clocked, ms(0));
-    try testing.expectEqual(@as(usize, 1), initial.len);
-    try testing.expectEqual(lookout.Kind.removed, initial[0].kind);
+    try expect.equal(@as(usize, 1), initial.len);
+    try expect.equal(lookout.Kind.removed, initial[0].kind);
     try testing.expectEqualStrings(deleted, initial[0].path);
     // The sentinel, alone in its delivery: nothing happened to a path.
     try synthesize(gpa, stream, &.{.{ .path = root, .flags = flag.history_done }});
-    try testing.expectEqual(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
     try testing.expect(stream.replayed != null);
     // Numbered after the checkpoint and sentinel, delivered well beyond the
     // former one-second replay window. No id-space barrier can bound it.
@@ -540,9 +541,9 @@ test "a deletion numbered after the checkpoint marker is reported exactly once h
     // The tail, live after the sentinel.
     try synthesize(gpa, stream, &.{.{ .path = deleted, .flags = flag.item_created | flag.item_removed, .event = marker_at + 1 }});
     const events = try watcher.poll(clocked, ms(0));
-    try testing.expectEqual(@as(usize, 0), events.len);
+    try expect.equal(@as(usize, 0), events.len);
     try synthesize(gpa, stream, &.{.{ .path = deleted, .flags = flag.item_removed, .event = marker_at + 2 }});
-    try testing.expectEqual(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(clocked, ms(0))).len);
 }
 
 test "checkpoints preserve independent cursors and unread stream records" {
@@ -572,15 +573,15 @@ test "checkpoints preserve independent cursors and unread stream records" {
     }
     var checkpoint = (try seededCheckpoint(&watcher, io, gpa)).?;
     defer checkpoint.deinit();
-    try std.testing.expectEqual(@as(u64, 101), checkpoint.state.value.watches[0].cursor);
-    try std.testing.expectEqual(@as(u64, 202), checkpoint.state.value.watches[1].cursor);
+    try expect.equal(@as(u64, 101), checkpoint.state.value.watches[0].cursor);
+    try expect.equal(@as(u64, 202), checkpoint.state.value.watches[1].cursor);
     var resumed = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = checkpoint });
     defer resumed.deinit(io);
     // Registration order does not determine which cursor belongs to it.
     const rb = try wait.add(&resumed, io, second, .{});
     const ra = try wait.add(&resumed, io, first, .{});
-    try std.testing.expectEqual(@as(u64, 101), resumed.impl.fsevents.streams.get(ra).?.cursor);
-    try std.testing.expectEqual(@as(u64, 202), resumed.impl.fsevents.streams.get(rb).?.cursor);
+    try expect.equal(@as(u64, 101), resumed.impl.fsevents.streams.get(ra).?.cursor);
+    try expect.equal(@as(u64, 202), resumed.impl.fsevents.streams.get(rb).?.cursor);
 }
 
 test "a checkpoint refuses a different volume or FSEvents log before restoring changes" {
@@ -594,7 +595,7 @@ test "a checkpoint refuses a different volume or FSEvents log before restoring c
     var watcher = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents });
     defer watcher.deinit(io);
     const id = try wait.add(&watcher, io, root, .{});
-    try testing.expectEqual(watcher.impl.fsevents.streams.get(id).?.volume.device, watcher.impl.fsevents.core_services.FSEventStreamGetDeviceBeingWatched(watcher.impl.fsevents.streams.get(id).?.ref));
+    try expect.equal(watcher.impl.fsevents.streams.get(id).?.volume.device, watcher.impl.fsevents.core_services.FSEventStreamGetDeviceBeingWatched(watcher.impl.fsevents.streams.get(id).?.ref));
     try watcher.batch.deferChange(gpa, io, id, root, .modified, null, .directory);
     var saved = (try seededCheckpoint(&watcher, io, gpa)).?;
     defer saved.deinit();
@@ -605,9 +606,9 @@ test "a checkpoint refuses a different volume or FSEvents log before restoring c
         if (volume) watches[0].identity.volume[0] ^= 1 else watches[0].identity.log[0] ^= 1;
         var resumed = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = .{ .state = changed } });
         defer resumed.deinit(io);
-        try testing.expectError(error.InvalidCheckpoint, wait.add(&resumed, io, root, .{}));
-        try testing.expectEqual(@as(usize, 0), resumed.impl.fsevents.streams.count());
-        try testing.expectEqual(@as(usize, 0), resumed.batch.held.count());
+        try expect.failure(error.InvalidCheckpoint, wait.add(&resumed, io, root, .{}));
+        try expect.equal(@as(usize, 0), resumed.impl.fsevents.streams.count());
+        try expect.equal(@as(usize, 0), resumed.batch.held.count());
         try testing.expect(!resumed.impl.fsevents.resume_used[0]);
     }
 }
@@ -628,10 +629,10 @@ test "a checkpoint is unavailable without an unchanged persistent log" {
     defer stream.volume.identity = original;
     try watcher.batch.deferChange(gpa, io, id, root, .modified, null, .directory);
     stream.volume.identity = null;
-    try testing.expectEqual(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
+    try expect.equal(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
     stream.volume.identity = original;
     stream.volume.identity.?.log[0] ^= 1;
-    try testing.expectEqual(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
+    try expect.equal(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
 }
 
 test "a recursive mount keeps live coverage and refuses a single-device checkpoint" {
@@ -648,10 +649,10 @@ test "a recursive mount keeps live coverage and refuses a single-device checkpoi
     const backend = &watcher.impl.fsevents;
     try synthesize(gpa, backend.streams.get(id).?, &.{.{ .path = root, .flags = 0x40 }});
     try access.drain(backend, io, &watcher.batch);
-    try testing.expectEqual(@as(i32, 0), backend.core_services.FSEventStreamGetDeviceBeingWatched(backend.streams.get(id).?.ref));
-    try testing.expectEqual(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
-    try testing.expectEqual(@as(usize, 1), watcher.batch.events.items.len);
-    try testing.expectEqual(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
+    try expect.equal(@as(i32, 0), backend.core_services.FSEventStreamGetDeviceBeingWatched(backend.streams.get(id).?.ref));
+    try expect.equal(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
     try testing.expectEqualStrings(root, watcher.batch.events.items[0].path);
     _ = try watcher.poll(io, ms(0));
     const wanted = try std.Io.Dir.path.join(gpa, &.{ root, "live" });
@@ -686,10 +687,10 @@ test "an absent pending root refuses a checkpoint from another volume" {
     @constCast(saved.state.value.watches)[0].identity.volume[0] ^= 1;
     var resumed = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = saved });
     defer resumed.deinit(io);
-    try testing.expectError(error.InvalidCheckpoint, wait.add(&resumed, io, absent, .{ .pending = true }));
-    try testing.expectEqual(@as(usize, 0), resumed.pending.items.len);
-    try testing.expectEqual(@as(usize, 0), resumed.table.count());
-    try testing.expectEqual(@as(usize, 0), resumed.impl.fsevents.streams.count());
+    try expect.failure(error.InvalidCheckpoint, wait.add(&resumed, io, absent, .{ .pending = true }));
+    try expect.equal(@as(usize, 0), resumed.pending.items.len);
+    try expect.equal(@as(usize, 0), resumed.table.count());
+    try expect.equal(@as(usize, 0), resumed.impl.fsevents.streams.count());
 }
 
 test "a pending promotion rescans when its saved log identity is refused" {
@@ -717,13 +718,13 @@ test "a pending promotion rescans when its saved log identity is refused" {
     @constCast(backend.restarting.?.state.value.watches)[0].identity.log[0] ^= 1;
     try tmp.dir.createDirPath(testing.io, "absent");
     const events = try resumed.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 1), events.len);
-    try testing.expectEqual(lookout.Kind.overflow, events[0].kind);
-    try testing.expectEqual(id, events[0].id);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(lookout.Kind.overflow, events[0].kind);
+    try expect.equal(id, events[0].id);
     try testing.expectEqualStrings(absent, events[0].path);
     try testing.expect(backend.resume_used[0]);
     _ = try resumed.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 0), resumed.pending.items.len);
+    try expect.equal(@as(usize, 0), resumed.pending.items.len);
     try testing.expect(backend.streams.contains(id));
 }
 
@@ -753,7 +754,7 @@ test "fresh FSEvents replay reports no pre-add state or sibling paths" {
     defer pace.end();
     while (try pace.running()) {
         for (try pace.poll(io, ms(100))) |event| {
-            try testing.expectEqual(id, event.id);
+            try expect.equal(id, event.id);
             try testing.expect(path_cmp.within(root, event.path));
             try testing.expect(!path_cmp.eql(old, event.path));
             if (path_cmp.eql(wanted, event.path) and event.kind == .created) found = true;
@@ -773,14 +774,14 @@ fn expectOneOverflow(io: Io, watcher: *lookout.Watcher, id: WatchId, root: []con
     while (try pace.running() and overflows == 0) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind != .overflow) continue;
-            try std.testing.expectEqual(id, event.id);
+            try expect.equal(id, event.id);
             try std.testing.expectEqualStrings(root, event.path);
-            try std.testing.expectEqual(target, event.target);
+            try expect.equal(target, event.target);
             overflows += 1;
         }
     }
     if (overflows == 0) return wait.missed(watcher);
-    try std.testing.expectEqual(@as(usize, 1), overflows);
+    try expect.equal(@as(usize, 1), overflows);
     while (true) {
         const events = try pace.poll(io, ms(200));
         if (events.len == 0) return;
@@ -790,7 +791,7 @@ fn expectOneOverflow(io: Io, watcher: *lookout.Watcher, id: WatchId, root: []con
 
 fn expectInitAllocationFailure(fail_index: usize) !void {
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-    try std.testing.expectError(error.OutOfMemory, lookout.Watcher.init(
+    try expect.failure(error.OutOfMemory, lookout.Watcher.init(
         failing.allocator(),
         std.testing.io,
         .{ .backend = .fsevents },
@@ -832,18 +833,18 @@ fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace, rejoin })
         .replace => access.hold(backend, io, &watcher.batch, record),
         .rejoin => access.rejoin(backend, io, &watcher.batch, &.{}, &used),
     };
-    try testing.expectError(error.OutOfMemory, result);
+    try expect.failure(error.OutOfMemory, result);
     try testing.expect(backend.pairing.held != null);
-    try testing.expectEqual(original, backend.pairing.held.?.path.ptr);
+    try expect.equal(original, backend.pairing.held.?.path.ptr);
     try testing.expectEqualStrings(old, backend.pairing.held.?.path);
     // With replacement, equality by contents is not enough: the original
     // allocation must still be held and the incoming copy released.
-    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try expect.equal(failing.allocated_bytes, failing.freed_bytes);
     backend.gpa = testing.allocator;
     try access.resolveHeld(backend, io, &watcher.batch);
     try testing.expect(backend.pairing.held == null);
-    try testing.expectEqual(@as(usize, 1), watcher.batch.events.items.len);
-    try testing.expectEqual(lookout.Kind.removed, watcher.batch.events.items[0].kind);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.removed, watcher.batch.events.items[0].kind);
 }
 
 test "a failed FSEvents held rename transfer keeps its path" {
@@ -876,11 +877,11 @@ test "a recursive pending checkpoint resumes on its nonrecursive ancestor" {
     var resumed = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = checkpoint });
     defer resumed.deinit(io);
     const id = try wait.add(&resumed, io, absent, .{ .pending = true, .recursive = true });
-    try testing.expectEqual(@as(usize, 1), resumed.pending.items.len);
+    try expect.equal(@as(usize, 1), resumed.pending.items.len);
     try tmp.dir.createDirPath(io, "pending/sub");
     _ = try resumed.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 0), resumed.pending.items.len);
-    try testing.expectEqual(id, resumed.table.keys()[0]);
+    try expect.equal(@as(usize, 0), resumed.pending.items.len);
+    try expect.equal(id, resumed.table.keys()[0]);
     try testing.expect(resumed.table.values()[0].recursive);
 }
 
@@ -905,7 +906,7 @@ test "checkpoint capture allocation does not grow with the remembered tree" {
         defer saved.deinit();
         bytes[round] = counting.allocated_bytes;
     }
-    try std.testing.expectEqual(bytes[0], bytes[1]);
+    try expect.equal(bytes[0], bytes[1]);
 }
 
 test "a shared checkpoint token keeps its revision after the watch is removed" {
@@ -930,14 +931,14 @@ test "a shared checkpoint token keeps its revision after the watch is removed" {
     defer gpa.free(token);
     var parsed = try lookout.Checkpoint.parse(gpa, token);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 2), parsed.state.value.watches[0].baseline.flat.len);
+    try expect.equal(@as(usize, 2), parsed.state.value.watches[0].baseline.flat.len);
     var resumed = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = saved, .latency = .fromMilliseconds(0) });
     defer resumed.deinit(io);
     const restored = try wait.add(&resumed, io, root, .{});
     stopDeliveries(&resumed.impl.fsevents, resumed.impl.fsevents.streams.get(restored).?);
     const events = try resumed.poll(io, ms(0));
-    try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(lookout.Kind.removed, events[0].kind);
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(lookout.Kind.removed, events[0].kind);
 }
 
 /// A checkpoint of one recursive watch on `root`, holding `changes` and
@@ -997,15 +998,15 @@ test "a resumed checkpoint restores only the changes its watch reports" {
     const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = filter });
     stopDeliveries(&watcher.impl.fsevents, watcher.impl.fsevents.streams.get(id).?);
     const events = try watcher.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 3), events.len);
+    try expect.equal(@as(usize, 3), events.len);
     for (events) |event| {
         try testing.expect(event.from == null);
         if (path_cmp.eql(event.path, kept)) {
-            try testing.expectEqual(lookout.Kind.modified, event.kind);
+            try expect.equal(lookout.Kind.modified, event.kind);
         } else if (path_cmp.eql(event.path, moved_in)) {
-            try testing.expectEqual(lookout.Kind.created, event.kind);
+            try expect.equal(lookout.Kind.created, event.kind);
         } else if (path_cmp.eql(event.path, moved_out)) {
-            try testing.expectEqual(lookout.Kind.removed, event.kind);
+            try expect.equal(lookout.Kind.removed, event.kind);
         } else return error.TestUnexpectedResult;
     }
 }
@@ -1026,7 +1027,7 @@ test "a checkpoint resumes only under the patterns it was taken with" {
         defer checkpoint.deinit();
         var watcher: lookout.Watcher = try .init(gpa, std.testing.io, .{ .backend = .fsevents, .checkpoint = checkpoint });
         defer watcher.deinit(io);
-        try testing.expectError(error.InvalidCheckpoint, wait.add(&watcher, io, root, .{ .recursive = true, .filter = other }));
+        try expect.failure(error.InvalidCheckpoint, wait.add(&watcher, io, root, .{ .recursive = true, .filter = other }));
     }
     var checkpoint = try lookout.Checkpoint.parse(gpa, token);
     defer checkpoint.deinit();
@@ -1053,7 +1054,7 @@ test "a token whose changes name a path through a dot component is refused" {
     }) |change| {
         const token = try tokenWith(gpa, io, root, .{}, &.{change});
         defer gpa.free(token);
-        try testing.expectError(error.InvalidCheckpoint, lookout.Checkpoint.parse(gpa, token));
+        try expect.failure(error.InvalidCheckpoint, lookout.Checkpoint.parse(gpa, token));
     }
 }
 
@@ -1082,7 +1083,7 @@ test "a path made while nobody watched is created when the log names it" {
     const id = try wait.add(&watcher, io, root, .{ .recursive = true });
     const stream = watcher.impl.fsevents.streams.get(id).?;
     stopDeliveries(&watcher.impl.fsevents, stream);
-    try testing.expectEqual(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
 
     // The log read back: the walk that seeded the stream found the new
     // file, and the baseline in the token says it was not there.
@@ -1092,18 +1093,18 @@ test "a path made while nobody watched is created when the log names it" {
         .{ .path = old, .flags = flag.item_modified },
     });
     const replayed = try watcher.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 2), replayed.len);
+    try expect.equal(@as(usize, 2), replayed.len);
     for (replayed) |event| {
         const expected: lookout.Kind = if (path_cmp.eql(event.path, missed)) .created else .modified;
-        try testing.expectEqual(expected, event.kind);
+        try expect.equal(expected, event.kind);
     }
     // Live, after the log: the file is one lookout knows.
     try synthesize(gpa, stream, &.{.{ .path = root, .flags = flag.history_done }});
-    try testing.expectEqual(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
     try synthesize(gpa, stream, &.{.{ .path = missed, .flags = both }});
     const live = try watcher.poll(io, ms(0));
-    try testing.expectEqual(@as(usize, 1), live.len);
-    try testing.expectEqual(lookout.Kind.modified, live[0].kind);
+    try expect.equal(@as(usize, 1), live.len);
+    try expect.equal(lookout.Kind.modified, live[0].kind);
 }
 
 test "the polling thread never allocates while the delivery thread's lock is held" {
@@ -1130,5 +1131,5 @@ test "the polling thread never allocates while the delivery thread's lock is hel
     try testing.expect(copy.bytes.len > 0);
     try access.drain(f, io, &watcher.batch);
     try testing.expect(probe.calls() > 0);
-    try testing.expectEqual(@as(usize, 0), probe.underLock());
+    try expect.equal(@as(usize, 0), probe.underLock());
 }

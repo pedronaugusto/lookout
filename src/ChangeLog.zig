@@ -20,6 +20,7 @@
 //! earlier run, is answered with null.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -361,7 +362,7 @@ test "a clock is written and read back, and no other text is one" {
     const c: Clock = .{ .epoch = 0x00ab_cdef_0123_4567, .tick = std.math.maxInt(u64) };
     try w.print("{f}", .{c});
     try testing.expectEqualStrings("lookout:00abcdef01234567:18446744073709551615", w.buffered());
-    try testing.expectEqual(c, Clock.parse(w.buffered()).?);
+    try expect.equal(c, Clock.parse(w.buffered()).?);
     for ([_][]const u8{
         "",                            "builtin:fake",
         "lookout:00abcdef01234567",    "lookout:00abcdef01234567:",
@@ -393,12 +394,12 @@ test "a watch answers for what it saw whole, and null for the rest" {
     try h.added(io, b, "/v");
 
     const all = (try h.changes(io, arena, a, start)).?;
-    try testing.expectEqual(h.clock(io), all.clock);
-    try testing.expectEqual(3, all.paths.len);
+    try expect.equal(h.clock(io), all.clock);
+    try expect.equal(3, all.paths.len);
     const later = (try h.changes(io, arena, a, first)).?;
-    try testing.expectEqual(1, later.paths.len);
+    try expect.equal(1, later.paths.len);
     try testing.expectEqualStrings("/w/one", later.paths[0].path);
-    try testing.expectEqual(0, (try h.changes(io, arena, a, h.clock(io))).?.paths.len);
+    try expect.equal(0, (try h.changes(io, arena, a, h.clock(io))).?.paths.len);
 
     // Before b was added; another watcher's clock; one from the future.
     try testing.expect(try h.changes(io, arena, b, start) == null);
@@ -409,7 +410,7 @@ test "a watch answers for what it saw whole, and null for the rest" {
     h.record(io, &.{.{ .id = a, .path = "/w", .kind = .overflow, .target = .directory }});
     const lost = h.clock(io);
     try testing.expect(try h.changes(io, arena, a, first) == null);
-    try testing.expectEqual(0, (try h.changes(io, arena, a, lost)).?.paths.len);
+    try expect.equal(0, (try h.changes(io, arena, a, lost)).?.paths.len);
 
     // Past the limit everything is forgotten.
     h.record(io, &.{
@@ -420,7 +421,7 @@ test "a watch answers for what it saw whole, and null for the rest" {
         .{ .id = a, .path = "/w/5", .kind = .created, .target = .file },
     });
     try testing.expect(try h.changes(io, arena, a, lost) == null);
-    try testing.expectEqual(0, (try h.changes(io, arena, b, h.clock(io))).?.paths.len);
+    try expect.equal(0, (try h.changes(io, arena, b, h.clock(io))).?.paths.len);
 
     // A changed filter forgets; a hole or a removed root answers no more.
     const now = h.clock(io);
@@ -428,7 +429,7 @@ test "a watch answers for what it saw whole, and null for the rest" {
     try testing.expect(try h.changes(io, arena, a, now) == null);
     const refiltered_at = h.clock(io);
     h.record(io, &.{.{ .id = a, .path = "/w/6", .kind = .created, .target = .file }});
-    try testing.expectEqual(1, (try h.changes(io, arena, a, refiltered_at)).?.paths.len);
+    try expect.equal(1, (try h.changes(io, arena, a, refiltered_at)).?.paths.len);
     h.record(io, &.{.{ .id = a, .path = "/w/sub", .kind = .unwatched, .target = .directory }});
     h.record(io, &.{.{ .id = b, .path = "/v", .kind = .removed, .target = .directory }});
     try testing.expect(try h.changes(io, arena, a, h.clock(io)) == null);

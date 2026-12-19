@@ -160,6 +160,7 @@ pub fn encode(out: []u8, action: u32, name: []const u8, last: bool) usize {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 /// "a.txt" and "b.txt" as the kernel spells them.
 const a_txt = std.mem.sliceAsBytes(&[_]u16{ 'a', '.', 't', 'x', 't' });
@@ -172,8 +173,8 @@ test "a read that transferred nothing is an empty chain" {
     // zero as `lookout.Kind.overflow` before it decodes anything; the
     // decoder's part is to make nothing of nothing, not an error.
     var it = iterate(&.{});
-    try testing.expectEqual(@as(?Record, null), try it.next());
-    try testing.expectEqual(@as(?Record, null), try it.next());
+    try expect.equal(@as(?Record, null), try it.next());
+    try expect.equal(@as(?Record, null), try it.next());
 }
 
 test "a chain of two records ends at the zero offset" {
@@ -184,14 +185,14 @@ test "a chain of two records ends at the zero offset" {
 
     var it = iterate(buffer[0..len]);
     const first = (try it.next()).?;
-    try testing.expectEqual(@as(u32, 1), first.action);
+    try expect.equal(@as(u32, 1), first.action);
     const name = try first.wtf8Alloc(testing.allocator);
     defer testing.allocator.free(name);
     try testing.expectEqualStrings("a.txt", name);
 
     const second = (try it.next()).?;
-    try testing.expectEqual(@as(u32, 2), second.action);
-    try testing.expectEqual(@as(?Record, null), try it.next());
+    try expect.equal(@as(u32, 2), second.action);
+    try expect.equal(@as(?Record, null), try it.next());
 }
 
 test "a name read from an odd offset is still a name" {
@@ -218,7 +219,7 @@ test "a name that runs past the end of the read is a named error" {
     const len = encode(&buffer, 1, a_txt, true);
 
     var it = iterate(buffer[0 .. len - 2]);
-    try testing.expectError(error.TruncatedRecord, it.next());
+    try expect.failure(error.TruncatedRecord, it.next());
 }
 
 test "half a code unit is a named error" {
@@ -227,7 +228,7 @@ test "half a code unit is a named error" {
     std.mem.writeInt(u32, buffer[8..12], 9, .little);
 
     var it = iterate(buffer[0 .. header_len + 10]);
-    try testing.expectError(error.OddNameLength, it.next());
+    try expect.failure(error.OddNameLength, it.next());
 }
 
 test "an offset that points back into the record is a named error" {
@@ -236,7 +237,7 @@ test "an offset that points back into the record is a named error" {
     std.mem.writeInt(u32, buffer[0..4], 4, .little);
 
     var it = iterate(buffer[0..len]);
-    try testing.expectError(error.OverlappingRecords, it.next());
+    try expect.failure(error.OverlappingRecords, it.next());
 }
 
 test "an offset that points past the read is a named error" {
@@ -245,7 +246,7 @@ test "an offset that points past the read is a named error" {
     std.mem.writeInt(u32, buffer[0..4], 4096, .little);
 
     var it = iterate(buffer[0..len]);
-    try testing.expectError(error.TruncatedRecord, it.next());
+    try expect.failure(error.TruncatedRecord, it.next());
 }
 
 test "the move that follows a removal is found, and nothing else is" {
@@ -275,16 +276,16 @@ test "the move that follows a removal is found, and nothing else is" {
         }
         var it = iterate(bytes[0..len]);
         const removal = (try it.next()).?;
-        try testing.expectEqual(Action.removed, removal.action);
+        try expect.equal(Action.removed, removal.action);
         const found = arrival(it);
-        try testing.expectEqual(case.said, std.meta.activeTag(found));
+        try expect.equal(case.said, std.meta.activeTag(found));
         if (found == .moved) {
-            try testing.expectEqual(case.arrives.?, found.moved.action);
-            try testing.expectEqualSlices(u8, a_txt, found.moved.name);
+            try expect.equal(case.arrives.?, found.moved.action);
+            try expect.equalSlices(u8, a_txt, found.moved.name);
         }
         // The caller's walk is untouched.
         const after: ?u32 = if (case.actions.len > 1) case.actions[1] else null;
-        try testing.expectEqual(after, if (try it.next()) |r| r.action else null);
+        try expect.equal(after, if (try it.next()) |r| r.action else null);
     }
 
     // A chain that breaks after the removal is no move.
@@ -292,5 +293,5 @@ test "the move that follows a removal is found, and nothing else is" {
     len += encode(bytes[len..], Action.added, a_txt, false);
     var it = iterate(bytes[0..len]);
     _ = try it.next();
-    try testing.expectEqual(Arrival.none, arrival(it));
+    try expect.equal(Arrival.none, arrival(it));
 }

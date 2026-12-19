@@ -3,6 +3,7 @@
 //! allocation budgets count bytes.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const lookout = @import("../lookout.zig");
 const wait = @import("timeout.zig");
 const ms = wait.ms;
@@ -96,7 +97,7 @@ test "poll reports each change from another thread" {
             try wait.seenIn(&watcher, seen, tmp.dir, written);
             observed += 1;
         }
-        try std.testing.expectEqual(rounds, observed);
+        try expect.equal(rounds, observed);
     }
 }
 
@@ -155,7 +156,7 @@ test "a burst arrives whole, or says what it lost" {
                 @tagName(backend), created, burst,
             });
         }
-        try std.testing.expectEqual(burst, created);
+        try expect.equal(burst, created);
     }
 }
 
@@ -220,6 +221,6 @@ test "a watched directory costs what it is budgeted" {
             try std.testing.expect(per_directory <= directoryBudget(backend));
         }
         // And all of it goes back, which is the other half of a budget.
-        try std.testing.expectEqual(@as(usize, 0), counting.live_bytes);
+        try expect.equal(@as(usize, 0), counting.live_bytes);
     }
 }

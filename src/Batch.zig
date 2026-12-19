@@ -906,6 +906,7 @@ comptime {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 
 test "one event per path, strongest kind wins" {
@@ -921,10 +922,10 @@ test "one event per path, strongest kind wins" {
     try b.push(gpa, io, id, "/tmp/a", .attributes, .file);
     try b.push(gpa, io, id, "/tmp/b", .modified, .file);
 
-    try testing.expectEqual(@as(usize, 2), b.events.items.len);
+    try expect.equal(@as(usize, 2), b.events.items.len);
     try testing.expectEqualStrings("/tmp/a", b.events.items[0].path);
-    try testing.expectEqual(Kind.created, b.events.items[0].kind);
-    try testing.expectEqual(Kind.modified, b.events.items[1].kind);
+    try expect.equal(Kind.created, b.events.items[0].kind);
+    try expect.equal(Kind.modified, b.events.items[1].kind);
 }
 
 test "removal outranks creation and overflow outranks everything" {
@@ -937,10 +938,10 @@ test "removal outranks creation and overflow outranks everything" {
     const id: WatchId = .fromRaw(7);
     try b.push(gpa, io, id, "/tmp/a", .created, .file);
     try b.push(gpa, io, id, "/tmp/a", .removed, .file);
-    try testing.expectEqual(Kind.removed, b.events.items[0].kind);
+    try expect.equal(Kind.removed, b.events.items[0].kind);
 
     try b.push(gpa, io, id, "/tmp/a", .overflow, .file);
-    try testing.expectEqual(Kind.overflow, b.events.items[0].kind);
+    try expect.equal(Kind.overflow, b.events.items[0].kind);
 }
 
 test "a finished write outranks the writing, and a creation outranks both" {
@@ -955,12 +956,12 @@ test "a finished write outranks the writing, and a creation outranks both" {
     try b.push(gpa, io, id, "/tmp/a", .closed, .file);
     // The window says the writing is over rather than that it happened,
     // which is the more useful of the two statements.
-    try testing.expectEqual(Kind.closed, b.events.items[0].kind);
+    try expect.equal(Kind.closed, b.events.items[0].kind);
 
     try b.push(gpa, io, id, "/tmp/a", .created, .file);
-    try testing.expectEqual(Kind.created, b.events.items[0].kind);
+    try expect.equal(Kind.created, b.events.items[0].kind);
     try b.push(gpa, io, id, "/tmp/a", .closed, .file);
-    try testing.expectEqual(Kind.created, b.events.items[0].kind);
+    try expect.equal(Kind.created, b.events.items[0].kind);
 }
 
 test "reset drops the previous window" {
@@ -972,9 +973,9 @@ test "reset drops the previous window" {
 
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .created, .file);
     b.reset(gpa);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.events.items.len);
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .modified, .file);
-    try testing.expectEqual(Kind.modified, b.events.items[0].kind);
+    try expect.equal(Kind.modified, b.events.items[0].kind);
 }
 
 test "a paired rename is one event carrying where it came from" {
@@ -985,8 +986,8 @@ test "a paired rename is one event carrying where it came from" {
     defer b.deinit(gpa);
 
     try b.pushRename(gpa, io, .fromRaw(0), "/tmp/new", "/tmp/old", .file);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.renamed, b.events.items[0].kind);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.renamed, b.events.items[0].kind);
     try testing.expectEqualStrings("/tmp/new", b.events.items[0].path);
     try testing.expectEqualStrings("/tmp/old", b.events.items[0].from.?);
 }
@@ -1002,9 +1003,9 @@ test "a stronger non-rename clears an earlier rename source" {
     try b.pushRename(gpa, io, id, "/tmp/new", "/tmp/old", .file);
     try b.push(gpa, io, id, "/tmp/new", .removed, .file);
 
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.removed, b.events.items[0].kind);
-    try testing.expectEqual(@as(?[]const u8, null), b.events.items[0].from);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.removed, b.events.items[0].kind);
+    try expect.equal(@as(?[]const u8, null), b.events.items[0].from);
 }
 
 test "every event carries when it was seen" {
@@ -1032,16 +1033,16 @@ test "a settling modification is held back until it is due" {
 
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .modified, .file);
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.events.items.len);
     try testing.expect(b.nextDueMs(io).? > 0);
 
     // The window passes on the test's clock, not on a wall clock that a
     // loaded machine stretches.
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.modified, b.events.items[0].kind);
-    try testing.expectEqual(@as(?u32, null), b.nextDueMs(io));
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.modified, b.events.items[0].kind);
+    try expect.equal(@as(?u32, null), b.nextDueMs(io));
 }
 
 test "a name event settles the question of the contents" {
@@ -1053,8 +1054,8 @@ test "a name event settles the question of the contents" {
 
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .modified, .file);
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .removed, .file);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
-    try testing.expectEqual(Kind.removed, b.events.items[0].kind);
+    try expect.equal(@as(usize, 0), b.held.count());
+    try expect.equal(Kind.removed, b.events.items[0].kind);
 }
 
 test "loss notices bypass holding and displace held changes" {
@@ -1071,18 +1072,18 @@ test "loss notices bypass holding and displace held changes" {
             defer b.deinit(gpa);
             try b.push(gpa, io, id, "/watch", .modified, .file);
             try b.push(gpa, io, id, "/watch", kind, .file);
-            try testing.expectEqual(@as(usize, 1), b.events.items.len);
-            try testing.expectEqual(kind, b.events.items[0].kind);
-            try testing.expectEqual(@as(usize, 0), b.held.count());
-            try testing.expectEqual(@as(?u32, null), b.nextDueMs(io));
+            try expect.equal(@as(usize, 1), b.events.items.len);
+            try expect.equal(kind, b.events.items[0].kind);
+            try expect.equal(@as(usize, 0), b.held.count());
+            try expect.equal(@as(?u32, null), b.nextDueMs(io));
 
             // A later change in this delivery cannot escape into the
             // next poll as a claim that the answer was complete.
             try b.pushRename(gpa, io, id, "/watch", "/old", .file);
             try b.push(gpa, io, id, "/watch", .modified, .file);
-            try testing.expectEqual(kind, b.events.items[0].kind);
-            try testing.expectEqual(@as(?[]const u8, null), b.events.items[0].from);
-            try testing.expectEqual(@as(usize, 0), b.held.count());
+            try expect.equal(kind, b.events.items[0].kind);
+            try expect.equal(@as(?[]const u8, null), b.events.items[0].from);
+            try expect.equal(@as(usize, 0), b.held.count());
         }
     }
 }
@@ -1105,8 +1106,8 @@ test "loss notices keep their precedence in a debounced delivery" {
             try b.record(gpa, id, "/watch", first, if (first == .renamed) "/old" else null, .file, now);
             try b.record(gpa, id, "/watch", last, if (last == .renamed) "/old" else null, .file, now);
             const expected: Kind = if (first == .unwatched or last == .unwatched) .unwatched else .overflow;
-            try testing.expectEqual(expected, b.events.items[0].kind);
-            try testing.expectEqual(@as(?[]const u8, null), b.events.items[0].from);
+            try expect.equal(expected, b.events.items[0].kind);
+            try expect.equal(@as(?[]const u8, null), b.events.items[0].from);
         }
     }
 }
@@ -1124,7 +1125,7 @@ test "debouncing holds ordinary kinds and reports the one seen last" {
     try b.push(gpa, io, id, "/tmp/a", .removed, .file);
     try b.push(gpa, io, id, "/tmp/a", .modified, .file);
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.events.items.len);
 
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
@@ -1132,8 +1133,8 @@ test "debouncing holds ordinary kinds and reports the one seen last" {
     // One event for the path, and `modified` rather than the `removed`
     // that outranks it: a debounce reports the end state, which is the
     // whole difference from coalescing.
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.modified, b.events.items[0].kind);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.modified, b.events.items[0].kind);
 }
 
 test "a debounced rename keeps where it came from" {
@@ -1148,7 +1149,7 @@ test "a debounced rename keeps where it came from" {
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
 
-    try testing.expectEqual(Kind.renamed, b.events.items[0].kind);
+    try expect.equal(Kind.renamed, b.events.items[0].kind);
     try testing.expectEqualStrings("/tmp/old", b.events.items[0].from.?);
 }
 
@@ -1165,7 +1166,7 @@ test "debouncing stamps an event with when the path first changed" {
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
 
-    try testing.expectEqual(first, b.events.items[0].time);
+    try expect.equal(first, b.events.items[0].time);
 }
 
 test "a push that is held still moves the revision" {
@@ -1178,7 +1179,7 @@ test "a push that is held still moves the revision" {
     const before = b.revision;
     try b.push(gpa, io, .fromRaw(0), "/tmp/a", .created, .file);
     try testing.expect(b.revision > before);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.events.items.len);
 }
 
 test "discarding a watch takes its events and its held paths with it" {
@@ -1195,10 +1196,10 @@ test "discarding a watch takes its events and its held paths with it" {
     try b.push(gpa, io, kept, "/tmp/c", .created, .file);
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 3), b.events.items.len);
+    try expect.equal(@as(usize, 3), b.events.items.len);
 
     b.discard(gpa, dropped);
-    try testing.expectEqual(@as(usize, 2), b.events.items.len);
+    try expect.equal(@as(usize, 2), b.events.items.len);
     try testing.expectEqualStrings("/tmp/a", b.events.items[0].path);
     try testing.expectEqualStrings("/tmp/c", b.events.items[1].path);
 
@@ -1207,14 +1208,14 @@ test "discarding a watch takes its events and its held paths with it" {
     try b.push(gpa, io, kept, "/tmp/c", .removed, .file);
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 2), b.events.items.len);
-    try testing.expectEqual(Kind.removed, b.events.items[1].kind);
+    try expect.equal(@as(usize, 2), b.events.items.len);
+    try expect.equal(Kind.removed, b.events.items[1].kind);
 
     // And what is still held for a discarded watch goes too.
     try b.push(gpa, io, dropped, "/tmp/d", .modified, .file);
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.equal(@as(usize, 1), b.held.count());
     b.discard(gpa, dropped);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
+    try expect.equal(@as(usize, 0), b.held.count());
 }
 
 test "a held modification that is still growing is not reported yet" {
@@ -1232,21 +1233,21 @@ test "a held modification that is still growing is not reported yet" {
     defer b.deinit(gpa);
 
     try b.push(gpa, at, .fromRaw(0), target, .modified, .file);
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.equal(@as(usize, 1), b.held.count());
 
     // The window closes, and the file is bigger than it was when it
     // opened: the writing is not over, whatever the clock says.
     tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = "one and two" }) catch unreachable;
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, at);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.held.count());
 
     // The window closes again with the file the size it was: now it is.
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, at);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.modified, b.events.items[0].kind);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.modified, b.events.items[0].kind);
 }
 
 test "a path that cannot be measured is still reported when it goes quiet" {
@@ -1261,7 +1262,7 @@ test "a path that cannot be measured is still reported when it goes quiet" {
     try b.push(gpa, io, .fromRaw(0), "/tmp/lookout-no-such-file", .modified, .file);
     clock.advance(.fromMilliseconds(100));
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
 }
 
 test "the ceiling turns events away and says which watch lost them" {
@@ -1274,19 +1275,19 @@ test "the ceiling turns events away and says which watch lost them" {
     try b.push(gpa, io, id, "/tmp/a", .created, .file);
     try b.push(gpa, io, id, "/tmp/b", .created, .file);
     try b.push(gpa, io, id, "/tmp/c", .created, .file);
-    try testing.expectEqual(@as(usize, 2), b.events.items.len);
-    try testing.expectEqual(@as(usize, 1), b.dropped.count());
-    try testing.expectEqual(id, b.dropped.keys()[0]);
+    try expect.equal(@as(usize, 2), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.dropped.count());
+    try expect.equal(id, b.dropped.keys()[0]);
 
     // A path the batch already holds still merges: the ceiling is on
     // how many paths are remembered, not on how much happens to them.
     try b.push(gpa, io, id, "/tmp/a", .removed, .file);
-    try testing.expectEqual(Kind.removed, b.events.items[0].kind);
+    try expect.equal(Kind.removed, b.events.items[0].kind);
 
     // And the two kinds that say the record is incomplete are never the
     // ones turned away, because they are the answer to the ceiling.
     try b.push(gpa, io, id, "/tmp/root", .overflow, .directory);
-    try testing.expectEqual(@as(usize, 3), b.events.items.len);
+    try expect.equal(@as(usize, 3), b.events.items.len);
 }
 
 test "the ceiling includes paths held for debouncing" {
@@ -1300,9 +1301,9 @@ test "the ceiling includes paths held for debouncing" {
     try b.push(gpa, io, id, "/tmp/b", .created, .file);
     try b.push(gpa, io, id, "/tmp/c", .created, .file);
 
-    try testing.expectEqual(@as(usize, 2), b.held.count());
-    try testing.expectEqual(@as(usize, 1), b.dropped.count());
-    try testing.expectEqual(id, b.dropped.keys()[0]);
+    try expect.equal(@as(usize, 2), b.held.count());
+    try expect.equal(@as(usize, 1), b.dropped.count());
+    try expect.equal(id, b.dropped.keys()[0]);
 }
 
 test "no ceiling means no ceiling" {
@@ -1321,8 +1322,8 @@ test "no ceiling means no ceiling" {
             .file,
         );
     }
-    try testing.expectEqual(@as(usize, 64), b.events.items.len);
-    try testing.expectEqual(@as(usize, 0), b.dropped.count());
+    try expect.equal(@as(usize, 64), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.dropped.count());
 }
 
 test "an event says whether the path was a file or a directory" {
@@ -1332,17 +1333,17 @@ test "an event says whether the path was a file or a directory" {
     defer b.deinit(gpa);
 
     try b.push(gpa, io, .fromRaw(0), "/tmp/d", .created, .directory);
-    try testing.expectEqual(lookout.Target.directory, b.events.items[0].target);
+    try expect.equal(lookout.Target.directory, b.events.items[0].target);
 
     // A backend that could not say does not overwrite one that could.
     try b.push(gpa, io, .fromRaw(0), "/tmp/d", .modified, .unknown);
-    try testing.expectEqual(lookout.Target.directory, b.events.items[0].target);
+    try expect.equal(lookout.Target.directory, b.events.items[0].target);
 
     // And one that could fills in for one that could not.
     try b.push(gpa, io, .fromRaw(0), "/tmp/e", .removed, .unknown);
-    try testing.expectEqual(lookout.Target.unknown, b.events.items[1].target);
+    try expect.equal(lookout.Target.unknown, b.events.items[1].target);
     try b.push(gpa, io, .fromRaw(0), "/tmp/e", .removed, .file);
-    try testing.expectEqual(lookout.Target.file, b.events.items[1].target);
+    try expect.equal(lookout.Target.file, b.events.items[1].target);
 }
 
 test "distinct canonical case spellings are distinct events" {
@@ -1354,7 +1355,7 @@ test "distinct canonical case spellings are distinct events" {
     try b.push(gpa, io, .fromRaw(0), "/tmp/Notes.txt", .modified, .file);
     try b.push(gpa, io, .fromRaw(0), "/tmp/notes.txt", .removed, .file);
 
-    try testing.expectEqual(@as(usize, 2), b.events.items.len);
+    try expect.equal(@as(usize, 2), b.events.items.len);
 }
 
 test "a failed batch flush leaves trouble queued for the retry" {
@@ -1369,12 +1370,12 @@ test "a failed batch flush leaves trouble queued for the retry" {
     defer b.deinit(gpa);
     try b.trouble(gpa, io, .fromRaw(0), root, .directory);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, b.flush(failing.allocator(), io));
-    try testing.expectEqual(@as(usize, 1), b.deferred.items.len);
+    try expect.failure(error.OutOfMemory, b.flush(failing.allocator(), io));
+    try expect.equal(@as(usize, 1), b.deferred.items.len);
     try b.flush(gpa, io);
-    try testing.expectEqual(@as(usize, 0), b.deferred.items.len);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.unwatched, b.events.items[0].kind);
+    try expect.equal(@as(usize, 0), b.deferred.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.unwatched, b.events.items[0].kind);
     try testing.expectEqualStrings(root, b.events.items[0].path);
 }
 
@@ -1391,12 +1392,12 @@ test "a failed batch promotion leaves the rename held for the retry" {
     try b.pushRename(gpa, io, .fromRaw(0), root, "before", .directory);
     clock.advance(.fromSeconds(1));
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, b.promote(failing.allocator(), io));
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.failure(error.OutOfMemory, b.promote(failing.allocator(), io));
+    try expect.equal(@as(usize, 1), b.held.count());
     try b.promote(gpa, io);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.renamed, b.events.items[0].kind);
+    try expect.equal(@as(usize, 0), b.held.count());
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.renamed, b.events.items[0].kind);
     try testing.expectEqualStrings(root, b.events.items[0].path);
     try testing.expectEqualStrings("before", b.events.items[0].from.?);
 }
@@ -1414,11 +1415,11 @@ test "a failed batch replacement leaves the settling event held" {
     const id: WatchId = .fromRaw(0);
     try b.push(gpa, io, id, root, .modified, .directory);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, b.push(failing.allocator(), io, id, root, .created, .directory));
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.failure(error.OutOfMemory, b.push(failing.allocator(), io, id, root, .created, .directory));
+    try expect.equal(@as(usize, 1), b.held.count());
     try b.push(gpa, io, id, root, .created, .directory);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
-    try testing.expectEqual(Kind.created, b.events.items[0].kind);
+    try expect.equal(@as(usize, 0), b.held.count());
+    try expect.equal(Kind.created, b.events.items[0].kind);
 }
 
 test "a paired rename ends the source path's settling hold" {
@@ -1430,9 +1431,9 @@ test "a paired rename ends the source path's settling hold" {
     const id: WatchId = .fromRaw(0);
     try b.push(gpa, io, id, "/watch/old", .modified, .file);
     try b.pushRename(gpa, io, id, "/watch/new", "/watch/old", .file);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
-    try testing.expectEqual(Kind.renamed, b.events.items[0].kind);
+    try expect.equal(@as(usize, 0), b.held.count());
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try expect.equal(Kind.renamed, b.events.items[0].kind);
     try testing.expectEqualStrings("/watch/old", b.events.items[0].from.?);
 }
 
@@ -1446,8 +1447,8 @@ test "a debounced rename replaces its source within the same event ceiling" {
     try b.push(gpa, io, id, "/watch/old", .modified, .file);
     try b.deferChange(gpa, io, id, "/watch/new", .renamed, "/watch/old", .file);
     try b.flush(gpa, io);
-    try testing.expectEqual(@as(usize, 0), b.dropped.count());
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.equal(@as(usize, 0), b.dropped.count());
+    try expect.equal(@as(usize, 1), b.held.count());
     try testing.expectEqualStrings("/watch/new", b.held.keys()[0].path);
     try testing.expectEqualStrings("/watch/old", b.held.values()[0].from.?);
 }
@@ -1461,12 +1462,12 @@ test "a failed rename leaves its source hold available for retry" {
     const id: WatchId = .fromRaw(0);
     try b.push(gpa, io, id, "/watch/old", .modified, .file);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, b.pushRename(failing.allocator(), io, id, "/watch/new", "/watch/old", .file));
-    try testing.expectEqual(@as(usize, 1), b.held.count());
+    try expect.failure(error.OutOfMemory, b.pushRename(failing.allocator(), io, id, "/watch/new", "/watch/old", .file));
+    try expect.equal(@as(usize, 1), b.held.count());
     try testing.expectEqualStrings("/watch/old", b.held.keys()[0].path);
-    try testing.expectEqual(@as(usize, 0), b.events.items.len);
+    try expect.equal(@as(usize, 0), b.events.items.len);
     try b.pushRename(gpa, io, id, "/watch/new", "/watch/old", .file);
-    try testing.expectEqual(@as(usize, 0), b.held.count());
+    try expect.equal(@as(usize, 0), b.held.count());
 }
 
 test "a change below a followed link is its watch's, spelled under the link" {
@@ -1505,17 +1506,17 @@ test "a change below a followed link is its watch's, spelled under the link" {
         .{ alias.logical, .attributes },
         .{ alias.root, .overflow },
     };
-    try testing.expectEqual(expected.len, b.events.items.len);
+    try expect.equal(expected.len, b.events.items.len);
     for (expected, b.events.items) |want, event| {
-        try testing.expectEqual(alias.owner, event.id);
+        try expect.equal(alias.owner, event.id);
         try testing.expectEqualStrings(want[0], event.path);
-        try testing.expectEqual(want[1], event.kind);
+        try expect.equal(want[1], event.kind);
     }
     // The watcher reads the names back to look for links; the overflow
     // says it cannot know which names changed.
     var notes = b.takeNotes();
     defer notes.deinit(gpa);
-    try testing.expectEqual(@as(usize, 3), notes.items.items.len);
+    try expect.equal(@as(usize, 3), notes.items.items.len);
     try testing.expect(notes.lost);
     try testing.expectEqualStrings(logical ++ sep ++ "a.txt", notes.items.items[0].path);
 }
@@ -1531,11 +1532,11 @@ test "a lost note is said to be lost, and the change is still recorded" {
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     b.note(failing.allocator(), id, "/watch/link", .created, null);
     try b.push(gpa, io, id, "/watch/link", .created, .file);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
     var notes = b.takeNotes();
     defer notes.deinit(gpa);
     try testing.expect(notes.lost);
-    try testing.expectEqual(@as(usize, 0), notes.items.items.len);
+    try expect.equal(@as(usize, 0), notes.items.items.len);
 }
 
 test "filesystem identity refilters held events with each parent policy" {
@@ -1556,7 +1557,7 @@ test "filesystem identity refilters held events with each parent policy" {
         }
     };
     try b.refilter(gpa, id, "/w", Query{ .filter = &filter }, false);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings("/w/sensitive/Foo", b.events.items[0].path);
 }
 
@@ -1582,7 +1583,7 @@ test "normalized followed alias keeps explicit policy separate from unknown fact
     try b.deferChange(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "e\u{301}", .created, null, .file);
     try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "e", .created, .file);
     try b.flush(gpa, io);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings(sep ++ "watch" ++ sep ++ "link" ++ sep ++ "e", b.events.items[0].path);
 }
 
@@ -1606,13 +1607,13 @@ test "unknown directory capability uses the current Io for deferred aliases" {
     const registration: WatchId = .fromRaw(9);
     try b.aliases.put(gpa, registration, &alias);
     try b.deferChange(gpa, io, registration, subject, .created, null, .file);
-    try testing.expectEqual(@as(usize, 0), b.deferred.items.len);
+    try expect.equal(@as(usize, 0), b.deferred.items.len);
     const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{
         .{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 },
     } });
     defer fio.deinit();
     try b.deferChange(gpa, fio.io(), registration, subject, .created, null, .file);
     try b.flush(gpa, io);
-    try testing.expectEqual(@as(usize, 1), b.events.items.len);
+    try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings(subject, b.events.items[0].path);
 }

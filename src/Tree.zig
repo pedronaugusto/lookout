@@ -10,6 +10,7 @@
 //! table keyed by the kernel's watch descriptors.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const assert = aegis.assert.invariant;
@@ -907,13 +908,13 @@ test "tree access failures keep registrations and report no removals" {
         } });
         defer fio.deinit();
         const failing = fio.io();
-        try testing.expectError(failure, tree.rescanDirectory(failing, directory_id, &batch, &added));
-        try testing.expectError(failure, tree.rescanFile(failing, file_id, &batch));
-        try testing.expectEqual(@as(usize, 2), tree.nodes.count());
-        try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+        try expect.failure(failure, tree.rescanDirectory(failing, directory_id, &batch, &added));
+        try expect.failure(failure, tree.rescanFile(failing, file_id, &batch));
+        try expect.equal(@as(usize, 2), tree.nodes.count());
+        try expect.equal(@as(usize, 0), batch.events.items.len);
         try tree.rescanDirectory(io, directory_id, &batch, &added);
         try tree.rescanFile(io, file_id, &batch);
-        try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+        try expect.equal(@as(usize, 0), batch.events.items.len);
     }
 }
 
@@ -938,13 +939,13 @@ test "a failed tree registration releases every snapshot and path" {
             if (tree.addWatch(io, .fromRaw(0), root, .{}, &added, &batch)) |_| {
                 break;
             } else |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                try std.testing.expectEqual(@as(usize, 0), tree.nodes.count());
-                try std.testing.expectEqual(@as(usize, 0), tree.watches.count());
-                try std.testing.expectEqual(@as(usize, 0), added.items.len);
+                try expect.equal(error.OutOfMemory, err);
+                try expect.equal(@as(usize, 0), tree.nodes.count());
+                try expect.equal(@as(usize, 0), tree.watches.count());
+                try expect.equal(@as(usize, 0), added.items.len);
             }
         }
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
     }
 }
 
@@ -983,11 +984,11 @@ test "a failed tree adoption releases every unregistered path" {
             defer batch.deinit(gpa);
             if (tree.adopt(io, .fromRaw(0), null, root, &batch, &added)) |_| {
                 succeeded = true;
-            } else |err| try testing.expectEqual(error.OutOfMemory, err);
+            } else |err| try expect.equal(error.OutOfMemory, err);
         }
         // The watch's policy was allocated by the underlying allocator.
         // Count only adoption's allocations, all of which are now released.
-        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
         if (succeeded) break;
     }
 }
@@ -1018,12 +1019,12 @@ test "a failed tree scan keeps its directory baseline and retries adoption" {
             failing.fail_index = failing.alloc_index + fail_index;
             const answer = tree.rescanDirectory(io, parent, &batch, &added);
             failing.fail_index = std.math.maxInt(usize);
-            if (answer) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(@as(usize, 0), tree.nodes.get(parent).?.snapshot.entries.count());
-            try testing.expectEqual(@as(usize, 1), tree.nodes.count());
-            try testing.expectEqual(@as(usize, 0), added.items.len);
+            if (answer) |_| break else |err| try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 0), tree.nodes.get(parent).?.snapshot.entries.count());
+            try expect.equal(@as(usize, 1), tree.nodes.count());
+            try expect.equal(@as(usize, 0), added.items.len);
             try tree.rescanDirectory(io, parent, &batch, &added);
-            try testing.expectEqual(@as(usize, if (track_entries) 5 else 3), tree.nodes.count());
+            try expect.equal(@as(usize, if (track_entries) 5 else 3), tree.nodes.count());
             var first = false;
             var last = false;
             for (batch.events.items) |event| {
@@ -1033,7 +1034,7 @@ test "a failed tree scan keeps its directory baseline and retries adoption" {
             try testing.expect(first and last);
             batch.reset(failing.allocator());
             try tree.rescanDirectory(io, parent, &batch, &added);
-            try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+            try expect.equal(@as(usize, 0), batch.events.items.len);
         }
         try testing.expect(fail_index > 0);
     }
@@ -1059,12 +1060,12 @@ test "a failed tree scan keeps file metadata until reporting succeeds" {
     const before = tree.nodes.get(id).?.meta;
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "changed size" });
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, tree.rescanFile(io, id, &batch));
-    try testing.expectEqualDeep(before, tree.nodes.get(id).?.meta);
+    try expect.failure(error.OutOfMemory, tree.rescanFile(io, id, &batch));
+    try expect.equalDeep(before, tree.nodes.get(id).?.meta);
     failing.fail_index = std.math.maxInt(usize);
     try tree.rescanFile(io, id, &batch);
-    try testing.expectEqual(@as(usize, 1), batch.events.items.len);
-    try testing.expectEqual(lookout.Kind.modified, batch.events.items[0].kind);
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(lookout.Kind.modified, batch.events.items[0].kind);
 }
 
 test "refilter registers newly admitted files without recursion" {
@@ -1085,14 +1086,14 @@ test "refilter registers newly admitted files without recursion" {
     defer added.deinit(gpa);
     const id: WatchId = .fromRaw(0);
     try tree.addWatch(io, id, root, .{ .filter = .{ .only = &.{"old"} } }, &added, &batch);
-    try testing.expectEqual(@as(usize, 2), tree.nodes.count());
+    try expect.equal(@as(usize, 2), tree.nodes.count());
     added.clearRetainingCapacity();
     try tree.refilter(io, id, .{ .only = &.{"new"} }, &added, &batch);
-    try testing.expectEqual(@as(usize, 1), added.items.len);
+    try expect.equal(@as(usize, 1), added.items.len);
     const node = tree.nodes.get(added.items[0]).?;
-    try testing.expectEqual(Node.Role.file, node.role);
+    try expect.equal(Node.Role.file, node.role);
     try testing.expectEqualStrings("new", std.Io.Dir.path.basename(node.path));
-    try testing.expectEqual(@as(usize, 2), tree.nodes.count());
+    try expect.equal(@as(usize, 2), tree.nodes.count());
 }
 
 test "refilter releases files that only lead to an included path" {
@@ -1112,19 +1113,19 @@ test "refilter releases files that only lead to an included path" {
     defer added.deinit(gpa);
     const id: WatchId = .fromRaw(0);
     try tree.addWatch(io, id, root, .{}, &added, &batch);
-    try testing.expectEqual(@as(usize, 2), tree.nodes.count());
+    try expect.equal(@as(usize, 2), tree.nodes.count());
     added.clearRetainingCapacity();
     // A directory named prefix would lead to a match. A regular file
     // cannot, so keeping its descriptor would only waste a registration.
     try tree.refilter(io, id, .{ .only = &.{"prefix/inside"} }, &added, &batch);
-    try testing.expectEqual(@as(usize, 1), tree.nodes.count());
+    try expect.equal(@as(usize, 1), tree.nodes.count());
 }
 
 /// Every node is in the index under its own watch and path, and listed
 /// in its parent's children, and every child names its parent.
 fn expectLinked(tree: *const Tree) !void {
     const testing = std.testing;
-    try testing.expectEqual(tree.nodes.count(), tree.index.count());
+    try expect.equal(tree.nodes.count(), tree.index.count());
     for (tree.nodes.keys(), tree.nodes.values()) |id, node| {
         try testing.expect(id.eql(tree.index.get(.{ .watch = node.watch, .path = node.path }).?));
         if (node.parent) |parent| {
@@ -1161,7 +1162,7 @@ test "removing a directory drops its subtree and only it, and says which nodes w
     const id: WatchId = .fromRaw(0);
     try tree.addWatch(io, id, root, .{ .recursive = true }, &added, &batch);
     // The root, four directories and five files.
-    try testing.expectEqual(@as(usize, 10), tree.nodes.count());
+    try expect.equal(@as(usize, 10), tree.nodes.count());
     try expectLinked(&tree);
     tree.clearDropped();
 
@@ -1169,8 +1170,8 @@ test "removing a directory drops its subtree and only it, and says which nodes w
     defer gpa.free(gone);
     tree.removeSubtree(io, id, gone);
     try expectLinked(&tree);
-    try testing.expectEqual(@as(usize, 6), tree.nodes.count());
-    try testing.expectEqual(@as(usize, 4), tree.takeDropped().?.len);
+    try expect.equal(@as(usize, 6), tree.nodes.count());
+    try expect.equal(@as(usize, 4), tree.takeDropped().?.len);
     for (tree.takeDropped().?) |dropped| try testing.expect(!tree.nodes.contains(dropped));
     for (tree.nodes.values()) |node| try testing.expect(!path_cmp.within(gone, node.path));
     for ([_][]const u8{ "gone-sibling", "gone-sibling/d", "kept/c", "e" }) |name| {
@@ -1182,13 +1183,13 @@ test "removing a directory drops its subtree and only it, and says which nodes w
     }
     // A path with no node has nothing below it to drop.
     tree.removeSubtree(io, id, gone);
-    try testing.expectEqual(@as(usize, 6), tree.nodes.count());
+    try expect.equal(@as(usize, 6), tree.nodes.count());
 
     tree.clearDropped();
     tree.removeWatch(io, id);
-    try testing.expectEqual(@as(usize, 0), tree.nodes.count());
-    try testing.expectEqual(@as(usize, 0), tree.index.count());
-    try testing.expectEqual(@as(usize, 6), tree.takeDropped().?.len);
+    try expect.equal(@as(usize, 0), tree.nodes.count());
+    try expect.equal(@as(usize, 0), tree.index.count());
+    try expect.equal(@as(usize, 6), tree.takeDropped().?.len);
 }
 
 test "a name that comes back as another kind replaces its node" {
@@ -1208,7 +1209,7 @@ test "a name that comes back as another kind replaces its node" {
     defer added.deinit(gpa);
     try tree.addWatch(io, .fromRaw(0), root, .{ .recursive = true }, &added, &batch);
     const directory = added.items[0];
-    try testing.expectEqual(@as(usize, 2), tree.nodes.count());
+    try expect.equal(@as(usize, 2), tree.nodes.count());
 
     try tmp.dir.deleteFile(io, "name");
     try tmp.dir.createDirPath(io, "name");
@@ -1217,10 +1218,10 @@ test "a name that comes back as another kind replaces its node" {
     try tree.rescanDirectory(io, directory, &batch, &added);
     try expectLinked(&tree);
     // The root, the directory where the file was, and the file in it.
-    try testing.expectEqual(@as(usize, 3), tree.nodes.count());
+    try expect.equal(@as(usize, 3), tree.nodes.count());
     const name = try std.Io.Dir.path.join(gpa, &.{ root, "name" });
     defer gpa.free(name);
-    try testing.expectEqual(Node.Role.directory, tree.nodes.get(tree.index.get(.{ .watch = .fromRaw(0), .path = name }).?).?.role);
+    try expect.equal(Node.Role.directory, tree.nodes.get(tree.index.get(.{ .watch = .fromRaw(0), .path = name }).?).?.role);
 }
 
 // F03: two kernel names on a known case-sensitive root are distinct.
@@ -1243,7 +1244,7 @@ test "filesystem identity keys preserve mixed directory policies and spellings" 
         const spelling = try tree.gpa.dupe(u8, c[0]);
         try tree.insert(std.testing.io, id, .{ .watch = watch, .path = spelling, .role = .file, .dir = undefined, .snapshot = undefined, .meta = undefined, .parent = null, .policy = .{ .case_sensitive = c[1] } });
     }
-    try std.testing.expectEqual(@as(usize, 2), tree.index.count());
+    try expect.equal(@as(usize, 2), tree.index.count());
     try std.testing.expect(!path_cmp.eql(tree.nodes.values()[0].path, tree.nodes.values()[1].path));
 }
 
@@ -1277,8 +1278,8 @@ test "filesystem identity chooses each parent directory policy across mixed root
         defer gpa.free(direct);
         const nested = try std.Io.Dir.path.join(gpa, &.{ sub, "foo" });
         defer gpa.free(nested);
-        try std.testing.expectEqual(i == 0, try t.excluded(io, id, direct));
-        try std.testing.expectEqual(i != 0, try t.excluded(io, id, nested));
+        try expect.equal(i == 0, try t.excluded(io, id, direct));
+        try expect.equal(i != 0, try t.excluded(io, id, nested));
     }
 }
 
@@ -1316,8 +1317,8 @@ test "a directory's handle stays its node's while the table grows past a resize"
 
     // The node did not move: its owner borrows from where it was bound, and
     // holds the handle it held.
-    try std.testing.expectEqual(node, t.nodes.get(t.index.get(.{ .watch = .fromRaw(0), .path = first }).?).?);
-    try std.testing.expectEqual(handle, node.dir.borrow().handle);
+    try expect.equal(node, t.nodes.get(t.index.get(.{ .watch = .fromRaw(0), .path = first }).?).?);
+    try expect.equal(handle, node.dir.borrow().handle);
     var it = node.dir.borrow().iterate();
     try std.testing.expect(try it.next(io) == null);
 }

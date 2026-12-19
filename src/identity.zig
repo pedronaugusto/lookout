@@ -2,6 +2,7 @@
 //! Unknown facts preserve exact spelling. Matching policy is caller data;
 //! node and event keys retain the canonical spelling returned by the kernel.
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 
 pub const Policy = struct {
@@ -79,9 +80,9 @@ extern "kernel32" fn GetFileInformationByHandleEx(std.os.windows.HANDLE, c_int, 
 
 test "unknown filesystem facts keep exact policy and explicit override independent" {
     const unknown: Capabilities = .{};
-    try std.testing.expectEqual(Policy{}, unknown.policy(null));
-    try std.testing.expectEqual(Policy{ .case_sensitive = false, .normalization = .nfc }, unknown.policy(.{ .case_sensitive = false, .normalization = .nfc }));
-    try std.testing.expectEqual(@as(?bool, null), unknown.case_sensitive);
+    try expect.equal(Policy{}, unknown.policy(null));
+    try expect.equal(Policy{ .case_sensitive = false, .normalization = .nfc }, unknown.policy(.{ .case_sensitive = false, .normalization = .nfc }));
+    try expect.equal(@as(?bool, null), unknown.case_sensitive);
 }
 
 pub const CanonicalError = std.Io.Dir.RealPathFileAllocError;

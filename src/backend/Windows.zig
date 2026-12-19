@@ -28,6 +28,7 @@
 //! what runs it on a Windows host.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Allocator = std.mem.Allocator;
 const assert = aegis.assert.invariant;
 const Io = std.Io;
@@ -1122,18 +1123,18 @@ fn expectHeldTransferFailure(comptime transfer: enum { removal, flush, pair }) !
         .flush => backend.flushRenames(io, &batch),
         .pair => backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, &batch),
     };
-    try testing.expectError(error.OutOfMemory, result);
+    try expect.failure(error.OutOfMemory, result);
     const kept = if (transfer == .removal) watch.held_removal else watch.pending_rename;
     try testing.expect(kept != null);
     try testing.expectEqualStrings(old_path, kept.?);
-    try testing.expectEqual(@as(usize, 0), batch.events.items.len);
+    try expect.equal(@as(usize, 0), batch.events.items.len);
     backend.gpa = testing.allocator;
     switch (transfer) {
         .removal => try backend.resolveRemoval(io, &watch, &batch),
         .flush => try backend.flushRenames(io, &batch),
         .pair => try backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, &batch),
     }
-    try testing.expectEqual(@as(usize, 1), batch.events.items.len);
-    try testing.expectEqual(if (transfer == .pair) lookout.Kind.renamed else .removed, batch.events.items[0].kind);
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(if (transfer == .pair) lookout.Kind.renamed else .removed, batch.events.items[0].kind);
     try testing.expect(watch.held_removal == null and watch.pending_rename == null);
 }

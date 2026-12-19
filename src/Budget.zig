@@ -390,6 +390,7 @@ fn freeNames(gpa: Allocator, names: *Names) void {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 
 test "a failed first budget count leaves no directory for the retry" {
@@ -406,14 +407,14 @@ test "a failed first budget count leaves no directory for the retry" {
         var budget: Budget = .init(failing.allocator(), 8);
         defer budget.deinit();
         if (budget.note(testing.io, root, "entry", .appeared)) |_| {
-            try testing.expectEqual(@as(usize, 1), budget.count(root).?);
+            try expect.equal(@as(usize, 1), budget.count(root).?);
             break;
         } else |err| {
-            try testing.expectEqual(error.OutOfMemory, err);
-            try testing.expectEqual(@as(usize, 0), budget.counts.count());
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 0), budget.counts.count());
             failing.fail_index = std.math.maxInt(usize);
             try testing.expect(!try budget.note(testing.io, root, "entry", .appeared));
-            try testing.expectEqual(@as(usize, 1), budget.count(root).?);
+            try expect.equal(@as(usize, 1), budget.count(root).?);
         }
     }
 }
@@ -433,7 +434,7 @@ test "a directory is counted once and then kept current" {
     defer b.deinit();
 
     try b.seed(io, root);
-    try testing.expectEqual(@as(usize, 2), b.count(root).?);
+    try expect.equal(@as(usize, 2), b.count(root).?);
     try testing.expect(!try b.note(io, root, "c.txt", .appeared));
     try testing.expect(try b.note(io, root, "d.txt", .appeared));
     try testing.expect(!try b.note(io, root, "d.txt", .vanished));
@@ -468,7 +469,7 @@ test "each directory has its own budget" {
     try testing.expect(!try b.note(io, two, "a", .appeared));
 
     b.forget(root);
-    try testing.expectEqual(@as(usize, 0), b.counts.count());
+    try expect.equal(@as(usize, 0), b.counts.count());
 }
 
 test "a watch removed leaves the counts another watch still holds" {
@@ -503,8 +504,8 @@ test "a watch removed leaves the counts another watch still holds" {
         }
     };
     b.release(Left, Left.counts, root, Left{ .dir = kept });
-    try testing.expectEqual(@as(usize, 1), b.counts.count());
-    try testing.expectEqual(@as(usize, 1), b.count(kept).?);
+    try expect.equal(@as(usize, 1), b.counts.count());
+    try expect.equal(@as(usize, 1), b.count(kept).?);
 }
 
 test "a lost read has its counts read again from disk, and only those" {
@@ -539,8 +540,8 @@ test "a lost read has its counts read again from disk, and only those" {
         }
     };
     b.reread(Lost, Lost.stale, io, Lost{ .dir = lost });
-    try testing.expectEqual(@as(usize, 3), b.count(lost).?);
-    try testing.expectEqual(@as(usize, 0), b.count(kept).?);
+    try expect.equal(@as(usize, 3), b.count(lost).?);
+    try expect.equal(@as(usize, 0), b.count(kept).?);
     // And the next change is measured against what is there.
     try testing.expect(try b.note(io, lost, "d", .appeared));
 }
@@ -599,7 +600,7 @@ test "an existing walk seeds a directory without listing it again" {
     try b.found(root, "a");
     try b.found(root, "b");
     b.end();
-    try testing.expectEqual(@as(usize, 2), b.count(root).?);
+    try expect.equal(@as(usize, 2), b.count(root).?);
     try testing.expect(try b.note(io, root, "c", .appeared));
 }
 
@@ -632,8 +633,8 @@ test "a second walk of a directory already counted adds nothing" {
     try b.found(sub, "x");
     b.end();
 
-    try testing.expectEqual(@as(usize, 2), b.count(root).?);
-    try testing.expectEqual(@as(usize, 1), b.count(sub).?);
+    try expect.equal(@as(usize, 2), b.count(root).?);
+    try expect.equal(@as(usize, 1), b.count(sub).?);
     try testing.expect(!try b.note(io, root, "b", .appeared));
     try testing.expect(try b.note(io, root, "c", .appeared));
 }
@@ -700,7 +701,7 @@ test "a change every watch reads its own copy of is counted once" {
             }
         }
         try testing.expect(!passed);
-        try testing.expectEqual(@as(usize, 3), b.count(folder).?);
+        try expect.equal(@as(usize, 3), b.count(folder).?);
 
         // The fourth is past it, and is counted once too.
         const copy: Copy = .{ .dir = folder, .name = "c" };
@@ -712,8 +713,8 @@ test "a change every watch reads its own copy of is counted once" {
             counted += 1;
             try testing.expect(try b.note(io, folder, "c", .appeared));
         }
-        try testing.expectEqual(@as(usize, 1), counted);
-        try testing.expectEqual(@as(usize, 4), b.count(folder).?);
+        try expect.equal(@as(usize, 1), counted);
+        try expect.equal(@as(usize, 4), b.count(folder).?);
     }
 }
 
@@ -736,11 +737,11 @@ test "a change is counted by the lowest id it reached and was kept by" {
         .{ .id = 3, .reach = .{ .dir = "/w/subway", .recursive = true }, .keeps = true },
         .{ .id = 2, .reach = .{ .dir = "/w/sub", .recursive = true }, .keeps = true },
     };
-    try testing.expectEqual(@as(u32, 1), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w" }).?.id);
-    try testing.expectEqual(@as(u32, 2), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/sub" }).?.id);
-    try testing.expectEqual(@as(u32, 2), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/sub/deep" }).?.id);
+    try expect.equal(@as(u32, 1), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w" }).?.id);
+    try expect.equal(@as(u32, 2), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/sub" }).?.id);
+    try expect.equal(@as(u32, 2), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/sub/deep" }).?.id);
     // A folder whose name starts the same way is not below `/w/sub`.
-    try testing.expectEqual(@as(u32, 3), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/subway/x" }).?.id);
+    try expect.equal(@as(u32, 3), counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/w/subway/x" }).?.id);
     try testing.expect(counter(Watch, Change, Change.reads, &watches, Change{ .dir = "/elsewhere" }) == null);
 }
 
@@ -758,20 +759,20 @@ test "a name reported twice is one entry, and one never counted goes without tak
     var b: Budget = .init(gpa, 2);
     defer b.deinit();
     try b.seed(io, root);
-    try testing.expectEqual(@as(usize, 1), b.count(root).?);
+    try expect.equal(@as(usize, 1), b.count(root).?);
     // `a` was on disk when the folder was counted: its creation, heard
     // late, is already in
     try testing.expect(!try b.note(io, root, "a", .appeared));
-    try testing.expectEqual(@as(usize, 1), b.count(root).?);
+    try expect.equal(@as(usize, 1), b.count(root).?);
     // a removal of a name never counted takes nothing
     try testing.expect(!try b.note(io, root, "never", .vanished));
-    try testing.expectEqual(@as(usize, 1), b.count(root).?);
+    try expect.equal(@as(usize, 1), b.count(root).?);
     try testing.expect(!try b.note(io, root, "b", .appeared));
     try testing.expect(!try b.note(io, root, "b", .appeared));
     try testing.expect(try b.note(io, root, "c", .appeared));
     try testing.expect(!try b.note(io, root, "c", .vanished));
     try testing.expect(!try b.note(io, root, "c", .vanished));
-    try testing.expectEqual(@as(usize, 2), b.count(root).?);
+    try expect.equal(@as(usize, 2), b.count(root).?);
 }
 
 test "a failed budget reread keeps its names and reports uncertainty until complete" {
@@ -799,9 +800,9 @@ test "a failed budget reread keeps its names and reports uncertainty until compl
             return true;
         }
     }.stale, failing, {});
-    try testing.expectEqual(@as(usize, 2), budget.count(root).?);
+    try expect.equal(@as(usize, 2), budget.count(root).?);
     try testing.expect(try budget.note(failing, root, "three", .unchanged));
-    try testing.expectEqual(@as(usize, 2), budget.count(root).?);
+    try expect.equal(@as(usize, 2), budget.count(root).?);
     try testing.expect(try budget.note(io, root, "three", .appeared));
-    try testing.expectEqual(@as(usize, 3), budget.count(root).?);
+    try expect.equal(@as(usize, 3), budget.count(root).?);
 }

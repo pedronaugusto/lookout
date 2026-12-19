@@ -18,6 +18,7 @@
 //!   follow a path rather than a file.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -470,7 +471,7 @@ test "allocation failure during delivery retains unread kqueue flags" {
         failing.fail_index = failing.alloc_index + fail_index;
         const answer = k.wait(io, &batch, &wakeup, timing.within(0));
         failing.fail_index = std.math.maxInt(usize);
-        if (answer) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+        if (answer) |_| break else |err| try expect.equal(error.OutOfMemory, err);
         try k.wait(io, &batch, &wakeup, timing.within(0));
         var saw_first = false;
         var saw_last = false;
@@ -510,9 +511,9 @@ test "a failed kqueue registration is retried before waiting again" {
     // The snapshot is now committed, but the kernel has not accepted
     // these nodes. A later scan cannot rediscover their creation.
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, k.register(io, added.items, &batch));
+    try expect.failure(error.OutOfMemory, k.register(io, added.items, &batch));
     failing.fail_index = std.math.maxInt(usize);
-    try testing.expectEqual(k.registrations.count(), k.registrationCount());
+    try expect.equal(k.registrations.count(), k.registrationCount());
     try k.wait(io, &batch, &wakeup, timing.within(0));
     batch.reset(failing.allocator());
     for (0..40) |i| {
@@ -524,5 +525,5 @@ test "a failed kqueue registration is retried before waiting again" {
     for (batch.events.items) |event| {
         if (event.kind == .modified) modified += 1;
     }
-    try testing.expectEqual(@as(usize, 40), modified);
+    try expect.equal(@as(usize, 40), modified);
 }
