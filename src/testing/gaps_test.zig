@@ -873,7 +873,7 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
                     if (event.kind == .created and std.mem.endsWith(u8, event.path, "after")) saw_after = true;
                 }
             }
-            try testing.expect(saw_after);
+            try wait.seen(&watcher, saw_after);
         }
         try testing.expect(fail_index > 0);
     }
