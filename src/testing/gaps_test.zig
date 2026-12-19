@@ -873,7 +873,12 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
                     if (event.kind == .created and std.mem.endsWith(u8, event.path, "after")) saw_after = true;
                 }
             }
-            try wait.seen(&watcher, saw_after);
+            // Not `wait.seen`: the overflow notice above is this test's own,
+            // so a miss here is not the system losing track.
+            if (!saw_after) {
+                std.debug.print("{t}: the write after the recovered delivery was not reported, and the watcher is past it by its backend's bound (wait.Pace)\n", .{backend});
+                return error.EventNotObserved;
+            }
         }
         try testing.expect(fail_index > 0);
     }
