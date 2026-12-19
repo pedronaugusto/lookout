@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
 ### Breaking
 
 - `LOOKOUT_TRACE` is gone: lookout reads no environment. A program that wants a line per backend decision names the `lookout` scope at the debug level in `std_options.log_scope_levels` (`.{ .scope = .lookout, .level = .debug }`), and the lines go to `std.log` under it; a program that does not compiles them out, whatever its log level. The variable was read with libc's `getenv` or from the Windows environment block, a library reaching into the process for a switch that is the program's.
@@ -35,7 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig.
-- Pins aegis 0.5.0, airlock 0.8.1, sweep 3ced1b6 until its release (the ignore stack's out-of-memory fix), reactor 0.10.0 and strand 0.16.0; development on shakedown 0.8.0 and preflight f88f05f, and the workflow generated for that preflight's ci, release and nightly tiers (its Windows links in one job).
+- Pins aegis 0.5.0, airlock 0.8.1, sweep 3ced1b6 until its release (the ignore stack's out-of-memory fix), reactor 0.10.0 and strand 0.16.0; development on shakedown 0.8.0 and preflight 0.20.1, and the workflow generated for that preflight's ci, release and nightly tiers (its Windows links in one job).
 
 - lookout's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.
 - No glint-ignore is left in lookout: getattrlistbulk is declared in a seam of its own (`src/bulk.zig`); an inotify tail that does not decode is taken as lost, so every directory is read again; a sync's cookie is deleted whether its creation was seen or not, a failed wait returned before a failed delete; an error held impossible is an `aegis.assert.never` with its reason; the examples remove their scratch when they end, however they end, and a scratch they cannot remove is their failure too; the speed claims return a cancel that ended a round's writer, and a fixture's scratch they could not remove when the run ends.
@@ -808,7 +810,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/pedronaugusto/lookout/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/pedronaugusto/lookout/compare/v0.7.2...v0.7.4
 [0.7.2]: https://github.com/pedronaugusto/lookout/compare/v0.7.0...v0.7.2
 [0.7.0]: https://github.com/pedronaugusto/lookout/compare/v0.5.4...v0.7.0

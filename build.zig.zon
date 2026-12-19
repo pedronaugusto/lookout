@@ -1,6 +1,6 @@
 .{
     .name = .lookout,
-    .version = "0.7.4",
+    .version = "0.8.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x99366075fff4b411,
     .paths = .{
@@ -39,8 +39,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#f88f05f60991d5b6a13030bcb26d853dc2a61c37",
-            .hash = "preflight-0.20.0-LX1Zwq9iNQCCGsxyhfusrwCa69phmCmEB6zLzFP_gK4b",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.20.1#08311e4807f475150ccae20bfb3a843fdec4ad52",
+            .hash = "preflight-0.20.1-LX1Zwuf2NQAaqZEgXov7w-1QPMK8heO00_hWIYrfiqnl",
         },
 
         .shakedown = .{

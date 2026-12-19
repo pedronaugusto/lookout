@@ -1,5 +1,7 @@
 {
-  "links_in_one_job": ["windows"],
+  "links_in_one_job": [
+    "windows"
+  ],
   "compile_step": "install",
   "targets": [
     "x86_64-linux-gnu",
@@ -11,5 +13,15 @@
     "x86_64-freebsd",
     "x86_64-netbsd"
   ],
-  "hardened": true
+  "hardened": true,
+  "toolchain": {
+    "tag": "v0.20.1",
+    "hashes": {
+      "linux-zig-0.17.1": "N-V-__8AAAAxGgX0Gjvj1IpNRCRwBLaZolJfR4mlmvbqZBex",
+      "linux-arm-zig-0.17.1": "N-V-__8AADia9wSZ7Uw0wKAp82_L8UdoIxclXxmbQUUcIgBb",
+      "macos-zig-0.17.1": "N-V-__8AAKjVxADK_5r13dYNO7z2IBWVyE61nF2IgqhUo2Dv",
+      "windows-zig-0.17.1": "N-V-__8AAACg0gCAPhfJ4XpP3vbMHmM_N7VQfcnZhjwLtxJn",
+      "windows-arm-zig-0.17.1": "N-V-__8AAADutQAjzWMklxVNKVpFqa3nV_CMB-5ZDhnd4nNr"
+    }
+  }
 }
