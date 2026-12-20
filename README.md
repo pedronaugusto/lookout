@@ -234,6 +234,10 @@ the first watcher is made, so the build links only libSystem, from what Zig
 ships, and a named Apple target builds on any host with no SDK. A system
 without CoreServices makes `Watcher.init` return `error.BackendUnavailable`.
 
+FSEvents promises no order across files and events: a loaded Mac's fseventsd can hand a
+stream one change after a later one, so lookout reports each change as delivered and promises
+nothing about which of two comes first.
+
 ## Built with
 
 - [Zig](https://ziglang.org) 0.17.1 and its standard library. On Apple targets the
@@ -266,7 +270,9 @@ Development runs through bay.
 backends available on the host. Tests cover filters, pending paths, renames,
 overflow, cancellation, settling, checkpoints and resource cleanup. `bay examples` runs the examples separately. `bay bench` holds lookout's own speed
 claims to their ceilings in ReleaseFast; run it on a quiet machine. `bay test`
-runs each once with `--smoke`, judging nothing. CI also runs
+runs each once with `--smoke`, judging nothing. On FSEvents a test waits for the change it
+made itself, never for a later one, and fails as `FsEventsBackedUp` when fseventsd delivers
+nothing of it within a minute. CI also runs
 `bay lint`, which includes `bay check-consumer`: a project that depends
 on lookout by path, built with only aegis, airlock, reactor and sweep fetched.
 

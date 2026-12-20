@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-20
+
+### Fixed
+
+- The suite's FSEvents waits no longer rest on delivery order, which FSEvents does not keep under load: a wait for a change waits for that change itself (`wait.Pace.until`, `past`), with no control stream of its own, and fails by name as `FsEventsBackedUp` when fseventsd delivers nothing of it within a minute. A loaded Mac's fseventsd handed a stream a change after a later one (relic's fsmonitor test, 2026-12-19) and gave a new control stream nothing for a minute while the system's event ids ran on: 41 tests of one Debug suite failed `ControlNotDelivered` beside a gate. A wait for nothing in particular (a drain, a check that something is not reported) still ends by a control's sentinels, and on FSEvents fails as `FsEventsBackedUp` when the control is starved; the FSEvents burst test waits for the burst itself, not for a file written after it.
+- The README says what lookout guarantees about FSEvents order: none across files and events.
+
 ### Changed
 
 - Development on preflight 0.21.1, the workflow generated for it.
@@ -814,7 +821,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/pedronaugusto/lookout/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/pedronaugusto/lookout/compare/v0.7.2...v0.7.4
 [0.7.2]: https://github.com/pedronaugusto/lookout/compare/v0.7.0...v0.7.2

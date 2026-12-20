@@ -89,7 +89,7 @@ test "poll reports each change from another thread" {
             if (toucher.failed) |err| return err;
             var pace: wait.Pace = try .start(&watcher);
             defer pace.end();
-            while (!seen and try pace.running()) {
+            while (try pace.until(seen)) {
                 for (try pace.poll(io, ms(200))) |event| {
                     if (event.kind == .created and std.mem.eql(u8, event.path, expected)) seen = true;
                 }
@@ -138,7 +138,7 @@ test "a burst arrives whole, or says what it lost" {
         var overflow: usize = 0;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (created < burst and overflow == 0 and try pace.running()) {
+        while (try pace.until(created >= burst or overflow != 0)) {
             const events = try pace.poll(io, ms(200));
             for (events) |event| switch (event.kind) {
                 .created => created += 1,

@@ -117,7 +117,8 @@ const Fixture = struct {
         defer gpa.free(want);
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        // Ends by returning: a wait for the event itself (`wait.Pace.until`).
+        while (try pace.until(false)) {
             for (try pace.poll(f.io, ms(100))) |event| {
                 try f.allowed(event, forbidden);
                 if (!path_cmp.eql(event.path, want)) continue;
@@ -135,7 +136,8 @@ const Fixture = struct {
     fn await(f: *Fixture, wanted: usize, above: bool) !void {
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        // Ends by returning: a wait for the registrations themselves.
+        while (try pace.until(false)) {
             const held = f.watcher.stats().registrations;
             if (if (above) held > wanted else held == wanted) return;
             _ = try pace.poll(f.io, ms(100));
@@ -399,7 +401,7 @@ test "a link past the most a watch follows is reported unwatched" {
         defer pace.end();
         var unwatched: ?[]u8 = null;
         defer if (unwatched) |p| gpa.free(p);
-        while (unwatched == null and try pace.running()) {
+        while (try pace.until(unwatched != null)) {
             for (try pace.poll(f.io, ms(100))) |event| {
                 if (event.kind == .unwatched) unwatched = try gpa.dupe(u8, event.path);
             }

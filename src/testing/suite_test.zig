@@ -142,7 +142,7 @@ const Fixture = struct {
 
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        while (try pace.until(std.mem.allEqual(bool, seen, true))) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 trace.log("suite saw {s} {s}", .{ @tagName(event.kind), event.path });
                 for (wants, paths, seen) |want, p, *hit| {
@@ -328,7 +328,7 @@ test "a file saved by a rename and then deleted is reported gone at once, in a l
         var seen = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (!seen and try pace.running()) {
+        while (try pace.until(seen)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (std.mem.eql(u8, event.path, gone) and (event.kind == .removed or event.kind == .renamed)) seen = true;
             }
@@ -360,7 +360,7 @@ fn expectWithout(f: *Fixture, sub_path: []const u8, kind: ?Kind, never: []const 
     var seen = false;
     var pace: wait.Pace = try .start(&f.watcher);
     defer pace.end();
-    while (try pace.running()) {
+    while (try pace.past(seen)) {
         for (try pace.poll(f.io, ms(200))) |event| {
             trace.log("suite saw {s} {s}", .{ @tagName(event.kind), event.path });
             try std.testing.expect(!std.mem.eql(u8, event.path, excluded));
@@ -484,7 +484,7 @@ test "inotify does not pair a move across separate watches" {
     var created = false;
     var pace: wait.Pace = try .start(&f.watcher);
     defer pace.end();
-    while (try pace.running() and !(removed and created)) {
+    while (try pace.until(removed and created)) {
         for (try pace.poll(f.io, ms(200))) |event| {
             try std.testing.expect(event.kind != .renamed);
             if (event.id == a_id and event.kind == .removed and std.mem.eql(u8, event.path, old)) {
@@ -585,7 +585,7 @@ test "removing a directly watched file reports a file target" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id != id or event.kind != .removed or
                     !std.mem.eql(u8, event.path, target)) continue;
@@ -616,7 +616,7 @@ test "a watch on a file that is already there does not call it new" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (!std.mem.eql(u8, event.path, target)) continue;
                 try std.testing.expect(event.kind != .created);
@@ -648,12 +648,11 @@ test "a burst of writes on one path is one event" {
         var seen: usize = 0;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        while (try pace.until(seen != 0)) {
             const events = try pace.poll(f.io, ms(200));
             for (events) |event| {
                 if (std.mem.eql(u8, event.path, wanted)) seen += 1;
             }
-            if (seen != 0) break;
         }
         try expect.equal(@as(usize, 1), seen);
     }
@@ -776,7 +775,7 @@ test "an ignored subtree is watched by nobody" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.startsWith(u8, event.path, ignored));
                 try std.testing.expect(!std.mem.eql(u8, event.path, scratch));
@@ -818,13 +817,12 @@ test "refilter changes a live watch's admitted paths and registrations" {
         var saw = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        while (try pace.until(saw)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.eql(u8, event.path, excluded));
                 if (event.id == id and event.kind == .created and
                     std.mem.eql(u8, event.path, admitted)) saw = true;
             }
-            if (saw) break;
         }
         try std.testing.expect(saw);
         try expect.failure(error.UnknownWatch, f.watcher.refilter(f.io, .fromRaw(0xffffffff), .none));
@@ -865,7 +863,7 @@ test "refilter seeds the entry budget of newly admitted directories" {
         var overflowed = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !overflowed) {
+        while (try pace.until(overflowed)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id == id and event.kind == .overflow and
                     std.mem.eql(u8, event.path, f.root)) overflowed = true;
@@ -903,7 +901,7 @@ test "refilter does not count a queued creation twice" {
         var saw = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !saw) {
+        while (try pace.until(saw)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(event.id != id or event.kind != .overflow);
                 if (event.id == id and std.mem.eql(u8, event.path, subject) and
@@ -1005,7 +1003,7 @@ test "writes after refilter are reported while a writer runs through the change"
         var seen: [8]bool = @splat(false);
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !std.mem.allEqual(bool, &seen, true)) {
+        while (try pace.until(std.mem.allEqual(bool, &seen, true))) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!lookout.path.within(excluded, event.path));
                 if (event.id != id or event.kind != .created) continue;
@@ -1076,7 +1074,7 @@ test "refilter drops held events that the new filter excludes" {
         var saw = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !saw) {
+        while (try pace.until(saw)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.eql(u8, event.path, old));
                 if (event.id == id and event.kind == .modified and
@@ -1193,7 +1191,7 @@ test "a caller predicate excludes what a pattern cannot say" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.startsWith(u8, event.path, hidden));
                 if (event.kind == .created and std.mem.eql(u8, event.path, wanted)) found = true;
@@ -1318,7 +1316,7 @@ test "a tree the filter ignores gets no registration however it grows" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 for (roots) |r| try std.testing.expect(!std.mem.startsWith(u8, event.path, r));
                 if (event.kind == .modified and std.mem.eql(u8, event.path, wanted)) found = true;
@@ -1360,7 +1358,7 @@ test "a directory past the entry limit reports overflow against the watch root" 
         var found = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow and std.mem.eql(u8, event.path, root)) found = true;
             }
@@ -1426,7 +1424,7 @@ test "what an overflow lost can be read back from a baseline" {
         var overflowed = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !overflowed) {
+        while (try pace.until(overflowed)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow and std.mem.eql(u8, event.path, root)) overflowed = true;
             }
@@ -1467,7 +1465,7 @@ test "a finished write is reported where the backend is told about it" {
         var otherwise = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !(closed or otherwise)) {
+        while (try pace.until(closed or otherwise)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (!std.mem.eql(u8, event.path, wanted)) continue;
                 if (event.kind == .closed) closed = true else otherwise = true;
@@ -1507,7 +1505,7 @@ test "closes are not reported unless they are asked for" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(event.kind != .closed);
                 if (event.kind == .modified and std.mem.eql(u8, event.path, wanted)) found = true;
@@ -1561,7 +1559,7 @@ test "the Windows read buffer is the size the caller asked for" {
         var overflowed = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !overflowed) {
+        while (try pace.until(overflowed)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow and std.mem.eql(u8, event.path, root)) overflowed = true;
             }
@@ -1589,7 +1587,7 @@ test "the Windows read buffer is the size the caller asked for" {
         var overflowed = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running()) {
+        while (try pace.past(created > 0)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow and std.mem.eql(u8, event.path, root)) overflowed = true;
                 if (event.kind == .created) created += 1;
@@ -1663,7 +1661,7 @@ test "overlapping watches report the same path under both ids" {
         var child_seen = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !(parent_seen and child_seen)) {
+        while (try pace.until(parent_seen and child_seen)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.kind != .created or !std.mem.eql(u8, event.path, changed)) continue;
                 if (event.id == parent_id) parent_seen = true;
@@ -1697,7 +1695,7 @@ test "removing a watch discards events held for a quiet window" {
         try f.write("a.txt", "two");
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (f.watcher.stats().held == 0 and try pace.running()) {
+        while (try pace.until(f.watcher.stats().held != 0)) {
             _ = try pace.poll(f.io, ms(0));
             if (f.watcher.stats().held == 0) {
                 try std.testing.io.sleep(.fromMilliseconds(20), .awake);
@@ -1733,7 +1731,7 @@ test "a zero timeout is one check, not a refusal to look" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (!found and try pace.running()) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(0))) |event| {
                 if (event.kind == .created and std.mem.eql(u8, event.path, wanted)) found = true;
             }
@@ -1792,7 +1790,7 @@ test "a path that does not exist yet can be watched" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.startsWith(u8, event.path, ignored));
                 if (event.kind == .created and std.mem.eql(u8, event.path, wanted)) found = true;
@@ -1861,7 +1859,7 @@ test "a pending file is promoted with its file target" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id != id or event.kind != .created or
                     !std.mem.eql(u8, event.path, target)) continue;
@@ -1985,7 +1983,8 @@ const Ledger = struct {
         const gpa = std.testing.allocator;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running()) {
+        // Ends by returning: a wait for the events themselves.
+        while (try pace.until(false)) {
             try l.note(try pace.poll(f.io, ms(200)));
             var all = true;
             for (wants) |want| {
@@ -2257,7 +2256,7 @@ test "a folder shared with a pending watch keeps its entry budget" {
         defer ledger.deinit();
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and ledger.count(folder, .overflow, f.root) == 0) {
+        while (try pace.until(ledger.count(folder, .overflow, f.root) != 0)) {
             try ledger.note(try pace.poll(f.io, ms(200)));
         }
         if (ledger.count(folder, .overflow, f.root) == 0) return wait.missed(&f.watcher);
@@ -2298,7 +2297,7 @@ test "a folder a pending watch alone held is counted true for the watch taken th
         defer ledger.deinit();
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and ledger.count(folder, .overflow, f.root) == 0) {
+        while (try pace.until(ledger.count(folder, .overflow, f.root) != 0)) {
             try ledger.note(try pace.poll(f.io, ms(200)));
         }
         if (ledger.count(folder, .overflow, f.root) == 0) return wait.missed(&f.watcher);
@@ -2347,7 +2346,7 @@ test "a watch that does not walk into a folder leaves the folder's count to the 
             defer ledger.deinit();
             var pace: wait.Pace = try .start(&f.watcher);
             defer pace.end();
-            while (try pace.running() and ledger.count(tree, .overflow, f.root) + ledger.count(tree, .overflow, sub) == 0) {
+            while (try pace.until(ledger.count(tree, .overflow, f.root) + ledger.count(tree, .overflow, sub) != 0)) {
                 try ledger.note(try pace.poll(f.io, ms(200)));
             }
             if (ledger.count(tree, .overflow, f.root) + ledger.count(tree, .overflow, sub) == 0) return wait.missed(&f.watcher);
@@ -2392,7 +2391,7 @@ test "a count a parked watch held past the folder's own watch is not taken up st
         defer ledger.deinit();
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and ledger.count(again, .overflow, f.root) == 0) {
+        while (try pace.until(ledger.count(again, .overflow, f.root) != 0)) {
             try ledger.note(try pace.poll(f.io, ms(200)));
         }
         if (ledger.count(again, .overflow, f.root) == 0) return wait.missed(&f.watcher);
@@ -2614,7 +2613,7 @@ test "Windows retires a renamed root before reporting stale child paths" {
     var unwatched = false;
     var pace: wait.Pace = try .start(&f.watcher);
     defer pace.end();
-    while (try pace.running() and !unwatched) {
+    while (try pace.until(unwatched)) {
         for (try pace.poll(f.io, ms(200))) |event| {
             if (event.kind == .unwatched and std.mem.eql(u8, event.path, target)) {
                 unwatched = true;
@@ -2737,7 +2736,7 @@ test "debouncing reports one event per path carrying the kind seen last" {
     var kind: Kind = undefined;
     var pace: wait.Pace = try .start(&f.watcher);
     defer pace.end();
-    while (try pace.running() and seen == 0) {
+    while (try pace.until(seen != 0)) {
         for (try pace.poll(f.io, ms(100))) |event| {
             if (!std.mem.eql(u8, event.path, wanted)) continue;
             kind = event.kind;
@@ -2810,7 +2809,7 @@ test "watches taken and dropped in quick succession keep working" {
             var found = false;
             var pace: wait.Pace = try .start(&watcher);
             defer pace.end();
-            while (try pace.running() and !found) {
+            while (try pace.until(found)) {
                 for (try pace.poll(io, ms(100))) |event| {
                     if (std.mem.eql(u8, event.path, wanted)) found = true;
                 }
@@ -2855,7 +2854,7 @@ test "an event says whether the path is a file or a directory" {
         var file_target: ?lookout.Target = null;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and (dir_target == null or file_target == null)) {
+        while (try pace.until(dir_target != null and file_target != null)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (std.mem.eql(u8, event.path, dir_path)) dir_target = event.target;
                 if (std.mem.eql(u8, event.path, file_path)) file_target = event.target;
@@ -3314,7 +3313,7 @@ test "two watchers in one process do not disturb each other" {
         var saw_second = false;
         var pace: wait.Pace = try .start(&first);
         defer pace.end();
-        while (try pace.running() and !(saw_first and saw_second)) {
+        while (try pace.until(saw_first and saw_second)) {
             for (try pace.poll(io, ms(100))) |event| {
                 try std.testing.expect(!std.mem.eql(u8, event.path, wanted_second));
                 if (std.mem.eql(u8, event.path, wanted_first)) saw_first = true;
@@ -3357,7 +3356,7 @@ test "a watch can be removed from inside a poll loop" {
         var removed = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !removed) {
+        while (try pace.until(removed)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 if (event.id == first) {
                     f.watcher.remove(io, first);
@@ -3435,7 +3434,7 @@ test "what changed while nothing was watching is reported on resuming" {
     var saw_deleted = false;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running() and !(saw_appeared and saw_changed and saw_deleted)) {
+    while (try pace.until(saw_appeared and saw_changed and saw_deleted)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (std.mem.eql(u8, event.path, appeared)) saw_appeared = true;
             if (std.mem.eql(u8, event.path, changed)) saw_changed = true;
@@ -3478,7 +3477,7 @@ test "an include list reports what it names and nothing else" {
         var found = false;
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(f.io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.eql(u8, event.path, unwanted));
                 if (std.mem.eql(u8, event.path, wanted)) found = true;
@@ -3510,7 +3509,7 @@ test "resuming retains a debounced change that poll has not handed out" {
         // deterministically, independent of a pause in the test thread.
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (watcher.batch.held.count() == 0 and try pace.running()) {
+        while (try pace.until(watcher.batch.held.count() != 0)) {
             try watcher.impl.fsevents.wait(io, &watcher.batch, &watcher.wakeup, timing.within(0));
             try io.sleep(.fromMilliseconds(1), .awake);
         }
@@ -3524,7 +3523,7 @@ test "resuming retains a debounced change that poll has not handed out" {
     var saw = false;
     var pace: wait.Pace = try .start(&resumed);
     defer pace.end();
-    while (!saw and try pace.running()) {
+    while (try pace.until(saw)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (std.mem.eql(u8, event.path, wanted)) saw = true;
         }
@@ -3646,11 +3645,10 @@ test "a crash before checkpoint persistence replays the uncommitted delivery" {
         // A replay that must come is waited for; one that must not is watched for.
         var pace: wait.Pace = try .start(&resumed);
         defer pace.end();
-        while (try pace.running()) {
+        while (try if (should_replay) pace.until(saw) else pace.running()) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (std.mem.eql(u8, event.path, wanted)) saw = true;
             }
-            if (saw and should_replay) break;
         }
         if (saw != should_replay) std.debug.print("checkpoint crash replay wanted={} saw={} path={s}\n", .{ should_replay, saw, wanted });
         try expect.equal(should_replay, saw);

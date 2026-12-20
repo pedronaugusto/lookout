@@ -33,16 +33,22 @@ pub const Bounds = struct {
     /// How long a control sentinel may take to be reported. A delivery
     /// comes in milliseconds, and late on a loaded machine by seconds; a
     /// sentinel not reported for a minute was not delivered to the
-    /// control's own stream (`ControlNotDelivered`).
+    /// control's own stream (`ControlNotDelivered`; on FSEvents
+    /// `FsEventsBackedUp`).
     sentinel: i64 = 60_000,
+    /// How long, on FSEvents, a wait for a change (`Pace.until`) may take
+    /// for the change itself to be reported (`FsEventsBackedUp`).
+    change: i64 = 60_000,
     /// How long a wait may last in all: a watched watcher never quiet for
     /// `quiet_rounds` in a row, or a polling scan that never comes back
     /// empty, ends it (`NeverQuiet`).
     wait: i64 = 300_000,
 };
 
-/// What a wait that the system stopped pacing fails with (`Pace`).
-pub const Stalled = error{ ControlNotDelivered, NeverQuiet };
+/// What a wait that the system stopped pacing fails with (`Pace`):
+/// `FsEventsBackedUp` is fseventsd delivering nothing within a bound, to
+/// the watched streams or to a control's, which is the machine's red.
+pub const Stalled = error{ ControlNotDelivered, NeverQuiet, FsEventsBackedUp };
 
 /// A wait for what a watcher reports, paced by deliveries. What says the
 /// watched watcher is past everything the test caused before the wait
@@ -56,16 +62,19 @@ pub const Stalled = error{ ControlNotDelivered, NeverQuiet };
 ///   each found the watched watcher quiet through their round. What was
 ///   queued before the sentinel was written is in the watched watcher's
 ///   queue by then.
-/// * FSEvents promises an order within one stream and none between two,
-///   and each watch is a stream of its own, so a control's sentinel alone
-///   says nothing of the watched streams. It does say fseventsd has read
-///   the change: fseventsd reads the kernel's queue in order and numbers
-///   what it reads in that order, so a sentinel written after the change
-///   is read after it. The control is the same as above, and each
-///   sentinel's delivery is followed by `FSEventStreamFlushSync` on every
-///   watched stream, which delivers every event fseventsd holds for it,
-///   the change among them. The flush alone is no bound: it returns
-///   without an event fseventsd has not read yet.
+/// * FSEvents promises no order across files and events: a loaded Mac's
+///   fseventsd hands a stream a change after a sentinel written later
+///   (relic's fsmonitor test saw a write reach git's daemon 3 ms after the
+///   cookie of a later query), and gives a new stream nothing for a minute
+///   while the system's event ids run on. So a wait for a change waits for
+///   the change itself (`until`): each round flushes the watched streams
+///   (`FSEventStreamFlushSync`), the wait ends when the test has what it
+///   waits for, and a change not reported within `Bounds.change` fails it
+///   as `FsEventsBackedUp`. A wait for nothing (`running`: a drain, a
+///   check that something is not reported) has no change to wait for; it
+///   ends as above, by a control's sentinels, each delivery followed by a
+///   flush of the watched streams. On FSEvents that is as far as the
+///   system has delivered, not a bound: an absence is checked that far.
 /// * Polling has no events and promises no order between directories, on
 ///   a network share none at all; what it has is the scan. A `poll` that
 ///   returns nothing has scanned the whole watch since the wait began and
@@ -75,8 +84,9 @@ pub const Stalled = error{ ControlNotDelivered, NeverQuiet };
 /// The loop calls `poll` here, not on the watcher, so the wait sees what is
 /// delivered. A clock ends a wait only where the deliveries stopped: a
 /// sentinel not reported within `Bounds.sentinel` fails it as
-/// `ControlNotDelivered`, and a wait not over within `Bounds.wait` as
-/// `NeverQuiet`, each after saying what the watchers hold.
+/// `ControlNotDelivered` (on FSEvents `FsEventsBackedUp`), and a wait not
+/// over within `Bounds.wait` as `NeverQuiet`, each after saying what the
+/// watchers hold.
 pub const Pace = struct {
     watched: *lookout.Watcher,
     how: How,
@@ -89,7 +99,10 @@ pub const Pace = struct {
     bounds: Bounds = .{},
 
     const How = union(enum) {
-        control: Control,
+        /// Started by the first round that needs one (`running`): a wait
+        /// for a change on FSEvents (`until`) never starts a stream of its
+        /// own.
+        control: ?Control,
         /// The bound is the scan inside each `poll`.
         empty_poll,
     };
@@ -112,11 +125,11 @@ pub const Pace = struct {
     pub fn start(watched: *lookout.Watcher) !Pace {
         return switch (watched.backend()) {
             .poll => .{ .watched = watched, .how = .empty_poll, .began = .now(std.testing.io, .awake) },
-            else => startControl(watched),
+            else => .{ .watched = watched, .how = .{ .control = null }, .began = .now(std.testing.io, .awake) },
         };
     }
 
-    fn startControl(watched: *lookout.Watcher) !Pace {
+    fn startControl(watched: *lookout.Watcher) !Control {
         const io = std.testing.io;
         const gpa = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
@@ -133,12 +146,12 @@ pub const Pace = struct {
         });
         errdefer control.deinit(io);
         const watch = try add(&control, io, root, .{});
-        return .{ .watched = watched, .how = .{ .control = .{ .watcher = control, .watch = watch, .tmp = tmp } }, .began = .now(io, .awake) };
+        return .{ .watcher = control, .watch = watch, .tmp = tmp };
     }
 
     pub fn end(p: *Pace) void {
         switch (p.how) {
-            .control => |*c| {
+            .control => |*slot| if (slot.*) |*c| {
                 c.watcher.deinit(std.testing.io);
                 c.tmp.cleanup();
             },
@@ -149,14 +162,43 @@ pub const Pace = struct {
 
     /// Whether the watched watcher may still report something caused before
     /// the wait began: true until the backend's bound says it is past it.
+    /// A wait for nothing in particular: a drain, or a check that something
+    /// is not reported. A wait for a change is `until`.
     pub fn running(p: *Pace) !bool {
         if (p.last) return false;
-        if (p.began.durationTo(.now(std.testing.io, .awake)).toMilliseconds() > p.bounds.wait) return p.stalled(error.NeverQuiet);
+        if (p.waited() > p.bounds.wait) return p.stalled(error.NeverQuiet, "the wait was not over within {d} ms: the watched watcher was never quiet through {d} rounds in a row", .{ p.bounds.wait, quiet_rounds });
         switch (p.how) {
-            .control => |*c| try p.controlRound(c),
+            .control => |*slot| {
+                if (slot.* == null) slot.* = try startControl(p.watched);
+                try p.controlRound(&slot.*.?);
+            },
             .empty_poll => {},
         }
         return true;
+    }
+
+    /// A wait for a change the test made: true until `have`, the test's own
+    /// word that what it waits for was reported. On FSEvents nothing but the
+    /// change itself ends it, never a sentinel (`Pace`): each round flushes
+    /// the watched streams, and a change not reported within `Bounds.change`
+    /// fails it as `FsEventsBackedUp`. Elsewhere it is `running`, ended early
+    /// by `have`.
+    pub fn until(p: *Pace, have: bool) !bool {
+        if (have) return false;
+        if (p.watched.backend() != .fsevents) return p.running();
+        if (p.waited() > p.bounds.change) return p.stalled(error.FsEventsBackedUp, "the change waited for was not reported within {d} ms: fseventsd delivered nothing of it (backed up: each stream's latest event against the system's is below), or the watcher lost it", .{p.bounds.change});
+        flush(p.watched);
+        return true;
+    }
+
+    /// `until` `have`, then `running`: a wait for a change and past it, for
+    /// what must not be reported beside it.
+    pub fn past(p: *Pace, have: bool) !bool {
+        return if (have) p.running() else p.until(false);
+    }
+
+    fn waited(p: *const Pace) i64 {
+        return p.began.durationTo(.now(std.testing.io, .awake)).toMilliseconds();
     }
 
     fn controlRound(p: *Pace, c: *Control) !void {
@@ -189,20 +231,19 @@ pub const Pace = struct {
             c.busy = false;
             if (c.quiet == quiet_rounds) p.last = true;
         } else if (c.sent_at.durationTo(.now(io, .awake)).toMilliseconds() > p.bounds.sentinel) {
-            return p.stalled(error.ControlNotDelivered);
+            if (p.watched.backend() == .fsevents) return p.stalled(error.FsEventsBackedUp, "the control watcher's sentinel {d} was not reported within {d} ms: fseventsd delivered nothing to its stream (backed up)", .{ c.sent, p.bounds.sentinel });
+            return p.stalled(error.ControlNotDelivered, "the control watcher's sentinel {d} was not reported within {d} ms: the system did not deliver to its stream", .{ c.sent, p.bounds.sentinel });
         }
     }
 
-    /// Says what stopped the wait and what the watchers hold, and returns
-    /// `err`.
-    fn stalled(p: *Pace, err: Stalled) Stalled {
-        switch (err) {
-            error.ControlNotDelivered => std.debug.print("{t}: the control watcher's sentinel {d} was not reported within {d} ms: the system did not deliver to its stream\n", .{ p.watched.backend(), p.how.control.sent, p.bounds.sentinel }),
-            error.NeverQuiet => std.debug.print("{t}: the wait was not over within {d} ms: the watched watcher was never quiet through {d} rounds in a row\n", .{ p.watched.backend(), p.bounds.wait, quiet_rounds }),
-        }
+    /// Says what stopped the wait, `why`, and what the watchers hold, and
+    /// returns `err`.
+    fn stalled(p: *Pace, err: Stalled, comptime why: []const u8, args: anytype) Stalled {
+        std.debug.print("{t}: ", .{p.watched.backend()});
+        std.debug.print(why ++ "\n", args);
         describeWatcher("watched", p.watched);
         switch (p.how) {
-            .control => |*c| describeWatcher("control", &c.watcher),
+            .control => |*slot| if (slot.*) |*c| describeWatcher("control", &c.watcher),
             .empty_poll => {},
         }
         return err;
@@ -213,8 +254,8 @@ pub const Pace = struct {
     pub fn poll(p: *Pace, io: Io, timeout: Io.Timeout) ![]const lookout.Event {
         const events = try p.watched.poll(io, timeout);
         switch (p.how) {
-            .control => |*c| if (events.len != 0) {
-                c.busy = true;
+            .control => |*slot| if (slot.*) |*c| {
+                if (events.len != 0) c.busy = true;
             },
             .empty_poll => if (events.len == 0 and p.watched.stats().held == 0) {
                 p.last = true;
@@ -457,12 +498,13 @@ test "a wait whose control sentinel is never reported fails by name at its bound
         defer pace.end();
         pace.bounds.sentinel = 200;
         // The control watches nothing now: no sentinel of its is reported.
-        pace.how.control.watcher.remove(io, pace.how.control.watch);
+        _ = try pace.running();
+        pace.how.control.?.watcher.remove(io, pace.how.control.?.watch);
         const ended = while (pace.running()) |going| {
             if (!going) break error.TestUnexpectedResult;
             _ = try pace.poll(io, ms(20));
         } else |err| err;
-        try expect.equal(error.ControlNotDelivered, ended);
+        try expect.equal(if (backend == .fsevents) error.FsEventsBackedUp else error.ControlNotDelivered, ended);
     }
 }
 
@@ -483,5 +525,44 @@ test "a wait whose watched watcher is never quiet fails by name at its bound, an
             _ = try pace.poll(io, ms(20));
         } else |err| err;
         try expect.equal(error.NeverQuiet, ended);
+    }
+}
+
+test "a wait for a change ends when the change is reported" {
+    const io = std.testing.io;
+    for (backends) |backend| {
+        var watched: Watched = try .init(backend);
+        defer watched.deinit();
+        try drain(&watched.watcher, io);
+        try watched.tmp.dir.writeFile(io, .{ .sub_path = "awaited", .data = "" });
+        var have = false;
+        var pace: Pace = try .start(&watched.watcher);
+        defer pace.end();
+        while (try pace.until(have)) {
+            for (try pace.poll(io, ms(20))) |event| {
+                if (std.mem.eql(u8, std.Io.Dir.path.basename(event.path), "awaited")) have = true;
+            }
+        }
+        try seen(&watched.watcher, have);
+        // On FSEvents the change alone ended it: no control stream was started.
+        if (backend == .fsevents) try std.testing.expect(pace.how.control == null);
+    }
+}
+
+test "a wait for a change that is never reported fails on FSEvents as backed up at its bound, and does not hold the run" {
+    const io = std.testing.io;
+    for (backends) |backend| {
+        if (backend != .fsevents) continue;
+        var watched: Watched = try .init(backend);
+        defer watched.deinit();
+        var pace: Pace = try .start(&watched.watcher);
+        defer pace.end();
+        pace.bounds.change = 300;
+        // Nothing is changed: what the wait waits for never comes.
+        const ended = while (pace.until(false)) |going| {
+            if (!going) break error.TestUnexpectedResult;
+            _ = try pace.poll(io, ms(20));
+        } else |err| err;
+        try expect.equal(error.FsEventsBackedUp, ended);
     }
 }

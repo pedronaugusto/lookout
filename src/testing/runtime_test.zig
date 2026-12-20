@@ -122,7 +122,7 @@ test "a poll parked on a runtime is fed by a change made on another thread" {
         }
         var pace: timeout.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (!seen and try pace.running()) {
+        while (try pace.until(seen)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (std.mem.endsWith(u8, event.path, "fed.txt")) seen = true;
             }
@@ -156,7 +156,7 @@ test "a poll parked on a runtime is canceled while it waits" {
         var seen = false;
         var pace: timeout.Pace = try .start(&f.watcher);
         defer pace.end();
-        while (!seen and try pace.running()) {
+        while (try pace.until(seen)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (std.mem.endsWith(u8, event.path, "after.txt")) seen = true;
             }

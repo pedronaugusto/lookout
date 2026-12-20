@@ -48,7 +48,7 @@ const Tally = struct {
     modified: usize = 0,
 
     fn count(t: *Tally, events: []const lookout.Event) void {
-        for (events) |event| if (!std.mem.eql(u8, std.Io.Dir.path.basename(event.path), Held.sentinel)) switch (event.kind) {
+        for (events) |event| switch (event.kind) {
             .created => t.created += 1,
             .overflow => t.overflow += 1,
             .modified => t.modified += 1,
@@ -100,7 +100,7 @@ test "a change inside a renamed directory is not a creation" {
         var settled = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !settled) {
+        while (try pace.until(settled or lost)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow) lost = true;
                 if (std.mem.startsWith(u8, event.path, moved)) settled = true;
@@ -128,7 +128,7 @@ test "a change inside a renamed directory is not a creation" {
         var saw_modified = false;
         pace.end();
         pace = try .start(&watcher);
-        while (try pace.running() and !saw_modified) {
+        while (try pace.until(saw_modified or lost)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .overflow) lost = true;
                 if (!std.mem.eql(u8, event.path, wanted)) continue;
@@ -187,7 +187,7 @@ test "a watch spelled in another case than the disk still reports" {
         var promoted = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !promoted) {
+        while (try pace.until(promoted)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (event.kind == .created and std.mem.endsWith(u8, event.path, "target")) promoted = true;
             }
@@ -201,7 +201,7 @@ test "a watch spelled in another case than the disk still reports" {
         var found = false;
         pace.end();
         pace = try .start(&watcher);
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(io, ms(200))) |event| {
                 if (std.mem.endsWith(u8, event.path, "a.txt")) found = true;
             }
@@ -245,7 +245,7 @@ test "explicit case insensitive filtering excludes across filesystem policies" {
         var found = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(io, ms(200))) |event| {
                 try std.testing.expect(!std.mem.startsWith(u8, event.path, ignored));
                 if (std.mem.eql(u8, event.path, wanted)) found = true;
@@ -317,7 +317,7 @@ test "a slow write is one event, and it arrives after the writing stops" {
     var seen: usize = 0;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running()) {
+    while (try pace.past(seen != 0)) {
         for (try pace.poll(io, ms(100))) |event| {
             if (!std.mem.eql(u8, event.path, wanted)) continue;
             try expect.equal(Kind.modified, event.kind);
@@ -395,7 +395,7 @@ test "a burst of renames is paired across the reads it is split over" {
     var overflow: usize = 0;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running()) {
+    while (try pace.past(renamed == pairs or overflow != 0)) {
         for (try pace.poll(io, ms(200))) |event| switch (event.kind) {
             .renamed => {
                 const from = event.from orelse {
@@ -594,7 +594,7 @@ test "the inotify queue filled past its limit is one overflow, and the watch goe
     var found = false;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running() and !found) {
+    while (try pace.until(found)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind == .created and std.mem.eql(u8, event.path, after)) found = true;
         }
@@ -644,7 +644,7 @@ test "the delivery buffer is the size the caller asked for" {
         _ = try wait.add(&watcher, io, root, .{});
         try writeBurst(tmp.dir, burst);
 
-        const held = try Held.await(&watcher, tmp.dir, burst, .overflowed);
+        const held = try Held.await(&watcher, burst, .overflowed);
         try std.testing.expect(held.overflowed);
 
         var tally: Tally = .{};
@@ -673,7 +673,7 @@ test "the delivery buffer is the size the caller asked for" {
         _ = try wait.add(&watcher, io, root, .{});
         try writeBurst(tmp.dir, burst);
 
-        const held = try Held.await(&watcher, tmp.dir, burst, .delivered);
+        const held = try Held.await(&watcher, burst, .delivered);
         try std.testing.expect(!held.overflowed);
 
         var tally: Tally = .{};
@@ -709,28 +709,25 @@ const Held = struct {
         delivered,
     };
 
-    /// A file written in the watched directory once the burst is: FSEvents
-    /// delivers one stream in order, so its creation arrives after every
-    /// burst file the system has not lost track of. Another stream's
-    /// delivery says nothing of this one's: under load fseventsd was seen
-    /// delivering a control watcher's sentinels while this stream's backlog
-    /// waited, 4153 of the 10 000 in.
-    const sentinel = "burst-sentinel.txt";
-
-    fn await(watcher: *Watcher, dir: std.Io.Dir, burst: usize, until: Until) !Held {
+    /// Waits for the burst itself: FSEvents promises no order across files
+    /// and events, so no file written after the burst says the burst is in
+    /// (under load fseventsd was seen delivering a control watcher's
+    /// sentinels while this stream's backlog waited, 4153 of the 10 000 in,
+    /// and handing a stream a change after a later one). What it waits for
+    /// not held within `wait.Bounds.change` is fseventsd backed up, or the
+    /// watcher losing it.
+    fn await(watcher: *Watcher, burst: usize, until: Until) !Held {
         const gpa = std.testing.allocator;
         const io = std.testing.io;
         var seen = try std.bit_set.Dynamic.initEmpty(gpa, burst);
         defer seen.deinit(gpa);
 
-        try dir.writeFile(io, .{ .sub_path = sentinel, .data = "" });
         const began: std.Io.Timestamp = .now(io, .awake);
-        const bound = (wait.Bounds{}).sentinel;
+        const bound = (wait.Bounds{}).change;
         while (true) {
             const copy = try watcher.impl.fsevents.copyHeld(gpa);
             defer gpa.free(copy.bytes);
             var held: Held = .{ .created = 0, .lost_track = false, .overflowed = copy.overflowed };
-            var past = false;
             seen.unsetAll();
             var it = records.iterate(copy.bytes);
             while (try it.next()) |record| {
@@ -738,7 +735,6 @@ const Held = struct {
                 if (record.flags & lost != 0) held.lost_track = true;
                 if (record.flags & records.flag.item_created == 0) continue;
                 const name = std.Io.Dir.path.basename(record.path);
-                if (std.mem.eql(u8, name, sentinel)) past = true;
                 if (!std.mem.startsWith(u8, name, "burst-entry-")) continue;
                 const number = name["burst-entry-".len .. name.len - ".txt".len];
                 const i = std.fmt.parseInt(usize, number, 10) catch continue;
@@ -752,16 +748,10 @@ const Held = struct {
                 .delivered => held.overflowed or held.lost_track or held.created == burst,
             };
             if (done) return held;
-            if (past) {
-                std.debug.print("fsevents: {d}/{d} delivered before the file written after them, and no loss reported\n", .{ held.created, burst });
-                return error.TestBurstNotDelivered;
-            }
-            // The sentinel's stream stopped: the wait ends at the bound a
-            // control sentinel has (`wait.Bounds`), saying what it holds.
             if (began.durationTo(.now(io, .awake)).toMilliseconds() > bound) {
-                std.debug.print("fsevents: the file written after the burst was not reported within {d} ms; {d}/{d} delivered\n", .{ bound, held.created, burst });
+                std.debug.print("fsevents: {d}/{d} of the burst held within {d} ms, and no loss reported: fseventsd delivered no more (backed up: the stream's latest event against the system's is below), or the watcher lost them\n", .{ held.created, burst, bound });
                 wait.describeWatcher("watched", watcher);
-                return error.SentinelNotDelivered;
+                return error.FsEventsBackedUp;
             }
             try std.Io.sleep(io, .fromMilliseconds(20), .awake);
         }
@@ -874,7 +864,7 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
             var saw_after = false;
             var pace: wait.Pace = try .start(&watcher);
             defer pace.end();
-            while (!saw_after and try pace.running()) {
+            while (try pace.until(saw_after)) {
                 for (try pace.poll(io, ms(200))) |event| {
                     if (event.kind == .created and std.mem.endsWith(u8, event.path, "after")) saw_after = true;
                 }
@@ -987,7 +977,7 @@ test "filesystem identity reports two native case-distinct entries on sensitive 
         var lower = false;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running() and !(upper and lower)) {
+        while (try pace.until(upper and lower)) {
             for (try pace.poll(io, ms(100))) |event| {
                 if (event.id != id or event.kind != .created) continue;
                 upper = upper or std.mem.endsWith(u8, event.path, "Case");
@@ -1018,7 +1008,7 @@ test "normalized filtering composes native names and keeps plain e and kernel sp
         // late shows within it.
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
-        while (try pace.running()) {
+        while (try pace.past(plain)) {
             for (try pace.poll(io, ms(100))) |event| {
                 if (event.id != id) continue;
                 try std.testing.expect(!std.mem.endsWith(u8, event.path, "é"));

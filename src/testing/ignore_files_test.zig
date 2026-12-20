@@ -13,13 +13,14 @@ const Watcher = lookout.Watcher;
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 
-/// Polls until the system is past what was caused before, and says whether
-/// an event named `expected` among what was reported.
-fn reported(w: *Watcher, io: std.Io, expected: []const u8) !bool {
+/// Polls until an event named `expected` is reported, when `wanted`, or
+/// else until the system is past what was caused before (`wait.Pace`), and
+/// says whether one was.
+fn reported(w: *Watcher, io: std.Io, expected: []const u8, wanted: bool) !bool {
     var seen = false;
     var pace: wait.Pace = try .start(w);
     defer pace.end();
-    while (try pace.running()) {
+    while (try if (wanted) pace.until(seen) else pace.running()) {
         for (try pace.poll(io, ms(50))) |event| {
             if (std.mem.eql(u8, event.path, expected)) seen = true;
         }
@@ -30,7 +31,7 @@ fn reported(w: *Watcher, io: std.Io, expected: []const u8) !bool {
 /// Writes `name` under `dir` and fails unless the watch reported it exactly
 /// when `wanted` says it should, naming the backend and the stage.
 fn expectWrite(w: *Watcher, io: std.Io, dir: std.Io.Dir, root: []const u8, stage: []const u8, name: []const u8, wanted: bool) !void {
-    const got = try writeReported(w, io, dir, root, name);
+    const got = try writeReported(w, io, dir, root, name, wanted);
     if (got == wanted) return;
     std.debug.print("{t}: with the ignore file {s}, {s} was {s}\n", .{ w.backend(), stage, name, if (got) "reported, and the ignore file excludes it" else "not reported, and nothing excludes it" });
     if (!got) return wait.missed(w);
@@ -38,14 +39,14 @@ fn expectWrite(w: *Watcher, io: std.Io, dir: std.Io.Dir, root: []const u8, stage
 }
 
 /// Writes `name` under `dir` and says whether the watch reported it.
-fn writeReported(w: *Watcher, io: std.Io, dir: std.Io.Dir, root: []const u8, name: []const u8) !bool {
+fn writeReported(w: *Watcher, io: std.Io, dir: std.Io.Dir, root: []const u8, name: []const u8, wanted: bool) !bool {
     try dir.writeFile(io, .{ .sub_path = name, .data = "x" });
     const native = try testing.allocator.dupe(u8, name);
     defer testing.allocator.free(native);
     if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, native, '/', '\\');
     const full = try std.Io.Dir.path.join(testing.allocator, &.{ root, native });
     defer testing.allocator.free(full);
-    return reported(w, io, full);
+    return reported(w, io, full, wanted);
 }
 
 test "a .gitignore added, changed and removed under a live watch admits and drops the right trees" {
@@ -124,7 +125,7 @@ test "an unreadable ignore file is listed, not silently skipped" {
 
         // It counts as absent, as git warns and goes on: what it would
         // have excluded is reported.
-        try testing.expect(try writeReported(&watcher, io, tmp.dir, root, "a.txt"));
+        try testing.expect(try writeReported(&watcher, io, tmp.dir, root, "a.txt", true));
         const listed = watcher.unreadIgnoreFiles(id);
         const expected = try std.Io.Dir.path.join(gpa, &.{ root, ".gitignore" });
         defer gpa.free(expected);

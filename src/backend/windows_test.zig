@@ -41,7 +41,7 @@ test "a read that completes with nothing is an overflow, and the watch reads on"
     var overflows: usize = 0;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running() and overflows == 0) {
+    while (try pace.until(overflows != 0)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind != .overflow) continue;
             try expect.equal(id, event.id);
@@ -61,7 +61,7 @@ test "a read that completes with nothing is an overflow, and the watch reads on"
     var found = false;
     pace.end();
     pace = try .start(&watcher);
-    while (try pace.running() and !found) {
+    while (try pace.until(found)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind == .created and std.mem.eql(u8, event.path, after)) found = true;
         }
@@ -98,7 +98,7 @@ test "a lost read reads the entry counts again, so the budget holds after it" {
     var created: usize = 0;
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.running() and created < 3) {
+    while (try pace.until(created >= 3)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind == .created) created += 1;
         }
@@ -112,7 +112,7 @@ test "a lost read reads the entry counts again, so the budget holds after it" {
     var overflowed = false;
     pace.end();
     pace = try .start(&watcher);
-    while (try pace.running() and !overflowed) {
+    while (try pace.until(overflowed)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind == .overflow) overflowed = true;
         }
@@ -126,7 +126,7 @@ test "a lost read reads the entry counts again, so the budget holds after it" {
     overflowed = false;
     pace.end();
     pace = try .start(&watcher);
-    while (try pace.running() and !overflowed) {
+    while (try pace.until(overflowed)) {
         for (try pace.poll(io, ms(200))) |event| {
             if (event.kind == .overflow and event.id == id and std.mem.eql(u8, event.path, root)) overflowed = true;
         }

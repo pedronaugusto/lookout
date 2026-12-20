@@ -2044,7 +2044,7 @@ test "auto chooses polling per network or FUSE watch and explicit backends retai
         var found = false;
         var pace: wait.Pace = try .start(&w);
         defer pace.end();
-        while (try pace.running() and !found) {
+        while (try pace.until(found)) {
             for (try pace.poll(io, wait.ms(100))) |event| {
                 try testing.expect(!std.mem.endsWith(u8, event.path, "excluded.tmp"));
                 if (event.id == ids[1] and std.mem.endsWith(u8, event.path, "kept")) found = true;
@@ -2122,7 +2122,7 @@ test "a followed link the watcher has no id left for is a hole in the watch" {
     var told = false;
     var pace: wait.Pace = try .start(&w);
     defer pace.end();
-    while (try pace.running() and !told) {
+    while (try pace.until(told)) {
         for (try pace.poll(io, wait.ms(50))) |event| {
             if (event.id == id and event.kind == .unwatched and std.mem.eql(u8, event.path, link)) told = true;
         }
