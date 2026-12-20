@@ -18,8 +18,8 @@
         },
 
         .sweep = .{
-            .url = "git+https://github.com/pedronaugusto/sweep#3ced1b69250857c5acd8e907ccd5a03f83e3dbab",
-            .hash = "sweep-0.4.2-6ErwaT2VCABNyp13Hoi0u1Ao5_3Vb17PFDOkfMF_Ahoq",
+            .url = "git+https://github.com/pedronaugusto/sweep?ref=v0.4.3#9cbb22cea3726f742810d995ab987402d5d9e743",
+            .hash = "sweep-0.4.3-6ErwaWGVCADUGDyTp0tFrKwJZUl17f0P96QqJKp5Rps7",
         },
 
         .aegis = .{
