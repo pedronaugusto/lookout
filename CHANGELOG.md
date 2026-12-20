@@ -6,8 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-20
+
 ### Changed
 
+- Pins airlock 0.8.2 and sweep 0.4.4 and reactor 0.10.3 and strand 0.16.1 and aegis 0.5.1.
 - Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
   is in a release's `site.json`.
 
