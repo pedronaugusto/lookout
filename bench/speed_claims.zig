@@ -119,15 +119,19 @@ const Claims = struct {
             var toucher: Toucher = .{ .io = io, .dir = f.dir, .round = round };
             const thread = try std.Thread.spawn(.{}, Toucher.run, .{&toucher});
             var seen: ?Io.Timestamp = null;
-            while (seen == null) {
-                const events = try f.watcher.poll(io, within(5_000));
-                if (events.len == 0) break;
+            const began: Io.Timestamp = .now(io, .awake);
+            // The toucher is joined before any failure leaves the round: it
+            // writes into the fixture's directory.
+            const waited: Fixture.NextError!void = while (seen == null) {
+                const events = f.next(began, 5_000) catch |err| break err;
+                if (events.len == 0) break {};
                 for (events) |event| {
                     if (event.kind == .created) seen = .now(io, .awake);
                 }
-            }
+            } else {};
             thread.join();
             if (toucher.failed) |err| return err;
+            try waited;
             const arrived = seen orelse return error.EventNotObserved;
             worst = @max(worst, toucher.stamped.durationTo(arrived).toMilliseconds());
         }
@@ -161,7 +165,7 @@ const Claims = struct {
         const started: Io.Timestamp = .now(io, .awake);
         var seen = false;
         while (!seen) {
-            const events = try f.watcher.poll(io, within(timeout_ms));
+            const events = try f.next(started, timeout_ms);
             if (events.len == 0) break;
             for (events) |event| {
                 if (std.mem.eql(u8, event.path, gone) and (event.kind == .removed or event.kind == .renamed)) seen = true;
@@ -361,4 +365,43 @@ const Fixture = struct {
     fn settle(f: *Fixture) !void {
         while ((try f.watcher.poll(f.io, within(200))).len != 0) {}
     }
+
+    /// The next events of a wait for a change made at `began`, `ms` a poll.
+    /// Empty is the change not reported. On FSEvents an empty poll is not
+    /// that yet: the stream is flushed (`FsEvents.flush`) and the wait goes
+    /// on until `backed_up_ms` from `began`, then fails as `FsEventsBackedUp`,
+    /// fseventsd delivering nothing of it, as the suite's waits do
+    /// (`testing/timeout.zig`, `Pace.until`).
+    const NextError = Watcher.PollError || error{FsEventsBackedUp};
+
+    fn next(f: *Fixture, began: Io.Timestamp, ms: i64) NextError![]const lookout.Event {
+        while (true) {
+            const events = try f.watcher.poll(f.io, within(ms));
+            if (events.len != 0 or !onFsEvents(&f.watcher)) return events;
+            const waited = began.durationTo(.now(f.io, .awake)).toMilliseconds();
+            if (waited > backed_up_ms) {
+                std.log.err("fsevents: the change waited for was not reported within {d} ms: fseventsd delivered nothing of it (backed up)", .{backed_up_ms});
+                return error.FsEventsBackedUp;
+            }
+            flushStreams(&f.watcher);
+        }
+    }
 };
+
+/// How long, on FSEvents, a claim's wait may take for its change to be
+/// reported: the suite's bound (`testing/timeout.zig`, `Bounds.change`), far
+/// past any lateness, so a late change is measured, never failed.
+const backed_up_ms = 60_000;
+
+fn onFsEvents(w: *const Watcher) bool {
+    if (comptime !@hasField(@TypeOf(w.impl), "fsevents")) return false;
+    return w.impl == .fsevents;
+}
+
+/// Hands the delivery thread what fseventsd holds for each of the watcher's
+/// streams; the next poll reads it.
+fn flushStreams(w: *Watcher) void {
+    if (comptime @hasField(@TypeOf(w.impl), "fsevents")) {
+        if (w.impl == .fsevents) w.impl.fsevents.flush();
+    }
+}

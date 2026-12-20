@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-20
+
+### Fixed
+
+- The speed claims' two waits for a change on FSEvents (`blocked_change`, `rename_then_delete`), which `zig build test` runs with `--smoke`, no longer take fseventsd being behind for a missed change. They failed as `EventNotObserved` after one empty poll of 5 seconds, twice on 2026-12-20 on a loaded Mac, where 0.8.1 had the suite's own waits fail by name. On FSEvents an empty poll now flushes the stream and the wait goes on, until a minute from the change (the suite's bound, `Bounds.change`), then fails as `FsEventsBackedUp`. A late change is measured, and a full run judges it against its ceiling; elsewhere an empty poll is still the change not reported.
+
+### Added
+
+- A test that `sync`, asked from one task on a reactor runtime with no worker thread, is answered by a poll on another task of the same runtime: the wait gives the poll its turn.
+
 ## [0.8.1] - 2026-12-20
 
 ### Fixed
@@ -821,7 +831,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/pedronaugusto/lookout/compare/v0.7.4...v0.8.0
 [0.7.4]: https://github.com/pedronaugusto/lookout/compare/v0.7.2...v0.7.4

@@ -187,3 +187,46 @@ test "a poll parked on a runtime is woken from another thread" {
         try expect.equal(before, reactor.fallbacks());
     }
 }
+
+/// Polls on its task until `stop` is set: the watcher's owner, while
+/// another task on the same runtime asks `sync`.
+fn pollUntil(io: std.Io, watcher: *Watcher, stop: *const std.atomic.Value(bool)) Watcher.PollError!void {
+    while (!stop.load(.acquire)) _ = try watcher.poll(io, ms(20));
+}
+
+test "sync asked from one task is answered by a poll on another, on a runtime with one thread" {
+    // `sync` waits in the `Io` for the poll to see its file; with no worker
+    // a wait that held the thread would leave the poll no turn, and the
+    // sync would run out. The poll backend: no system delivery in the way.
+    var runtime: reactor.Runtime = undefined;
+    try start(&runtime);
+    defer runtime.deinit();
+    const io = runtime.io();
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .history = 100, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    const before = watcher.clock(io).?;
+    var stop: std.atomic.Value(bool) = .init(false);
+    var polling = try io.concurrent(pollUntil, .{ io, &watcher, &stop });
+    defer {
+        stop.store(true, .release);
+        watcher.wake();
+        polling.await(io) catch |err| std.debug.panic("the polling task failed: {t}", .{err});
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "a" });
+    try watcher.sync(io, root, ms(30_000));
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const changes = (try watcher.since(io, arena, id, before)).?;
+    const written = try std.Io.Dir.path.join(arena, &.{ root, "a.zig" });
+    var found = false;
+    for (changes.paths) |change| found = found or std.mem.eql(u8, change.path, written);
+    try std.testing.expect(found);
+}
