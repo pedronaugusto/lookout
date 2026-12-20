@@ -131,6 +131,85 @@ test "polling racy entries compare bytes even when size and timestamps match" {
     };
 }
 
+test "an untouched file past the hash cap is reported as written and once as it ages, and settles as one event" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Every stat holds the file's timestamps at 2 s: a write changes only
+    // its size, and the clock alone decides when the entry stops being racy.
+    const Fixed = struct {
+        stamp_ns: i96 = 2 * std.time.ns_per_s,
+
+        const L = shakedown.Layer(@This(), .{ .dirStatFile = stat });
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            const l = L.of(userdata);
+            var result = try dir.statFile(l.base, path, options);
+            if (result.kind == .file) {
+                result.mtime.nanoseconds = l.state.stamp_ns;
+                result.ctime.nanoseconds = l.state.stamp_ns;
+            }
+            return result;
+        }
+    };
+    const cap = @import("../Snapshot.zig").content_hash_cap;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const file_path = try std.Io.Dir.path.join(gpa, &.{ root, "big.bin" });
+    defer gpa.free(file_path);
+
+    for ([_]u32{ 0, 200 }) |settle_ms| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = "one" });
+        // In the tick after the stamps': racy until the scan's clock reaches 6 s.
+        var clock: shakedown.Clock = .init(io, .{ .real = .fromNanoseconds(3 * std.time.ns_per_s + 500 * std.time.ns_per_ms) });
+        var fixed: Fixed.L = .init(clock.io(), .{});
+        const timed = fixed.io();
+        var p = try Poll.init(gpa, io, .{});
+        defer p.deinit(timed);
+        var batch: Batch = .init(.{ .settle = .fromMilliseconds(settle_ms) });
+        defer batch.deinit(gpa);
+        try p.add(timed, .fromRaw(0), root, .{}, &batch);
+        try p.scan(timed, &batch);
+        try expect.equal(@as(usize, 0), batch.events.items.len);
+
+        // One write, past the cap; then nothing touches the file.
+        const file = try tmp.dir.openFile(io, "big.bin", .{ .mode = .read_write });
+        try file.setLength(io, cap + 1);
+        file.close(io);
+
+        var reports: usize = 0;
+        var before_aging: usize = 0;
+        for (0..40) |step| {
+            if (step != 0) clock.advance(.fromMilliseconds(100));
+            if (settle_ms == 0) batch.reset(gpa);
+            try p.scan(timed, &batch);
+            try batch.promote(gpa, timed);
+            const here = batch.events.items.len;
+            if (settle_ms == 0) {
+                reports += here;
+            } else {
+                reports = here;
+                // 3.5 s, and 100 ms a step: the scan at step 25 is the first at 6 s.
+                if (step < 25) before_aging = here;
+            }
+            for (batch.events.items) |event| {
+                try testing.expectEqualStrings(file_path, event.path);
+                try expect.equal(lookout.Kind.modified, event.kind);
+            }
+        }
+        if (settle_ms == 0) {
+            // As written, and once as it ages: never a scan's worth between.
+            try expect.equal(@as(usize, 2), reports);
+        } else {
+            // Held while nothing can say it settled, then one event.
+            try expect.equal(@as(usize, 0), before_aging);
+            try expect.equal(@as(usize, 1), reports);
+        }
+    }
+}
+
 /// Releases the watch tables and the directory handles they hold open.
 pub fn deinit(p: *Poll, io: Io) void {
     p.tree.deinit(io);

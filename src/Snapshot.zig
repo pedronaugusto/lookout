@@ -50,9 +50,25 @@ pub const Meta = struct {
 
     /// Compares content before trusting unchanged timestamps, including
     /// the last scan before a racy entry becomes old enough to trust.
+    ///
+    /// Where either side has no hash (past `content_hash_cap`, or
+    /// unreadable) nothing can be compared, and the entry is taken as
+    /// modified once, on the scan where it leaves the racy window: that
+    /// covers any write the window hid. Not on every scan in between, which
+    /// reported an untouched file over the cap `modified` until its
+    /// timestamps aged (8078 times in 3.3 s, for one write of 1.25 MiB).
     pub fn contentChanged(old: Meta, next: Meta) bool {
-        return old.racy and (old.content_hash == null or next.content_hash == null or
-            old.content_hash.? != next.content_hash.?);
+        if (!old.racy) return false;
+        if (old.content_hash) |was| if (next.content_hash) |now| return was != now;
+        return !next.racy;
+    }
+
+    /// A racy entry whose content cannot be compared: until it leaves the
+    /// racy window, nothing says whether it changed. A path `settle` holds
+    /// stays held while its entry is uncertain (`Batch.keep`), so the
+    /// report as it leaves the window merges into the same event.
+    pub fn uncertain(m: Meta) bool {
+        return m.racy and m.content_hash == null;
     }
 };
 
@@ -321,7 +337,14 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     const large = try capture(io, tmp.dir, "file", stat, taken, true, false);
     try testing.expect(large.racy);
     try testing.expect(large.content_hash == null);
-    try testing.expect(large.contentChanged(large));
+    try testing.expect(large.uncertain());
+    // Past the cap nothing is compared while the entry is racy, and it is
+    // taken as modified once, as it ages.
+    try testing.expect(!large.contentChanged(large));
+    const large_aged = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), true, large.racy);
+    try testing.expect(!large_aged.racy);
+    try testing.expect(large.contentChanged(large_aged));
+    try testing.expect(!large_aged.contentChanged(large_aged));
     try expect.equal(reads, fio.count(.fileReadPositional));
 
     stat.size = content_hash_cap;
@@ -329,7 +352,11 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     const unreadable = try capture(io, tmp.dir, "file", stat, taken, true, false);
     try testing.expect(unreadable.racy);
     try testing.expect(unreadable.content_hash == null);
-    try testing.expect(before.contentChanged(unreadable));
+    try testing.expect(unreadable.uncertain());
+    // As past the cap: an unreadable racy entry is taken as modified as it
+    // ages, not while it is racy.
+    try testing.expect(!before.contentChanged(unreadable));
+    try testing.expect(unreadable.contentChanged(aged));
     // A cancel is the caller's, not a modification: before, it read as one.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.Canceled } }});
     try expect.failure(error.Canceled, capture(io, tmp.dir, "file", stat, taken, true, false));

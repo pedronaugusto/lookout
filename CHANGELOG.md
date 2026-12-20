@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The speed claims' two waits for a change on FSEvents (`blocked_change`, `rename_then_delete`), which `zig build test` runs with `--smoke`, no longer take fseventsd being behind for a missed change. They failed as `EventNotObserved` after one empty poll of 5 seconds, twice on 2026-12-20 on a loaded Mac, where 0.8.1 had the suite's own waits fail by name. On FSEvents an empty poll now flushes the stream and the wait goes on, until a minute from the change (the suite's bound, `Bounds.change`), then fails as `FsEventsBackedUp`. A late change is measured, and a full run judges it against its ceiling; elsewhere an empty poll is still the change not reported.
+- The poll backend reported a file over the content-hash cap (1 MiB) `modified` on every scan while its timestamps were in the last two-second tick, whether or not anything touched it: 8078 reports in 3.3 s for one write of 1.25 MiB, and under `settle` one write could become several events when the scans stalled for longer than the window (gaps_test's slow-write test on a hosted Mac, 2026-12-20). Such an entry, which nothing can compare while it is racy, is now reported once more as it leaves the racy window, up to about 4 s after the write, and on no scan before; `settle` holds its path until then (`Batch.keep`), so the write is one event, delivered once the file leaves the window. An unreadable racy entry is treated the same way.
 
 ### Added
 

@@ -204,6 +204,10 @@ const Held = struct {
     /// How large the file was when it was last looked at, or `null` for
     /// a path `settle` does not measure this way. See `promote`.
     size: ?u64,
+    /// The backend said at its last look that it cannot yet tell whether
+    /// the path stopped changing (`keep`): not due until a change to it is
+    /// pushed, or `pin_limit` has passed with no `keep`.
+    pinned: bool = false,
 };
 
 pub const EventKey = struct {
@@ -416,6 +420,7 @@ fn pushAtPath(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
     if (!isLoss(kind) and !recorded_loss and b.hold.compare(.fromRaw(0)) == .gt and (b.hold_all or kind == .modified)) {
         if (b.held.getPtr(.{ .id = id, .path = subject })) |entry| {
             entry.last = at;
+            entry.pinned = false;
             if (kind == .modified) entry.size = sizeOf(io, subject);
             entry.target = target;
             // Under `debounce` the window reports what happened last,
@@ -746,7 +751,7 @@ pub fn promote(b: *Batch, gpa: Allocator, io: Io) Allocator.Error!void {
     var i: usize = 0;
     while (i < b.held.count()) {
         const entry = b.held.values()[i];
-        if (entry.last.saturatingDurationTo(now).compare(b.hold) == .lt) {
+        if (entry.last.saturatingDurationTo(now).compare(if (entry.pinned) pin_limit else b.hold) == .lt) {
             i += 1;
             continue;
         }
@@ -780,6 +785,24 @@ pub fn promote(b: *Batch, gpa: Allocator, io: Io) Allocator.Error!void {
     }
 }
 
+/// How long a pin outlives the last `keep`: past the poll backend's racy
+/// window (two two-second ticks), so a backend that stops looking at a
+/// path (a refilter, a removed node) never holds it for good.
+const pin_limit: Span = aegis.units.Duration(.second, u32).fromRaw(10).convert(.nanosecond, i96, .exact);
+
+/// Keeps a held path held until a change to it is pushed: not due however
+/// long it is quiet, its window starting again from now. Nothing is
+/// recorded and `revision` does not move. For a backend that cannot yet
+/// say whether a path it reported has stopped changing (the poll backend's
+/// racy entry past the hash cap, `Snapshot.Meta.uncertain`), which pushes a
+/// change once it can say: that change merges into the same event. A
+/// path not held is left alone.
+pub fn keep(b: *Batch, io: Io, id: WatchId, subject: []const u8) void {
+    const entry = b.held.getPtr(.{ .id = id, .path = subject }) orelse return;
+    entry.last = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
+    entry.pinned = true;
+}
+
 /// How long until the earliest held path is due, or `null` when none is.
 /// `lookout.Watcher.poll` uses it to wake in time rather than sleep
 /// through a deadline it set itself.
@@ -788,7 +811,8 @@ pub fn nextDueMs(b: *const Batch, io: Io) ?u32 {
     const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
     var soonest: Span = .fromRaw(std.math.maxInt(i96));
     for (b.held.values()) |entry| {
-        const remaining = b.hold.saturatingSub(entry.last.saturatingDurationTo(now));
+        const window = if (entry.pinned) pin_limit else b.hold;
+        const remaining = window.saturatingSub(entry.last.saturatingDurationTo(now));
         if (remaining.compare(soonest) == .lt) soonest = remaining;
     }
     if (soonest.compare(.fromRaw(0)) != .gt) return 0;
@@ -1248,6 +1272,48 @@ test "a held modification that is still growing is not reported yet" {
     try b.promote(gpa, at);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try expect.equal(Kind.modified, b.events.items[0].kind);
+}
+
+test "a path kept by its backend is not due until a change to it, or until its pin lapses" {
+    const gpa = testing.allocator;
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b: Batch = .init(.{ .settle = .fromMilliseconds(50) });
+    defer b.deinit(gpa);
+    const subject = "/tmp/lookout-kept-no-such-file";
+
+    // Kept on every look, it outlives any window, a stall included.
+    try b.push(gpa, io, .fromRaw(0), subject, .modified, .file);
+    const revision = b.revision;
+    b.keep(io, .fromRaw(0), subject);
+    try expect.equal(revision, b.revision);
+    clock.advance(.fromMilliseconds(500));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    try testing.expect(b.nextDueMs(io).? > 50);
+
+    // The change the backend pushes once it can say unpins it, and the
+    // window runs from there: one event.
+    try b.push(gpa, io, .fromRaw(0), subject, .modified, .file);
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    clock.advance(.fromMilliseconds(100));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+
+    // A pin no `keep` renews lapses: the path is reported, not held for good.
+    b.reset(gpa);
+    try b.push(gpa, io, .fromRaw(0), subject, .modified, .file);
+    b.keep(io, .fromRaw(0), subject);
+    clock.advance(.fromMilliseconds(9_000));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    clock.advance(.fromMilliseconds(1_100));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    // A path not held is left alone.
+    b.keep(io, .fromRaw(0), "/tmp/lookout-never-held");
+    try expect.equal(@as(usize, 0), b.held.count());
 }
 
 test "a path that cannot be measured is still reported when it goes quiet" {

@@ -762,6 +762,13 @@ pub fn rescanDirectory(
             else => {},
         }
     }
+    // A file this scan cannot yet call settled keeps its hold.
+    if (batch.held.count() != 0) for (next.entries.keys(), next.entries.values()) |name, meta| {
+        if (!meta.uncertain()) continue;
+        const child = try std.Io.Dir.path.join(t.gpa, &.{ dir_path, name });
+        defer t.gpa.free(child);
+        batch.keep(io, watch, child);
+    };
     t.nodes.get(id).?.snapshot.accept(t.gpa, &next);
 }
 
@@ -873,6 +880,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
     } else if (!before.ctime.eql(stamp.of(stat.ctime))) {
         try batch.push(t.gpa, io, node.watch, node.path, .attributes, .of(stat.kind));
     }
+    if (next.uncertain()) batch.keep(io, node.watch, node.path);
     node.meta = next;
 }
 

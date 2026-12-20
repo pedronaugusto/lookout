@@ -328,6 +328,46 @@ test "a slow write is one event, and it arrives after the writing stops" {
     try expect.equal(@as(usize, 1), seen);
 }
 
+test "one write is one report on the poll backend, or two past the hash cap: never one a scan" {
+    // A racy file the backend can hash is compared by content and reported
+    // once. Past `Snapshot.content_hash_cap` nothing can be compared: it is
+    // reported as written and once more as it leaves the racy window (at
+    // most about 4 s on), where it was reported on every scan until then
+    // (8078 times in 3.3 s for one write of 1.25 MiB, lookout 0.8.1).
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const cap = @import("../Snapshot.zig").content_hash_cap;
+    for ([_]struct { size: usize, reports: usize }{
+        .{ .size = cap * 5 / 8, .reports = 1 },
+        .{ .size = cap * 5 / 4, .reports = 2 },
+    }) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20), .latency = .fromMilliseconds(0) });
+        defer watcher.deinit(io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = "" });
+        _ = try wait.add(&watcher, io, root, .{});
+        try wait.drain(&watcher, io);
+        const data = try gpa.alloc(u8, case.size);
+        defer gpa.free(data);
+        @memset(data, 'x');
+        try tmp.dir.writeFile(io, .{ .sub_path = "big.bin", .data = data });
+        // Past the racy window: two 2 s ticks from the write.
+        const began = std.Io.Clock.awake.now(io);
+        var reports: usize = 0;
+        while (began.untilNow(io, .awake).toMilliseconds() < 5000) {
+            for (try watcher.poll(io, ms(100))) |event| {
+                if (!std.mem.endsWith(u8, event.path, "big.bin")) continue;
+                try expect.equal(Kind.modified, event.kind);
+                reports += 1;
+            }
+        }
+        try expect.equal(case.reports, reports);
+    }
+}
+
 test "a burst of renames is paired across the reads it is split over" {
     // The kernel puts both halves of a rename in one read, but a burst
     // large enough to fill the read buffer splits one pair across two.
