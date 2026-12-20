@@ -838,11 +838,17 @@ fn deliveryFailure(io: std.Io, backend: lookout.Backend) !void {
                 },
             }
             failing.fail_index = failing.alloc_index + fail_index;
-            // No timeout: the poll returns with the delivery or its failure, however late.
-            const answer = watcher.poll(io, .none);
+            // The poll returns with the delivery or its failure, however
+            // late, up to `Bounds.sentinel`: a delivery the system has not
+            // made by then is its starvation, named, and never a hang.
+            const bound = (wait.Bounds{}).sentinel;
+            const answer = watcher.poll(io, ms(bound));
             failing.fail_index = std.math.maxInt(usize);
             if (answer) |events| {
-                try testing.expect(events.len != 0);
+                if (events.len == 0) {
+                    std.debug.print("{t}: no delivery within {d} ms of the changes: the system did not deliver to its stream\n", .{ backend, bound });
+                    return error.DeliveryNotMade;
+                }
                 break;
             } else |err| try expect.equal(error.OutOfMemory, err);
 

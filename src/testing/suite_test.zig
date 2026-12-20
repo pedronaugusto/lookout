@@ -3104,11 +3104,24 @@ test "a wake answered at the start of a poll leaves the next poll waiting normal
         };
         var later: Later = .{ .fixture = &f };
         const thread = try std.Thread.spawn(.{}, Later.run, .{&later});
-        // No timeout: the poll returns with the write, however late it comes.
-        const events = f.watcher.poll(f.io, .none);
+        // The poll returns with the write, however late it comes, up to
+        // `Bounds.sentinel`. Empty before that is a wake left over, which
+        // is what this test is for; empty at it is the system not
+        // delivering, named, and never a hang.
+        const bound = (wait.Bounds{}).sentinel;
+        const began: std.Io.Timestamp = .now(std.testing.io, .awake);
+        const events = f.watcher.poll(f.io, ms(bound));
         thread.join();
         if (later.failed) |err| return err;
-        try std.testing.expect((try events).len != 0);
+        if ((try events).len == 0) {
+            const waited = began.durationTo(.now(std.testing.io, .awake)).toMilliseconds();
+            if (waited < bound) {
+                std.debug.print("{t}: the poll after an answered wake returned empty after {d} ms, before the write\n", .{ backend, waited });
+                return error.TestUnexpectedResult;
+            }
+            std.debug.print("{t}: no delivery within {d} ms of the write: the system did not deliver to its stream\n", .{ backend, bound });
+            return error.DeliveryNotMade;
+        }
     }
 }
 
