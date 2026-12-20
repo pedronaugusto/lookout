@@ -1,4 +1,5 @@
 {
+  "site": {"description": "A file-system watcher for Zig with one API over FSEvents, kqueue, inotify, ReadDirectoryChangesW and polling", "category": "system", "license": "MIT"},
   "policy": "family",
   "sources": [
     "src"

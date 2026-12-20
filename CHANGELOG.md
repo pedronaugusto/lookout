@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
+  is in a release's `site.json`.
+
 ## [0.8.2] - 2026-12-20
 
 ### Fixed
