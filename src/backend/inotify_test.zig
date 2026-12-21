@@ -622,3 +622,55 @@ test "a queue overflow that lost the root's own move ends the watch and says so"
     try expectBatch(&watcher, &.{.{ .id = id, .kind = .unwatched, .path = watched }});
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
+
+test "a watch whose file system is unmounted says so" {
+    // inotify(7): "IN_UNMOUNT: Filesystem containing watched object was
+    // unmounted. In addition, an IN_IGNORED event will subsequently be
+    // generated for the watch descriptor." Unmounting is root's to do, so
+    // the records are written here the way the kernel writes them.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "mounted/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+    const mounted = try below(root, "mounted");
+    defer gpa.free(mounted);
+    const file = try below(root, "file");
+    defer gpa.free(file);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    // Added first, so each registration below is known by its place: the
+    // file's, the root's, then the directories' from the top.
+    const single = try watcher.add(io, file, .{});
+    const tree = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    const n = &watcher.impl.inotify;
+    try expect.equal(@as(usize, 4), n.registrationCount());
+    const file_wd = n.wds.keys()[0];
+    const root_wd = n.wds.keys()[1];
+    const mounted_wd = n.wds.keys()[2];
+
+    // Below a root it is a hole, and what was in it is gone with it.
+    try feed(&watcher, mounted_wd, linux.IN.UNMOUNT);
+    try feed(&watcher, mounted_wd, linux.IN.IGNORED);
+    try expectBatch(&watcher, &.{.{ .id = tree, .kind = .unwatched, .path = mounted }});
+    try expect.equal(@as(usize, 2), n.registrationCount());
+
+    // At one it is the end of the watch.
+    _ = try watcher.poll(io, ms(0));
+    for ([_]i32{ root_wd, file_wd }) |wd| {
+        try feed(&watcher, wd, linux.IN.UNMOUNT);
+        try feed(&watcher, wd, linux.IN.IGNORED);
+    }
+    try expectBatch(&watcher, &.{
+        .{ .id = tree, .kind = .removed, .path = root },
+        .{ .id = single, .kind = .removed, .path = file },
+    });
+    try expect.equal(@as(usize, 0), n.registrationCount());
+}

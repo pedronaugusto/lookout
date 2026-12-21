@@ -583,24 +583,34 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
     const owners = try n.ownersOf(event.wd) orelse return;
     defer n.freeOwners(owners);
 
-    // IN_IGNORED is the kernel saying the watch is already gone, and it
-    // follows IN_DELETE_SELF, so neither asks for `inotify_rm_watch`.
-    if (event.mask & linux.IN.IGNORED != 0) {
-        n.drop(event.wd);
-        return;
-    }
     // A deletion or a move of the watched path itself is news only to a
     // watch whose root it is. A directory below a root is an entry of one
     // the watch has too, whose records name it, both names of a move, and
-    // are asked of the filter.
-    if (event.mask & linux.IN.DELETE_SELF != 0) {
+    // are asked of the filter. None names one whose file system was
+    // unmounted: that one is a hole in the watch.
+    //
+    // IN_IGNORED is the kernel saying the watch is already gone. It
+    // follows IN_DELETE_SELF and IN_UNMOUNT, so none of them asks for
+    // `inotify_rm_watch`, and finds nothing registered after either; one
+    // that does find something is all there is to say the watch ended.
+    const deleted = event.mask & linux.IN.DELETE_SELF != 0;
+    if (deleted or event.mask & (linux.IN.UNMOUNT | linux.IN.IGNORED) != 0) {
         for (owners) |owner| {
-            const watch = n.rootedAt(owner) orelse continue;
-            try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
+            if (n.rootedAt(owner)) |watch| {
+                try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
+            } else if (!deleted) {
+                try batch.push(n.gpa, io, owner.watch, owner.path, .unwatched, .directory);
+            }
         }
         n.drop(event.wd);
         for (owners) |owner| {
-            if (n.rootedAt(owner) != null) n.retire(owner.watch);
+            if (n.rootedAt(owner) != null) {
+                n.retire(owner.watch);
+            } else if (!deleted) {
+                // What was below it went with it.
+                n.forgetSubtree(owner.watch, owner.path);
+                n.budget.forget(owner.path);
+            }
         }
         return;
     }

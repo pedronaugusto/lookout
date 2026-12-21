@@ -287,7 +287,10 @@ pub const Kind = enum {
     /// It is what a registration the operating system refused looks like
     /// from the outside: a subdirectory of a recursive watch that could
     /// not be opened or that the per-user watch limit had no room for,
-    /// or on Windows a read that could not be posted again. Each of
+    /// or on Windows a read that could not be posted again. On `inotify`
+    /// it is also a directory whose file system was unmounted. Against a
+    /// watch's own root it is the end of the watch, as when `inotify` lost
+    /// the records of what became of the root (`overflow`). Each of
     /// those used to be swallowed, which left a subtree silently quiet
     /// with no error and no event -- the worst thing a watcher can be.
     ///
