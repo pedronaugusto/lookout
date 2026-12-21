@@ -1,6 +1,7 @@
 //! Watcher integration scenarios for inotify.
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const wait = @import("../testing/timeout.zig");
 const posix = std.posix;
 const linux = std.os.linux;
@@ -87,7 +88,7 @@ test "the kernel's queue overflow record is an overflow against every watch" {
 
 /// Loses every record on the watcher's queue the way an overflowing queue
 /// does: they are gone, and one that says so is read in their place.
-fn loseQueue(watcher: *lookout.Watcher) !void {
+fn loseQueue(watcher: *lookout.Watcher, io: std.Io) !void {
     const n = &watcher.impl.inotify;
     // inotify queues an event as the call that caused it returns, so
     // whatever the test did is all there to be lost.
@@ -99,14 +100,14 @@ fn loseQueue(watcher: *lookout.Watcher) !void {
         };
         if (len == 0) break;
     }
-    try feed(watcher, -1, linux.IN.Q_OVERFLOW);
+    try feed(watcher, io, -1, linux.IN.Q_OVERFLOW);
 }
 
 /// Has the backend read one record that names no entry.
-fn feed(watcher: *lookout.Watcher, wd: i32, mask: u32) !void {
+fn feed(watcher: *lookout.Watcher, io: std.Io, wd: i32, mask: u32) !void {
     var bytes: [records.header_len]u8 = undefined;
     const len = records.encode(&bytes, .{ .wd = wd, .mask = mask, .cookie = 0, .name = null });
-    try Inotify.test_access.handleRead(&watcher.impl.inotify, std.testing.io, bytes[0..len], &watcher.batch);
+    try Inotify.test_access.handleRead(&watcher.impl.inotify, io, bytes[0..len], &watcher.batch);
 }
 
 test "a queue overflow reads the entry counts again, so the budget holds after it" {
@@ -134,7 +135,7 @@ test "a queue overflow reads the entry counts again, so the budget holds after i
     for ([_][]const u8{ "a", "b", "c" }) |name| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
     }
-    try loseQueue(&watcher);
+    try loseQueue(&watcher, io);
     try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
     try expect.equal(lookout.Kind.overflow, watcher.batch.events.items[0].kind);
     // Three entries: at the budget, as the folder is.
@@ -610,7 +611,7 @@ test "a queue overflow registers the tree again as it is" {
     try tmp.dir.rename("replaced", tmp.dir, "aside", io);
     try tmp.dir.rename("old", tmp.dir, "replaced", io);
     try tmp.dir.deleteDir(io, "deleted");
-    try loseQueue(&watcher);
+    try loseQueue(&watcher, io);
     try expectBatch(&watcher, &.{.{ .id = id, .kind = .overflow, .path = root }});
     // The root, made, made/deep, aside, replaced and replaced/sub.
     try expect.equal(@as(usize, 6), watcher.stats().registrations);
@@ -647,9 +648,136 @@ test "a queue overflow that lost the root's own move ends the watch and says so"
     // The name leads to a directory again, and not to the one watched.
     try tmp.dir.rename("w", tmp.dir, "x", io);
     try tmp.dir.createDir(io, "w", .default_dir);
-    try loseQueue(&watcher);
+    try loseQueue(&watcher, io);
     try expectBatch(&watcher, &.{.{ .id = id, .kind = .unwatched, .path = watched }});
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
+/// Fails every listing of a directory whose path ends in `name`, as a
+/// system that will not have it listed goes on doing.
+fn refusing(name: []const u8) !*shakedown.FaultIo {
+    return shakedown.FaultIo.init(std.testing.allocator, std.testing.io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = name } } },
+        .fault = .{ .fail = error.SystemResources },
+        .times = 0,
+    }} });
+}
+
+test "a queue overflow that cannot list one watch's root ends that watch, and the others go on" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "refused/sub");
+    try tmp.dir.createDirPath(io, "kept/sub");
+    const refused = try below(root, "refused");
+    defer gpa.free(refused);
+    const kept = try below(root, "kept");
+    defer gpa.free(kept);
+    const inside = try below(root, "kept/sub/inside");
+    defer gpa.free(inside);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const lost = try watcher.add(io, refused, .{ .recursive = true });
+    const other = try watcher.add(io, kept, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    const fio = try refusing("refused");
+    defer fio.deinit();
+    try loseQueue(&watcher, fio.io());
+    try expectBatch(&watcher, &.{
+        .{ .id = lost, .kind = .unwatched, .path = refused },
+        .{ .id = other, .kind = .overflow, .path = kept },
+    });
+    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+
+    // Over, whatever the system says of it later; the other is watched.
+    try tmp.dir.createDir(io, "refused/sub/inside", .default_dir);
+    try tmp.dir.createDir(io, "kept/sub/inside", .default_dir);
+    var created = [_]Wanted{.{ .id = other, .kind = .created, .path = inside }};
+    try expectOnly(&watcher, &created, &.{});
+}
+
+test "a queue overflow that cannot list a directory below a root leaves a hole there and no other" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "refused/sub");
+    try tmp.dir.createDirPath(io, "kept");
+    const refused = try below(root, "refused");
+    defer gpa.free(refused);
+    const inside = try below(root, "kept/made/inside");
+    defer gpa.free(inside);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    // One made that nobody is told of: the walk goes on to find it.
+    try tmp.dir.createDirPath(io, "kept/made");
+    const fio = try refusing("refused");
+    defer fio.deinit();
+    try loseQueue(&watcher, fio.io());
+    try expectBatch(&watcher, &.{.{ .id = id, .kind = .overflow, .path = root }});
+    // The root, kept and kept/made.
+    try expect.equal(@as(usize, 3), watcher.stats().registrations);
+
+    try tmp.dir.createDir(io, "refused/sub/inside", .default_dir);
+    try tmp.dir.createDir(io, "kept/made/inside", .default_dir);
+    var wanted = [_]Wanted{
+        .{ .id = id, .kind = .unwatched, .path = refused },
+        .{ .id = id, .kind = .created, .path = inside },
+    };
+    try expectOnly(&watcher, &wanted, &.{});
+}
+
+test "a new directory that cannot be listed is a hole, and the records behind it are read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const refused = try below(root, "refused");
+    defer gpa.free(refused);
+    const later = try below(root, "later");
+    defer gpa.free(later);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.createDir(io, "refused", .default_dir);
+    try tmp.dir.createDir(io, "later", .default_dir);
+    const fio = try refusing("refused");
+    defer fio.deinit();
+    // Both records are on the queue: read as one, and through the refusal.
+    const n = &watcher.impl.inotify;
+    var bytes: [read_buffer_len]u8 align(@alignOf(linux.inotify_event)) = undefined;
+    const len = try posix.read(n.ifd, &bytes);
+    try Inotify.test_access.handleRead(n, fio.io(), bytes[0..len], &watcher.batch);
+    try expectBatch(&watcher, &.{
+        .{ .id = id, .kind = .created, .path = refused },
+        .{ .id = id, .kind = .created, .path = later },
+    });
+    // The root and later.
+    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+    var holes = [_]Wanted{.{ .id = id, .kind = .unwatched, .path = refused }};
+    try expectOnly(&watcher, &holes, &.{});
 }
 
 test "a watch whose file system is unmounted says so" {
@@ -686,16 +814,16 @@ test "a watch whose file system is unmounted says so" {
     const mounted_wd = n.wds.keys()[2];
 
     // Below a root it is a hole, and what was in it is gone with it.
-    try feed(&watcher, mounted_wd, linux.IN.UNMOUNT);
-    try feed(&watcher, mounted_wd, linux.IN.IGNORED);
+    try feed(&watcher, io, mounted_wd, linux.IN.UNMOUNT);
+    try feed(&watcher, io, mounted_wd, linux.IN.IGNORED);
     try expectBatch(&watcher, &.{.{ .id = tree, .kind = .unwatched, .path = mounted }});
     try expect.equal(@as(usize, 2), n.registrationCount());
 
     // At one it is the end of the watch.
     _ = try watcher.poll(io, ms(0));
     for ([_]i32{ root_wd, file_wd }) |wd| {
-        try feed(&watcher, wd, linux.IN.UNMOUNT);
-        try feed(&watcher, wd, linux.IN.IGNORED);
+        try feed(&watcher, io, wd, linux.IN.UNMOUNT);
+        try feed(&watcher, io, wd, linux.IN.IGNORED);
     }
     try expectBatch(&watcher, &.{
         .{ .id = tree, .kind = .removed, .path = root },

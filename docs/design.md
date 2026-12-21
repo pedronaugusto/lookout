@@ -181,7 +181,10 @@ that the loop absorbs.
   records are lost, so each recursive watch is walked again before `overflow`
   is handed out: the caller looks at the tree once, and everything after its
   look is reported. A root found gone from its name ends the watch as
-  `unwatched`, since the record that would have said how is lost too.
+  `unwatched`, since the record that would have said how is lost too. A
+  directory the walk cannot list is a hole in its watch, or the end of it at
+  the root, and the walk goes on: the record that asked for it is the whole
+  watcher's, and failing it would leave every record behind it unread.
 - **`ReadDirectoryChangesW` is read through a completion port** with one handle
   per watch, opened with `FILE_SHARE_DELETE` so watching a directory does not
   stop anyone deleting it. A completion port is not waitable by another loop,

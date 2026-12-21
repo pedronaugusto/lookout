@@ -7,7 +7,8 @@
 //! frontier rather than recursion, because the depth of a tree an
 //! unrelated process created is not this library's to bound, and a
 //! directory that vanishes or is not ours to read being skipped rather
-//! than failing the walk.
+//! than failing the walk. A caller that has to know what the walk could not
+//! look into asks for its holes: `treeWithHoles`.
 //!
 //! The backends that compare directory listings do not use this. They
 //! already hold a listing of every directory and descend through it, so
@@ -101,6 +102,40 @@ pub fn treeWithMeta(
     return whole(Context, true, visit, gpa, io, root, context);
 }
 
+/// What ends a `treeWithHoles`, its visitor's failures among it.
+pub const Ended = error{ OutOfMemory, Canceled };
+
+/// `tree`, for a caller that answers for everything below `root`: a
+/// directory that is there and cannot be listed, for whatever reason, is a
+/// hole in the walk and not the end of it. `hole` is told which, once, and
+/// the walk goes on without it and without what it had found below it.
+///
+/// The path is the walk's, valid for the duration of the call. `root` can be
+/// a hole too, and the walk is then over.
+pub fn treeWithHoles(
+    comptime Context: type,
+    comptime visit: fn (Context, Entry) Ended!Step,
+    comptime hole: fn (Context, []const u8) Ended!void,
+    gpa: Allocator,
+    io: Io,
+    root: []const u8,
+    context: Context,
+) Ended!void {
+    var walker = try Walker.init(gpa, root);
+    defer walker.deinit(gpa);
+    walker.skips_unreadable = false;
+    while (!walker.done()) {
+        if (walker.step(Context, false, visit, gpa, io, context)) |_| {} else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {
+                try hole(context, walker.frontier.items[walker.next]);
+                walker.abandon(gpa);
+            },
+        }
+    }
+}
+
 fn whole(
     comptime Context: type,
     comptime with_meta: bool,
@@ -132,6 +167,9 @@ pub const Walker = struct {
     /// The directories from `next` on, by path, to answer `ahead`. Keys
     /// borrow `frontier`.
     unlisted: std.StringHashMapUnmanaged(void) = .empty,
+    /// Whether a directory that is not ours to read is passed over, or
+    /// fails the `step` that was to list it.
+    skips_unreadable: bool = true,
 
     /// A walk of `root`, which its first `step` lists.
     pub fn init(gpa: Allocator, root: []const u8) Allocator.Error!Walker {
@@ -199,6 +237,25 @@ pub const Walker = struct {
         try w.enqueue(gpa, try gpa.dupe(u8, dir));
     }
 
+    /// Gives up on the directory the next `step` would list, and on what
+    /// the walk was still to list below it. After a `step` that failed.
+    pub fn abandon(w: *Walker, gpa: Allocator) void {
+        const current = w.frontier.items[w.next];
+        var i = w.next + 1;
+        while (i < w.frontier.items.len) {
+            const item = w.frontier.items[i];
+            if (!under(current, item)) {
+                i += 1;
+                continue;
+            }
+            aegis.assert.invariant(w.unlisted.remove(item), "w.unlisted.remove(item)");
+            gpa.free(w.frontier.orderedRemove(i));
+        }
+        aegis.assert.invariant(w.unlisted.remove(current), "w.unlisted.remove(current)");
+        gpa.free(current);
+        w.next += 1;
+    }
+
     /// Whether `path` is `dir` or below it.
     fn under(dir: []const u8, path: []const u8) bool {
         if (!std.mem.startsWith(u8, path, dir)) return false;
@@ -224,8 +281,9 @@ pub const Walker = struct {
         const current = w.frontier.items[w.next];
         listing: {
             var dir = Io.Dir.openDirAbsolute(io, current, .{ .iterate = true }) catch |err| switch (err) {
-                // Gone again, or not ours to read: skipped, as the header says.
-                error.FileNotFound, error.NotDir, error.AccessDenied => break :listing,
+                // Gone again: skipped, as the header says.
+                error.FileNotFound, error.NotDir => break :listing,
+                error.AccessDenied => if (w.skips_unreadable) break :listing else return error.AccessDenied,
                 else => |e| return e,
             };
             defer dir.close(io);
@@ -595,6 +653,59 @@ test "a directory not ours to read is skipped; a cancel, or a listing that fails
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirRead, .n = 1 } }, .fault = .{ .fail = error.Canceled } }});
     try expect.failure(error.Canceled, tree(*Count, Count.visit, gpa, io, root, &count));
     try expect.equal(@as(usize, 0), count.seen);
+}
+
+test "a walk with holes says which directory it could not list, and lists the rest" {
+    const gpa = testing.allocator;
+    const fio = try shakedown.FaultIo.init(gpa, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "shut/below/deep");
+    try tmp.dir.createDirPath(testing.io, "open/below/deep");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    const shut = try std.Io.Dir.path.join(gpa, &.{ root, "shut" });
+    defer gpa.free(shut);
+
+    const Holes = struct {
+        lost: []const u8,
+        seen: usize = 0,
+        holes: usize = 0,
+
+        fn visit(h: *@This(), _: Entry) Ended!Step {
+            h.seen += 1;
+            return .into;
+        }
+
+        fn hole(h: *@This(), dir: []const u8) Ended!void {
+            if (std.mem.eql(u8, dir, h.lost)) h.holes += 1;
+        }
+    };
+    const opening: shakedown.FaultIo.IoPlan.At = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "shut" } } };
+    // After the one entry in it was read: what the walk had still to list
+    // below goes with it.
+    const reading: shakedown.FaultIo.IoPlan.At = .{ .nth = .{ .call = .dirRead, .n = 2, .path = .{ .suffix = "shut" } } };
+    inline for (.{ error.AccessDenied, error.SystemResources }) |failure| {
+        for ([_]shakedown.FaultIo.IoPlan.At{ opening, reading }, [_]usize{ 4, 5 }) |at, seen| {
+            try fio.setPlan(&.{.{ .at = at, .fault = .{ .fail = failure }, .times = 0 }});
+            var holes: Holes = .{ .lost = shut };
+            try treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes);
+            try expect.equal(@as(usize, 1), holes.holes);
+            // `shut`, and everything in `open`; `shut/below` where it was read.
+            try expect.equal(seen, holes.seen);
+        }
+    }
+    // The root is one like any other, and the end of the walk.
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.SystemResources } }});
+    var holes: Holes = .{ .lost = root };
+    try treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes);
+    try expect.equal(@as(usize, 1), holes.holes);
+    try expect.equal(@as(usize, 0), holes.seen);
+    // A cancel is no answer about a directory.
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 2 } }, .fault = .{ .fail = error.Canceled } }});
+    try expect.failure(error.Canceled, treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes));
 }
 
 test "a walker follows a rename of what it has yet to list, and drops what the rename replaced" {
