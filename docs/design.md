@@ -225,7 +225,9 @@ that the loop absorbs.
   `removed` plus `created` where it cannot. A name a filter excludes is
   treated exactly as a name outside the watch, so a file saved by writing an
   excluded temporary and renaming it over a watched name is `created`, and an
-  event never names an excluded path.
+  event never names an excluded path. FSEvents records carry no identity: two
+  halves are one rename there unless the file at the new name is known not to
+  be the one last seen at the old.
 
 ### Trees, links and filters
 

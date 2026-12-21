@@ -102,7 +102,7 @@ resume_used: []bool,
 /// apart is whether lookout has seen the path before. It costs a string
 /// and initial metadata per watched file -- still nothing against `kqueue`'s descriptor per
 /// watched file, which is the comparison that matters on this platform.
-known: std.array_hash_map.Custom(KnownKey, ?Initial, KnownKeyContext, true),
+known: std.array_hash_map.Custom(KnownKey, Known, KnownKeyContext, true),
 /// Paths and retained revisions share storage; known keys borrow their nodes.
 paths: *CheckpointPaths,
 /// The half of a rename whose partner has not been delivered yet. The
@@ -143,6 +143,17 @@ const Seeding = struct {
 /// The seeding walk reads it with each directory listing; a record compares
 /// it with an `lstat`, which reports the same fields for an unchanged entry.
 const Initial = walk.Meta;
+
+/// What lookout remembers of a path that is there.
+const Known = struct {
+    /// See `Initial`. Null once the path has changed.
+    initial: ?Initial = null,
+    /// The object last seen at the path, which is what tells the two halves
+    /// of one rename from halves of two (`Asking.same`). Read again by every
+    /// record that says another may have taken the name, and null when it
+    /// is not known.
+    inode: ?Io.File.INode = null,
+};
 
 pub const KnownKey = struct {
     id: WatchId,
@@ -1301,6 +1312,16 @@ pub const Asking = struct {
     pub fn exists(a: Asking, subject: []const u8) Io.Cancelable!?bool {
         return pathExists(a.io, subject);
     }
+
+    /// Whether what is at `there` may be what was last seen at `gone`. A
+    /// record carries no identity, so what was remembered answers; with
+    /// nothing remembered on either side, it may.
+    pub fn same(a: Asking, id: WatchId, gone: []const u8, there: []const u8) Io.Cancelable!bool {
+        const known = a.f.known.get(.{ .id = id, .path = gone }) orelse return true;
+        const was = known.inode orelse return true;
+        const now = (try inodeAt(a.io, there)) orelse return true;
+        return was == now;
+    }
 };
 
 /// Reports one record, pairing it with another of the delivery when it
@@ -1465,6 +1486,7 @@ fn reportPlain(
         trace.log("fsevents push created path={s}", .{record.path});
         try batch.push(f.gpa, io, record.id, record.path, .created, record.target());
         try f.remember(record.id, record.path);
+        try f.identify(io, record.id, record.path);
         // A directory can arrive with a tree already inside it -- an
         // archive unpacked, or a rename this backend could not pair --
         // and what is inside it is as new to lookout as the directory
@@ -1478,6 +1500,7 @@ fn reportPlain(
         try f.recount(io, batch, record.path, .appeared, stream);
         return;
     }
+    if (record.flags & (flag.item_removed | flag.item_renamed) != 0) try f.identify(io, record.id, record.path);
     // Both flags on a path that still exists and was already known mean
     // that the old entry left and another now occupies its name. Removal
     // wins inside a coalescing window so the caller knows to read it anew.
@@ -1656,12 +1679,12 @@ fn adopt(
             if (!try a.stream.filter.excludes(a.io, a.stream.root, entry.path)) {
                 try a.batch.push(a.f.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
-            try a.f.remember(a.id, entry.path);
+            try a.f.rememberObject(a.id, entry.path, entry.meta);
             return .into;
         }
     };
     var adopting: Adopting = .{ .f = f, .io = io, .batch = batch, .id = id, .stream = stream };
-    walk.tree(*Adopting, Adopting.visit, f.gpa, io, root, &adopting) catch |err| switch (err) {
+    walk.treeWithMeta(*Adopting, Adopting.visit, f.gpa, io, root, &adopting) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.Unexpected,
@@ -1707,6 +1730,7 @@ fn joined(
         // it lists under the new one -- or, the old name's folder not
         // listed yet, it lists the folder where it now is.
         try f.remember(id, to);
+        try f.identify(io, id, to);
         if (f.seeding.getPtr(id)) |seeding| {
             try seeding.walker.rename(f.gpa, from, to);
             if (target == .directory) try seeding.walker.add(f.gpa, to);
@@ -1721,6 +1745,7 @@ fn joined(
         trace.log("fsevents push created renamed-in path={s} from={s}", .{ to, from });
         try batch.push(f.gpa, io, id, to, .created, target);
         try f.remember(id, to);
+        try f.identify(io, id, to);
         // As for any directory that arrives with a tree in it: what is
         // inside is as new to the caller as the directory is.
         if (target == .directory and stream.scope == .tree) try f.adopt(io, batch, id, to, stream);
@@ -1774,9 +1799,22 @@ fn remember(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!void
     _ = try f.rememberNew(id, subject);
 }
 
+/// `remember`, with which object a walk read at the path.
+fn rememberObject(f: *FsEvents, id: WatchId, subject: []const u8, meta: ?Initial) Allocator.Error!void {
+    const known = try f.rememberNew(id, subject) orelse return;
+    known.inode = if (meta) |read| read.inode else null;
+}
+
+/// Reads which object is at a known path now. Unknown where it cannot be
+/// read: gone again, or not ours to look at.
+fn identify(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!void {
+    const known = f.known.getPtr(.{ .id = id, .path = subject }) orelse return;
+    known.inode = try inodeAt(io, subject);
+}
+
 /// Records a path not yet known and returns its slot, in one lookup:
 /// seeding does this once per entry of the tree. Null if already known.
-fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?*?Initial {
+fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?*Known {
     const entry = try f.known.getOrPut(f.gpa, .{ .id = id, .path = subject });
     if (entry.found_existing) return null;
     // The new entry is the last one, still keyed by the borrowed name.
@@ -1787,7 +1825,7 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
     f.paths.publish(node);
     entry.key_ptr.path = node.path;
     entry.key_ptr.history = node;
-    entry.value_ptr.* = null;
+    entry.value_ptr.* = .{};
     return entry.value_ptr;
 }
 
@@ -1801,7 +1839,7 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
 /// nothing to compare if it was there before (its record says what
 /// changed). The root is the watch's own, there when `add` was asked.
 fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const u8, listed: ?Initial) !void {
-    if (stream.resumed) return f.remember(stream.id, subject);
+    if (stream.resumed) return f.rememberObject(stream.id, subject, listed);
     const meta: Initial = listed orelse if (Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false })) |stat|
         .of(stat)
     else |err| switch (err) {
@@ -1812,10 +1850,10 @@ fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const
     const is_root = path_cmp.eql(subject, stream.root);
     if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, subject)) {
         .created, .gone => return,
-        .existed, .untouched, .unknown => return f.remember(stream.id, subject),
+        .existed, .untouched, .unknown => return f.rememberObject(stream.id, subject, meta),
     };
-    const initial = try f.rememberNew(stream.id, subject) orelse return;
-    initial.* = meta;
+    const known = try f.rememberNew(stream.id, subject) orelse return;
+    known.* = .{ .initial = meta, .inode = meta.inode };
 }
 
 /// Old replay flags on an unchanged seeded path say nothing new. A missing
@@ -1824,17 +1862,17 @@ fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const
 /// answer about the path.
 fn unchangedInitial(f: *FsEvents, io: Io, record: Record) Io.Cancelable!?bool {
     const entry = f.known.getPtr(.{ .id = record.id, .path = record.path }) orelse return false;
-    const initial = entry.* orelse return false;
+    const initial = entry.initial orelse return false;
     const stat = Io.Dir.cwd().statFile(io, record.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => {
-            entry.* = null;
+            entry.initial = null;
             return false;
         },
         error.Canceled => return error.Canceled,
         else => return null,
     };
     if (std.meta.eql(initial, Initial.of(stat))) return true;
-    entry.* = null;
+    entry.initial = null;
     return false;
 }
 
@@ -1880,6 +1918,7 @@ fn refreshKnown(
 ) contract.PollError!void {
     f.forgetSubtree(id, root);
     try f.remember(id, root);
+    try f.identify(io, id, root);
 
     const Refreshing = struct {
         f: *FsEvents,
@@ -1891,12 +1930,12 @@ fn refreshKnown(
 
         fn visit(r: *Self, entry: walk.Entry) !walk.Step {
             if (try r.stream.filter.prunes(r.io, r.stream.root, entry.path)) return .over;
-            try r.f.remember(r.id, entry.path);
+            try r.f.rememberObject(r.id, entry.path, entry.meta);
             return .into;
         }
     };
     var refreshing: Refreshing = .{ .f = f, .io = io, .id = id, .stream = stream };
-    walk.tree(*Refreshing, Refreshing.visit, f.gpa, io, root, &refreshing) catch |err| switch (err) {
+    walk.treeWithMeta(*Refreshing, Refreshing.visit, f.gpa, io, root, &refreshing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.Unexpected,
@@ -1904,7 +1943,7 @@ fn refreshKnown(
 }
 
 /// Moves everything remembered under `old` to sit under `new`, which is
-/// what a directory rename does to a tree.
+/// what a directory rename does to a tree. Each object is the one it was.
 fn rekey(f: *FsEvents, id: WatchId, old: []const u8, new: []const u8) Allocator.Error!void {
     const Move = struct { before: []const u8, after: *CheckpointPaths.Node };
     var moved: std.ArrayList(Move) = .empty;
@@ -1933,11 +1972,12 @@ fn rekey(f: *FsEvents, id: WatchId, old: []const u8, new: []const u8) Allocator.
         const removed = f.known.fetchSwapRemove(.{ .id = id, .path = move.before }).?;
         f.paths.remove(removed.key.history.?);
         const key: KnownKey = .{ .id = id, .path = move.after.path, .history = move.after };
-        if (f.known.contains(key)) {
+        if (f.known.getPtr(key)) |there| {
+            there.inode = removed.value.inode;
             f.paths.discard(move.after);
         } else {
             f.paths.publish(move.after);
-            f.known.putAssumeCapacity(key, null);
+            f.known.putAssumeCapacity(key, .{ .inode = removed.value.inode });
         }
     }
     committed = true;
@@ -2067,6 +2107,15 @@ fn pathExists(io: Io, subject: []const u8) Io.Cancelable!?bool {
         else => return null,
     };
     return true;
+}
+
+/// Which object `subject` names now, or null when it cannot be read.
+fn inodeAt(io: Io, subject: []const u8) Io.Cancelable!?Io.File.INode {
+    const stat = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return null,
+    };
+    return stat.inode;
 }
 
 fn incomplete(f: *FsEvents, io: Io, batch: *Batch, stream: *const Stream) Batch.PushError!void {
@@ -2214,8 +2263,8 @@ test "what the walk finds changed since its stream started is left to the change
     try tmp.dir.writeFile(io, .{ .sub_path = "a/new", .data = "made" });
     try f.seedWhole(io, &batch);
     try testing.expect(!f.known.contains(.{ .id = id, .path = new }));
-    try expect.equal(@as(?Initial, null), f.known.get(.{ .id = id, .path = old }).?);
-    try testing.expect(f.known.get(.{ .id = id, .path = kept }).? != null);
+    try expect.equal(@as(?Initial, null), f.known.get(.{ .id = id, .path = old }).?.initial);
+    try testing.expect(f.known.get(.{ .id = id, .path = kept }).?.initial != null);
     try synthesize(gpa, f.streams.get(id).?, &.{
         .{ .path = old, .flags = flag.item_created | flag.item_modified },
         .{ .path = new, .flags = flag.item_created | flag.item_modified },
@@ -2260,7 +2309,60 @@ test "a folder renamed before the walk lists it is listed where it went" {
     try expect.equal(lookout.Kind.renamed, kindAt(&batch, to).?);
     try f.seedWhole(io, &batch);
     // Known under its new name, so a write to it is a change, not a creation.
-    try testing.expect(f.known.get(.{ .id = id, .path = moved }).? != null);
+    try testing.expect(f.known.get(.{ .id = id, .path = moved }).?.initial != null);
+}
+
+test "a file moved out and another moved in are not the halves of one rename" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    for ([_][]const u8{ "left", "saved" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "one" });
+    for ([_][]const u8{ "arrived", "next" }) |name| try outside.dir.writeFile(io, .{ .sub_path = name, .data = "another" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var f = try FsEvents.init(gpa, io, .{});
+    defer f.deinit(io);
+    var batch = Batch.init(.{});
+    defer batch.deinit(gpa);
+    const id: WatchId = .fromRaw(0);
+    try f.add(io, id, root, .{ .recursive = true }, &batch);
+    try f.seedWhole(io, &batch);
+    const stream = f.streams.get(id).?;
+    // Asked record by record and never drained: the stream's own records of
+    // the same moves come when they come.
+    const asking: Asking = .{ .f = &f, .io = io };
+    var records_of: [5]Record = undefined;
+    var filled: usize = 0;
+    defer for (records_of[0..filled]) |record| gpa.free(record.path);
+    for ([_][]const u8{ "left", "arrived", "moved", "saved", "kept" }) |name| {
+        const path = try std.Io.Dir.path.join(gpa, &.{ root, name });
+        records_of[filled] = .{ .id = id, .path = path, .flags = flag.item_renamed, .event = 0 };
+        filled += 1;
+    }
+    const left, const arrived, const moved, const saved, const kept = records_of;
+
+    try tmp.dir.rename("left", outside.dir, "left", io);
+    try outside.dir.rename("arrived", tmp.dir, "arrived", io);
+    try testing.expect(!try records.pairs(left, arrived, asking));
+    try testing.expect(!try records.pairs(arrived, left, asking));
+
+    // What arrived is known for what it is, so its own rename pairs.
+    try f.reportPlain(io, &batch, arrived, stream);
+    try expect.equal(lookout.Kind.created, kindAt(&batch, arrived.path).?);
+    try tmp.dir.rename("arrived", tmp.dir, "moved", io);
+    try testing.expect(try records.pairs(arrived, moved, asking));
+    try testing.expect(try records.pairs(moved, arrived, asking));
+
+    // So does that of a file another was renamed over.
+    try outside.dir.rename("next", tmp.dir, "saved", io);
+    try f.reportPlain(io, &batch, saved, stream);
+    try tmp.dir.rename("saved", tmp.dir, "kept", io);
+    try testing.expect(try records.pairs(saved, kept, asking));
 }
 
 test "seeding remembers each entry with the metadata an lstat reads" {
@@ -2284,9 +2386,10 @@ test "seeding remembers each entry with the metadata an lstat reads" {
     // A replayed record is compared with a later lstat: the seeded value
     // must be exactly what that lstat reads for an unchanged entry.
     try expect.equal(@as(usize, 6), f.known.count());
-    for (f.known.keys(), f.known.values()) |key, initial| {
+    for (f.known.keys(), f.known.values()) |key, known| {
         const stat = try Io.Dir.cwd().statFile(io, key.path, .{ .follow_symlinks = false });
-        try expect.equal(Initial.of(stat), initial.?);
+        try expect.equal(Initial.of(stat), known.initial.?);
+        try expect.equal(stat.inode, known.inode.?);
     }
 }
 

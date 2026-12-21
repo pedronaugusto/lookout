@@ -161,13 +161,16 @@ fn encodeHeader(out: []u8, id: WatchId, flags: u32, event: u64, length: usize) v
 /// the name it came from is not there and the name it went to is. When
 /// both resolve or neither does -- the file was renamed and then
 /// deleted, or renamed in from outside the watch -- the two are not a
-/// pair and neither is guessed at.
+/// pair and neither is guessed at. Nor are the two a pair when what is at
+/// the one name is known not to be what was at the other: one file moved
+/// out of the watch and another moved in leave the same two records.
 ///
-/// `ctx` answers two questions about a path: `wanted(id, path)`,
-/// whether it is inside that watch's scope, and `exists(path)`, whether
-/// the file system has it now. Scope and not the watch's filter: a name
-/// the filter excludes is still the other half of a rename, and which
-/// half the caller hears about is decided on the pair.
+/// `ctx` answers three questions: `wanted(id, path)`, whether a path is
+/// inside that watch's scope, `exists(path)`, whether the file system has it
+/// now, and `same(id, gone, there)`, whether the object at `there` may be
+/// the one that was at `gone`, true when nothing says. Scope and not the
+/// watch's filter: a name the filter excludes is still the other half of a
+/// rename, and which half the caller hears about is decided on the pair.
 ///
 /// Symmetric: every test it makes is made of both records. A cancel while
 /// asking is the caller's, not an answer.
@@ -186,7 +189,8 @@ fn pairsKnowing(a: Record, a_exists: ?bool, b: Record, ctx: anytype) Io.Cancelab
     if (!ctx.wanted(a.id, a.path) or !ctx.wanted(b.id, b.path)) return false;
     const there = a_exists orelse return false;
     const other: ?bool = try ctx.exists(b.path);
-    return (other orelse return false) != there;
+    if ((other orelse return false) == there) return false;
+    return if (there) ctx.same(a.id, b.path, a.path) else ctx.same(a.id, a.path, b.path);
 }
 
 /// Where in `records` the other half of `subject` is, at or after
@@ -278,6 +282,8 @@ const expect = @import("shakedown").expect;
 /// A file system and a scope, answered from a list.
 const Fake = struct {
     present: []const []const u8,
+    /// The paths whose object is known to be at none of `present`.
+    elsewhere: []const []const u8 = &.{},
     /// Whether every question is canceled.
     canceled: bool = false,
 
@@ -289,6 +295,11 @@ const Fake = struct {
         if (f.canceled) return error.Canceled;
         for (f.present) |p| if (std.mem.eql(u8, p, subject)) return true;
         return false;
+    }
+
+    fn same(f: Fake, _: WatchId, gone: []const u8, _: []const u8) Io.Cancelable!bool {
+        for (f.elsewhere) |p| if (std.mem.eql(u8, p, gone)) return false;
+        return true;
     }
 };
 
@@ -318,6 +329,19 @@ test "a path that runs past the end of the buffer is a named error" {
 
     var it = iterate(buffer[0 .. len - 2]);
     try expect.failure(error.TruncatedRecord, it.next());
+}
+
+test "a half pairs with the name its own object went to, and with no other" {
+    const fake: Fake = .{ .present = &.{ "/a/in", "/a/new" }, .elsewhere = &.{"/a/out"} };
+    const out = made(1, flag.item_renamed, "/a/out");
+    const in = made(1, flag.item_renamed, "/a/in");
+    const old = made(1, flag.item_renamed, "/a/old");
+    try testing.expect(!try pairs(out, in, fake));
+    try testing.expect(!try pairs(in, out, fake));
+    const delivered = [_]Record{ out, in, old };
+    const used = [_]bool{ false, false, false };
+    try expect.equal(@as(?usize, null), try partnerOf(out, &delivered, &used, 1, fake));
+    try expect.equal(@as(?usize, 2), try partnerOf(in, &delivered, &used, 2, fake));
 }
 
 test "the halves of a rename are the two that disagree about existing" {

@@ -334,6 +334,11 @@ pub const Fake = struct {
         return f.bit(subject, 2) != 0;
     }
 
+    pub fn same(f: Fake, _: WatchId, gone: []const u8, there: []const u8) std.Io.Cancelable!bool {
+        @disableInstrumentation();
+        return f.bit(gone, 4) == f.bit(there, 4);
+    }
+
     fn bit(f: Fake, subject: []const u8, mask: u64) u64 {
         @disableInstrumentation();
         return std.hash.Wyhash.hash(f.seed, subject) & mask;
