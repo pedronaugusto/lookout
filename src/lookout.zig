@@ -568,7 +568,10 @@ pub const Watcher = struct {
             const state = try IgnoreState.create(w.gpa);
             errdefer state.destroy(io);
             options.filter.ignore_files = .{ .names = files.names, .state = state };
-            ignore = .{ .state = state, .spec = try .compile(w.gpa, options.filter) };
+            // Compiled aside: a `try` inside the literal would mark `ignore`
+            // taken before there is a filter in it.
+            const spec: CompiledFilter = try .compile(w.gpa, options.filter);
+            ignore = .{ .state = state, .spec = spec };
         }
         const id = try w.addRegistered(io, requested, options);
         if (ignore) |taken| w.table.getPtr(id).?.ignore = taken;

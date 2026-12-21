@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
   is in a release's `site.json`.
 
+### Fixed
+
+- `Watcher.add` with `Filter.ignore_files` and a filter that is refused (`InvalidPattern`, `PatternTooLong`) or runs out of memory while it is compiled returns that error and adds nothing: its reading of the ignore files is released once, and no filter is released that was never made.
+
 ## [0.8.2] - 2026-12-20
 
 ### Fixed

@@ -177,3 +177,36 @@ test "an ignore file read out of memory fails the question, and never answers ke
     }
     try testing.expect(failed_at_least_once);
 }
+
+test "an add whose filter is refused, or runs out of memory, gives back its reading of the ignore files once" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    {
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll });
+        defer watcher.deinit(io);
+        for ([_]bool{ false, true }) |pending| {
+            try expect.failure(error.InvalidPattern, watcher.add(io, root, .{ .pending = pending, .filter = .{ .ignore = &.{"[abc"}, .ignore_files = .{} } }));
+            try expect.equal(@as(usize, 0), watcher.stats().watches);
+        }
+    }
+    // Every allocation of the add fails in turn.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        {
+            var watcher: Watcher = try .init(failing.allocator(), io, .{ .backend = .poll });
+            defer watcher.deinit(io);
+            if (watcher.add(io, root, .{ .filter = .{ .ignore = &.{"*.tmp"}, .ignore_files = .{} } })) |_| {} else |err| {
+                try expect.equal(error.OutOfMemory, err);
+                try expect.equal(@as(usize, 0), watcher.stats().watches);
+            }
+        }
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(fail_index > 0);
+}
