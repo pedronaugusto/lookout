@@ -31,6 +31,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A pending watch whose waiting folder is deleted and made anew at the same name parks on the new one, so a `poll` with no timeout, or one driven by `fd`, wakes when the path appears.
 - A watch with `Filter.ignore_files` that lost changes (`Kind.overflow`) reads its ignore files again in that `poll` and is refiltered against them, so what it reports and which directories it registers follow the files as they are now, whether or not the change to one was among what was lost.
 - Where a rename comes from is always told: when the window reports its path as something else (`mv a b; rm b`, `rm b; mv a b`, a second rename onto it, an `unwatched` notice, a later change under `debounce`), the old name is reported `removed` in the same window. A `refilter` that leaves the new name out and the old one in does the same, as does a rename restored below a followed link.
+- On `kqueue` and `poll`, a file saved by renaming another over it and a directory deleted and made again at the same name inside one window go on being watched: the new object is registered in place of the old one, the directory's contents are reported `created`, and it is itself `removed`, as any path removed and made again in one window is.
+- On `poll`, a watched directory replaced by another at its name is reported `removed` and stops, as on `kqueue` and `inotify`.
 
 ## [0.8.2] - 2026-12-20
 

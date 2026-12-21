@@ -580,6 +580,89 @@ test "a root deleted and recreated inside one window is not a move" {
     }
 }
 
+/// Polls until a change of `kind` to `path` is reported, or any change to it
+/// for null. False when the backend's bound passed without one.
+fn told(watcher: *Watcher, io: std.Io, path: []const u8, kind: ?Kind) !bool {
+    var seen = false;
+    var pace: wait.Pace = try .start(watcher);
+    defer pace.end();
+    while (try pace.until(seen)) {
+        for (try pace.poll(io, ms(100))) |event| {
+            if (!std.mem.eql(u8, event.path, path)) continue;
+            if (kind) |wanted| if (event.kind != wanted) continue;
+            seen = true;
+        }
+    }
+    return seen;
+}
+
+test "what replaces a watched name goes on being watched" {
+    // A file saved by renaming another over it, and a directory deleted
+    // and made again, keep their names and are other objects. A backend
+    // that registers each by a descriptor holds the old one's, which says
+    // nothing of what happens to the new one.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (backends) |backend| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "sub");
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "one" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const file = try std.Io.Dir.path.join(gpa, &.{ root, "file" });
+        defer gpa.free(file);
+        const inner = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "inner" });
+        defer gpa.free(inner);
+
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, .{ .recursive = true });
+        try wait.drain(&watcher, io);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "next", .data = "one and two" });
+        try tmp.dir.rename("next", tmp.dir, "file", io);
+        try wait.drain(&watcher, io);
+        // In place, so nothing in the directory changes: only the file's
+        // own registration can say it.
+        {
+            var saved = try tmp.dir.openFile(io, "file", .{ .mode = .write_only });
+            defer saved.close(io);
+            try saved.writePositionalAll(io, "three, longer than it was", 0);
+        }
+        try wait.seen(&watcher, try told(&watcher, io, file, null));
+
+        try tmp.dir.deleteTree(io, "sub");
+        try tmp.dir.createDirPath(io, "sub");
+        try wait.drain(&watcher, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/inner", .data = "x" });
+        try wait.seen(&watcher, try told(&watcher, io, inner, .created));
+    }
+}
+
+test "a polled root replaced by another directory at its name is gone" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "target");
+    const target = try tmp.dir.realPathFileAlloc(io, "target", gpa);
+    defer gpa.free(target);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, target, .{ .recursive = true });
+    try tmp.dir.deleteDir(io, "target");
+    try tmp.dir.createDirPath(io, "target");
+    const events = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(id, events[0].id);
+    try expect.equal(Kind.removed, events[0].kind);
+    try std.testing.expectEqualStrings(target, events[0].path);
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
 test "the inotify queue filled past its limit is one overflow, and the watch goes on" {
     // The cross-backend `overflow` guarantee, from a kernel that really
     // lost something. `/proc/sys/fs/inotify/max_queued_events` bounds

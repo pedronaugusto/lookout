@@ -318,8 +318,10 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
 /// directory still succeeds and still says nothing changed, so the one
 /// disappearance the comparison cannot see is the watch's own. The name
 /// is what the caller asked for, so the name is what is checked -- one
-/// `stat` per watch per tick, which is nothing beside the listing the
-/// tick is already doing.
+/// `stat` per watch per tick, and one of the handle, which is nothing
+/// beside the listing the tick is already doing. Another directory at the
+/// name is not the one watched, which is as gone as if nothing had taken
+/// its place, and is reported as the kernel's own notice of it is.
 ///
 /// A move is reported as `lookout.Kind.removed` rather than
 /// `lookout.Kind.renamed`, because a comparison of names cannot tell the
@@ -336,19 +338,20 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
         // Only a watch that still has nodes: one already reported gone
         // keeps its id, and must not be reported twice.
         if (!p.hasNodes(id)) continue;
-        _ = Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => {
-                const owned = try p.gpa.dupe(u8, watch.root);
-                errdefer p.gpa.free(owned);
-                try gone.append(p.gpa, .{
-                    .id = id,
-                    .path = owned,
-                    .target = watch.target,
-                });
-                continue;
-            },
+        const stands = if (Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false })) |named|
+            try p.tree.rootStands(io, id, named)
+        else |err| switch (err) {
+            error.FileNotFound, error.NotDir => false,
             else => return err,
         };
+        if (stands) continue;
+        const owned = try p.gpa.dupe(u8, watch.root);
+        errdefer p.gpa.free(owned);
+        try gone.append(p.gpa, .{
+            .id = id,
+            .path = owned,
+            .target = watch.target,
+        });
     }
 
     for (gone.items) |item| {

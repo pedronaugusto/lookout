@@ -616,6 +616,21 @@ fn release(t: *Tree, io: Io, node: *Node) void {
     t.pool.destroy(node);
 }
 
+/// Whether the watch `id` is still registered on what its root names:
+/// `named` is a look at the name, and a directory's node holds the one that
+/// was there when it was added. True where the held one cannot be asked.
+pub fn rootStands(t: *const Tree, io: Io, id: WatchId, named: Io.File.Stat) Io.Cancelable!bool {
+    const node_id = t.index.get(.{ .watch = id, .path = t.watchRoot(id) }) orelse return false;
+    const node = t.nodes.get(node_id).?;
+    // A file is looked at by name on every scan, whichever file it is.
+    if (node.role != .directory) return true;
+    const held = node.dir.borrow().stat(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return true,
+    };
+    return held.inode == named.inode;
+}
+
 /// The absolute path of the watch a node belongs to, for reporting
 /// `lookout.Kind.overflow`.
 pub fn watchRoot(t: *const Tree, id: WatchId) []const u8 {
@@ -725,7 +740,10 @@ pub fn rescanDirectory(
         // change produce an event, which `inotify` does not do and a
         // caller cannot use; a recursive watch reports the change itself,
         // and a non-recursive one deliberately does not look inside.
-        if (change.file_kind == .directory and
+        // Another directory at the name is not that: the one registered
+        // here is gone, and its handle lists nothing of the new one.
+        const remade = recursive and change.replaced and change.file_kind == .directory;
+        if (change.file_kind == .directory and !remade and
             (change.kind == .modified or change.kind == .attributes)) continue;
 
         const child = try std.Io.Dir.path.join(t.gpa, &.{ dir_path, change.name });
@@ -736,15 +754,25 @@ pub fn rescanDirectory(
         // Excluded before it is reported and before a node is made for
         // it, so an excluded directory never becomes a registration.
         const pruned_here = try t.pruned(io, watch, child);
-        if (!try t.excluded(io, watch, child)) {
-            try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+        const out = try t.excluded(io, watch, child);
+        if (!out) {
+            if (remade) {
+                try batch.push(t.gpa, io, watch, child, .removed, .directory);
+                try batch.push(t.gpa, io, watch, child, .created, .directory);
+            } else {
+                try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+            }
         }
         if (pruned_here) continue;
 
         if (change.file_kind == .file) {
             if (!t.track_entries) continue;
+            // A file saved by renaming another over it is another file,
+            // whether or not the old one's node has gone yet.
+            const other = change.replaced or !t.hasNode(watch, child);
             switch (change.kind) {
-                .created => {
+                .created, .modified, .attributes => {
+                    if (change.kind != .created and (out or !other)) continue;
                     const meta = next.entries.get(change.name) orelse continue;
                     const owned = try t.gpa.dupe(u8, child);
                     errdefer t.gpa.free(owned);
@@ -756,6 +784,11 @@ pub fn rescanDirectory(
             continue;
         }
         if (!recursive or change.file_kind != .directory) continue;
+        if (remade) {
+            t.removeSubtree(io, watch, child);
+            try t.adopt(io, watch, id, child, batch, added);
+            continue;
+        }
         switch (change.kind) {
             .created => try t.adopt(io, watch, id, child, batch, added),
             .removed => t.removeSubtree(io, watch, child),
@@ -1233,6 +1266,70 @@ test "a name that comes back as another kind replaces its node" {
 }
 
 // F03: two kernel names on a known case-sensitive root are distinct.
+test "a name that leads to another object of the same kind takes a node of its own" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/old", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "one" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const sub = try std.Io.Dir.path.join(gpa, &.{ root, "sub" });
+    defer gpa.free(sub);
+    const inner = try std.Io.Dir.path.join(gpa, &.{ sub, "inner" });
+    defer gpa.free(inner);
+    const file = try std.Io.Dir.path.join(gpa, &.{ root, "file" });
+    defer gpa.free(file);
+
+    var tree: Tree = .init(gpa, 4096, true);
+    defer tree.deinit(io);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    var added: std.ArrayList(NodeId) = .empty;
+    defer added.deinit(gpa);
+    const id: WatchId = .fromRaw(0);
+    try tree.addWatch(io, id, root, .{ .recursive = true }, &added, &batch);
+    const top = added.items[0];
+    const old_sub = tree.index.get(.{ .watch = id, .path = sub }).?;
+    const old_file = tree.index.get(.{ .watch = id, .path = file }).?;
+
+    // Both remade between two scans, the directory with something in it.
+    try tmp.dir.deleteTree(io, "sub");
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/inner", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "next", .data = "one and two" });
+    try tmp.dir.rename("next", tmp.dir, "file", io);
+    added.clearRetainingCapacity();
+    try tree.rescanDirectory(io, top, &batch, &added);
+
+    try testing.expect(tree.nodes.get(old_sub) == null);
+    try testing.expect(tree.nodes.get(old_file) == null);
+    try testing.expect(tree.hasNode(id, sub));
+    try testing.expect(tree.hasNode(id, inner));
+    try testing.expect(tree.hasNode(id, file));
+    var kinds: [3]?lookout.Kind = @splat(null);
+    for (batch.events.items) |event| {
+        for ([_][]const u8{ sub, inner, file }, 0..) |path, i| {
+            if (std.mem.eql(u8, event.path, path)) kinds[i] = event.kind;
+        }
+    }
+    // Gone and made again inside one window is `removed`.
+    try expect.equal(@as(?lookout.Kind, .removed), kinds[0]);
+    try expect.equal(@as(?lookout.Kind, .created), kinds[1]);
+    try expect.equal(@as(?lookout.Kind, .modified), kinds[2]);
+
+    // Once: the next scan compares with the objects there now.
+    batch.reset(gpa);
+    added.clearRetainingCapacity();
+    try tree.rescanDirectory(io, top, &batch, &added);
+    try expect.equal(@as(usize, 0), batch.events.items.len);
+    try expect.equal(@as(usize, 0), added.items.len);
+}
+
 test "filesystem identity preserves case-distinct kernel names" {
     const context: KeyContext = .{};
     const a: Key = .{ .watch = .fromRaw(1), .path = "/w/A" };

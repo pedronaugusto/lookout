@@ -47,6 +47,17 @@ pub const Meta = struct {
     /// Content remembered for a racy entry, or null if it cannot be read
     /// within the cap. A null hash never proves a racy entry unchanged.
     content_hash: ?u64 = null,
+    /// Which object the name led to, or null where nobody read it: a saved
+    /// baseline keeps none.
+    inode: ?Io.File.INode = null,
+
+    /// Whether the name leads to another object of the same kind than it
+    /// did. Unknown on either side is no.
+    pub fn replacedBy(old: Meta, next: Meta) bool {
+        const was = old.inode orelse return false;
+        const now = next.inode orelse return false;
+        return was != now;
+    }
 
     /// Compares content before trusting unchanged timestamps, including
     /// the last scan before a racy entry becomes old enough to trust.
@@ -99,6 +110,7 @@ pub fn capture(io: Io, dir: Io.Dir, path: []const u8, stat: Io.File.Stat, taken:
         .file_kind = stat.kind,
         .racy = racy,
         .content_hash = if (racy or was_racy) try hashContent(io, dir, path, stat) else null,
+        .inode = stat.inode,
     };
 }
 
@@ -140,6 +152,10 @@ pub const Change = struct {
     /// What the entry is now, or was before it was removed. Lets a
     /// recursive watch notice a new subdirectory.
     file_kind: Io.File.Kind,
+    /// The entry is another object than the one remembered, of the same
+    /// kind: what was held for the old one says nothing about it. Only a
+    /// `modified` or an `attributes` carries it.
+    replaced: bool = false,
 };
 
 /// Errors a scan can return.
@@ -190,10 +206,16 @@ pub fn prepare(s: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max_entr
 }
 
 /// Publishes a prepared listing without allocation. A truncated listing
-/// reports only what it read and keeps the last complete baseline.
+/// reports only what it read and keeps the last complete baseline, but for
+/// the names that lead to another object now: the caller has let go of the
+/// old one, once.
 pub fn accept(s: *Snapshot, gpa: Allocator, next: *Snapshot) void {
     if (next.truncated and s.entries.count() != 0) {
         s.truncated = true;
+        for (next.entries.keys(), next.entries.values()) |name, meta| {
+            const old = s.entries.getPtr(name) orelse continue;
+            if (old.file_kind == meta.file_kind and old.replacedBy(meta)) old.* = meta;
+        }
         next.deinit(gpa);
         return;
     }
@@ -251,6 +273,12 @@ fn readListing(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max
 
 /// Appends the differences without changing either listing. On error,
 /// nothing is appended and the caller can retry against the same pair.
+///
+/// A directory that is another one now is a difference of its own: its
+/// times need not say so, and what is below it is not what was. A file's
+/// size, times or contents say it, so for one the inode alone does not:
+/// some network and user-space file systems give an untouched file a new
+/// number when they forget it.
 pub fn compare(s: *const Snapshot, gpa: Allocator, before: *const Snapshot, changes: *std.ArrayList(Change)) Allocator.Error!void {
     const start = changes.items.len;
     errdefer {
@@ -263,13 +291,18 @@ pub fn compare(s: *const Snapshot, gpa: Allocator, before: *const Snapshot, chan
             try append(gpa, changes, name, .created, meta.file_kind);
             continue;
         };
+        const replaced = old.replacedBy(meta);
         if (old.file_kind != meta.file_kind) {
             try append(gpa, changes, name, .created, meta.file_kind);
-        } else if (old.size != meta.size or !old.mtime.eql(meta.mtime) or old.contentChanged(meta)) {
+            continue;
+        } else if (old.size != meta.size or !old.mtime.eql(meta.mtime) or old.contentChanged(meta) or
+            (replaced and meta.file_kind == .directory))
+        {
             try append(gpa, changes, name, .modified, meta.file_kind);
         } else if (!old.ctime.eql(meta.ctime)) {
             try append(gpa, changes, name, .attributes, meta.file_kind);
-        }
+        } else continue;
+        changes.items[changes.items.len - 1].replaced = replaced;
     }
     if (s.truncated) return;
     for (before.entries.keys(), before.entries.values()) |name, meta| {
