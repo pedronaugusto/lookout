@@ -1185,7 +1185,8 @@ pub const Watcher = struct {
     /// On return, every collected event not yet returned by `poll`,
     /// including an event held for debouncing or settling, is reconciled
     /// with the new filter: an excluded path is dropped, and a rename
-    /// from an excluded path into an included one becomes a creation.
+    /// from an excluded path into an included one becomes a creation, as
+    /// one from an included path into an excluded one becomes a removal.
     /// Events already returned by `poll` stay valid and are not replayed.
     /// Queued backend records are tested against the new filter when read;
     /// changes completed after return use it too, subject to the backend's
@@ -1468,6 +1469,9 @@ pub const Watcher = struct {
             w.batch.dropped.swapRemoveAt(0);
         }
         try w.rereadIgnoreFiles(io);
+        // What a refilter made of a rename is this delivery's too: a wait
+        // with no deadline would keep it until something else happened.
+        try w.batch.flush(w.gpa, io);
         w.uncollected = false;
     }
 

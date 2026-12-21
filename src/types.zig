@@ -218,7 +218,9 @@ pub const WatchId = aegis.id.Id(struct {}, u32);
 /// observed, in this order: `attributes` < `modified` < `closed` <
 /// `created` < `renamed` < `removed` < `overflow` < `unwatched`. A path
 /// created and then written inside one window reports `created`; a path
-/// written and then deleted reports `removed`.
+/// written and then deleted reports `removed`. When the window
+/// reports a renamed path as anything but that rename, the name it came
+/// from is reported `removed`, unless something is there again.
 /// With `Watcher.Options.debounce`, ordinary changes report the kind seen last.
 /// `overflow` and `unwatched` bypass holding in every mode and keep the
 /// precedence above: neither can be replaced by an ordinary change, and
