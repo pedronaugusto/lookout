@@ -252,3 +252,42 @@ test "a refilter to ignore files whose filter is refused, or runs out of memory,
     }
     try testing.expect(fail_index > 0);
 }
+
+test "an overflow reads the ignore files again, so a change to one that was lost with the rest is in force" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "build");
+    try tmp.dir.createDirPath(io, "kept");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    // Every backend says a loss through the batch; the polling one is
+    // where a test can say which change was lost.
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+    try wait.drain(&watcher, io);
+    try expectWrite(&watcher, io, tmp.dir, root, "read", "build/a.txt", false);
+    try expectWrite(&watcher, io, tmp.dir, root, "read", "kept/a.txt", true);
+
+    // The change to the file is seen by the scan and thrown away, with the
+    // mark it left, which is what an overflowing queue does to it.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "kept/\n" });
+    try watcher.impl.poll.scan(io, &watcher.batch);
+    watcher.batch.discard(gpa, id);
+    watcher.table.get(id).?.ignore.?.state.changed = false;
+    try expectWrite(&watcher, io, tmp.dir, root, "changed unseen", "build/b.txt", false);
+
+    // The notice alone puts the new rules in force, both ways.
+    try watcher.batch.deferChange(gpa, io, id, root, .overflow, null, .directory);
+    const events = try watcher.poll(io, ms(0));
+    try testing.expect(events.len != 0);
+    try expect.equal(lookout.Kind.overflow, events[0].kind);
+    try expectWrite(&watcher, io, tmp.dir, root, "changed, and the loss told", "build/c.txt", true);
+    try expectWrite(&watcher, io, tmp.dir, root, "changed, and the loss told", "kept/c.txt", false);
+    // Answered once: the files are not read again until there is news.
+    try testing.expect(!watcher.batch.changes_lost);
+}

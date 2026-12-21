@@ -1466,12 +1466,16 @@ pub const Watcher = struct {
 
     /// Refilters each watch an event said one of its ignore files changed
     /// in, against what the files say now: every reading is dropped, and
-    /// the refilter reads them again.
+    /// the refilter reads them again. A watch that lost changes is one of
+    /// them: the change to an ignore file may be what was lost, and the
+    /// caller's rescan is of the tree as the files now have it.
     fn rereadIgnoreFiles(w: *Watcher, io: Io) PollError!void {
+        const lost = w.batch.changes_lost;
         var i: usize = 0;
         while (i < w.table.count()) : (i += 1) {
             const held = &w.table.values()[i];
             const ignore = if (held.ignore) |*taken| taken else continue;
+            if (lost and w.batch.overflowed(w.table.keys()[i])) ignore.state.changed = true;
             if (!ignore.state.changed) continue;
             ignore.state.reset(io);
             w.refilterWith(io, w.table.keys()[i], ignore.spec.spec()) catch |err| switch (err) {
@@ -1489,6 +1493,9 @@ pub const Watcher = struct {
                 else => |e| return e,
             };
         }
+        // The notices of this look are answered, the one a refused
+        // refilter left above included: another try waits for a change.
+        w.batch.changes_lost = false;
     }
 
     /// Makes a `poll` blocked on this watcher come back, from another

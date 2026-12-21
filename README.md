@@ -73,8 +73,8 @@ with no separator matching a name at any depth. A pattern git refuses is
 `InvalidPattern`. Each path is matched against all of a watch's patterns in one
 pass over it, compared as the file system compares names. A filter can also read the
 ignore files under the watch (`ignore_files`, `.gitignore` by default) as git reads them,
-negation, directory-only lines and precedence included; an event naming one refilters the
-watch, and one that cannot be read is listed by `unreadIgnoreFiles`. Excluded directories are
+negation, directory-only lines and precedence included; an event naming one, or an
+`overflow`, refilters the watch, and one that cannot be read is listed by `unreadIgnoreFiles`. Excluded directories are
 pruned where the backend supports it; other backends discard their events.
 
 Every change within a watch's scope and filters made after `add` returns is reported, subject to coalescing.

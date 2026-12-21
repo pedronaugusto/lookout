@@ -93,6 +93,12 @@ notes: std.ArrayList(Note) = .empty,
 /// one by one, or a watch lost changes: which names changed is not
 /// known, and the watcher looks at every link again.
 notes_lost: bool = false,
+/// Some watch lost changes (`Kind.overflow`) and the watcher has not yet
+/// answered for its ignore files: what was lost may be a change to one.
+/// Set by every overflow, one that merged into a notice already there
+/// included, and cleared by the watcher once each reading is dropped. The
+/// watches are the ones `overflowed` names.
+changes_lost: bool = false,
 /// Counts every push, whether it produced an event or was held back.
 ///
 /// A backend waits until the batch has changed, not until it has grown:
@@ -332,6 +338,7 @@ pub fn pushDetail(
     aegis.assert.invariant(from == null or kind == .renamed, "from == null or kind == .renamed");
     if (b.aliases.get(id)) |alias| return b.pushAliased(gpa, io, alias, subject, kind, from, target);
     if (b.noting.contains(id)) b.note(gpa, id, subject, kind, from);
+    if (kind == .overflow) b.changes_lost = true;
     const source = if (kind == .renamed and from != null and !path_cmp.eql(subject, from.?)) from else null;
     const replaced_hold: usize = if (source) |path| @intFromBool(b.held.contains(.{ .id = id, .path = path })) else 0;
     try b.pushAtPath(gpa, io, id, subject, kind, from, target, replaced_hold);
@@ -478,6 +485,14 @@ fn sizeOf(io: Io, subject: []const u8) ?u64 {
 pub fn discard(b: *Batch, gpa: Allocator, id: WatchId) void {
     b.discardFuture(gpa, id);
     b.discardEvents(gpa, id);
+}
+
+/// Whether this window tells the caller that `id` lost changes.
+pub fn overflowed(b: *const Batch, id: WatchId) bool {
+    for (b.events.items) |event| {
+        if (event.id == id and event.kind == .overflow) return true;
+    }
+    return false;
 }
 
 /// Whether what is collected for `id` says its registration on `subject`

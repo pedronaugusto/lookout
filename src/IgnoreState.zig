@@ -10,8 +10,8 @@
 //! read that runs out of memory, or is canceled, fails the question, and
 //! the operation that asked it fails with it.
 //!
-//! An event naming an ignore file under the watch marks it `changed`; the
-//! watcher then drops every reading (`reset`) and refilters the watch, so
+//! An event naming an ignore file under the watch marks it `changed`, and
+//! so does an overflow, which may have swallowed one; the watcher then drops every reading (`reset`) and refilters the watch, so
 //! the next question reads the files afresh.
 //!
 //! One thread asks at a time: the watcher's.
@@ -28,7 +28,8 @@ const State = @This();
 gpa: Allocator,
 /// One reading per root asked about: the watch's own, or a followed link's.
 readings: std.ArrayList(Reading) = .empty,
-/// An event named an ignore file under the watch since the last `reset`.
+/// An event named an ignore file under the watch, or the watch lost
+/// changes, since the last `reset`.
 changed: bool = false,
 /// Absolute paths of the ignore files read as absent because they could not
 /// be read, oldest first. Owned.
