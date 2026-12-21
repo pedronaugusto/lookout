@@ -6,7 +6,8 @@
 //! one backend, or one shared rule, was wrong.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const wait = @import("timeout.zig");
 const builtin = @import("builtin");
 
@@ -778,6 +779,87 @@ test "a root that cannot be read any more ends its own watch, said once, and hol
         try tmp.dir.writeFile(io, .{ .sub_path = "shut/again", .data = "x" });
         try wait.seen(&watcher, try told(&watcher, io, again, .created));
     }
+}
+
+test "a root refused for the moment keeps its watch, said once, and what changed is reported after" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Its listing on both, and on `poll` the look at its name too.
+    for ([_]lookout.Backend{ .poll, .poll, .kqueue }, [_]bool{ true, false, false }) |backend, by_name| {
+        if (!lookout.supported(backend)) continue;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "kept");
+        const root = try tmp.dir.realPathFileAlloc(io, "kept", gpa);
+        defer gpa.free(root);
+        const made = try std.Io.Dir.path.join(gpa, &.{ root, "made" });
+        defer gpa.free(made);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{});
+        try wait.drain(&watcher, io);
+
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = if (by_name) .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = root } } else .{ .call = .dirRead, .n = 1 } },
+            .fault = .{ .fail = error.SystemResources },
+            .times = 0,
+        }} });
+        defer fio.deinit();
+        try tmp.dir.writeFile(io, .{ .sub_path = "kept/made", .data = "x" });
+        var overflows: usize = 0;
+        {
+            var pace: wait.Pace = try .start(&watcher);
+            defer pace.end();
+            while (try pace.past(overflows != 0)) {
+                wait.hurry(&watcher);
+                for (try pace.poll(fio.io(), ms(20))) |event| {
+                    try expect.equal(id, event.id);
+                    try expect.equal(Kind.overflow, event.kind);
+                    try std.testing.expectEqualStrings(root, event.path);
+                    overflows += 1;
+                }
+            }
+        }
+        try expect.equal(@as(usize, 1), overflows);
+
+        wait.hurry(&watcher);
+        try wait.seen(&watcher, try told(&watcher, io, made, .created));
+        switch (watcher.impl) {
+            inline .poll, .kqueue => |*impl| try expect.equal(@as(usize, 0), impl.tree.postponed.count()),
+            else => unreachable, // unreachable: the two the test names
+        }
+    }
+}
+
+test "a refused look is made again by a poll that nothing else ends" {
+    // No timeout and no event: only the watcher's own deadline.
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    if (!lookout.supported(.kqueue)) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const made = try std.Io.Dir.path.join(gpa, &.{ root, "made" });
+    defer gpa.free(made);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .kqueue });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, root, .{});
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirRead, .n = 1 } },
+        .fault = .{ .fail = error.SystemResources },
+        .times = 0,
+    }} });
+    defer fio.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "x" });
+    const lost = try watcher.poll(fio.io(), .none);
+    try expect.equal(@as(usize, 1), lost.len);
+    try expect.equal(Kind.overflow, lost[0].kind);
+    const found = try watcher.poll(io, .none);
+    try expect.equal(@as(usize, 1), found.len);
+    try expect.equal(Kind.created, found[0].kind);
+    try std.testing.expectEqualStrings(made, found[0].path);
 }
 
 test "a polled watch that ends does not keep the native backend from being looked at" {

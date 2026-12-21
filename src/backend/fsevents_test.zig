@@ -132,23 +132,39 @@ test "what FSEvents names and lookout cannot look into is told of its watch, and
     }
 
     // A mount the stream does not see past, where no stream that would can
-    // be made: the watch goes on and the mount is a hole in it.
+    // be made: the watch goes on, and the mount is a hole in it when that is
+    // for good.
     if (!stream.persistent) return;
-    const starting = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
-        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = root } } },
-        .fault = .{ .fail = error.SystemResources },
-        .times = 0,
-    }} });
-    defer starting.deinit();
-    try synthesize(gpa, stream, &.{.{ .path = mount, .flags = flag.mount | flag.item_is_dir }});
-    try access.drain(f, starting.io(), &watcher.batch);
+    for ([_]anyerror{ error.AccessDenied, error.SystemResources }) |failure| {
+        const starting = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = root } } },
+            .fault = .{ .fail = failure },
+            .times = 0,
+        }} });
+        defer starting.deinit();
+        const passes = failure == error.SystemResources;
+        try synthesize(gpa, stream, &.{.{ .path = mount, .flags = flag.mount | flag.item_is_dir }});
+        try access.drain(f, starting.io(), &watcher.batch);
+        try expectTold(&watcher, id, .overflow, root);
+        if (passes) {
+            try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        } else try expectTold(&watcher, id, .unwatched, mount);
+        try expect.equal(passes, f.owes());
+        // Nothing of the delivery is left to be read again, and what is
+        // refused again has been told.
+        watcher.batch.reset(gpa);
+        try access.drain(f, starting.io(), &watcher.batch);
+        try f.retry(starting.io(), &watcher.batch);
+        try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+        try testing.expect(f.streams.get(id).? == stream);
+    }
+    // Asked again, the stream that sees past it takes over, and what it did
+    // not see until then is told.
+    try f.retry(io, &watcher.batch);
+    try testing.expect(!f.streams.get(id).?.persistent);
+    try testing.expect(!f.owes());
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
     try expectTold(&watcher, id, .overflow, root);
-    try expectTold(&watcher, id, .unwatched, mount);
-    try testing.expect(f.streams.get(id).? == stream);
-    // Nothing of the delivery is left to be read again.
-    watcher.batch.reset(gpa);
-    try access.drain(f, starting.io(), &watcher.batch);
-    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
 }
 
 /// Fails unless the watcher's batch holds a `kind` at `path` for `id`.

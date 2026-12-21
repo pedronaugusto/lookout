@@ -993,7 +993,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
 
 const shakedown = @import("shakedown");
 
-test "a path that cannot be looked at is lost to its own watch, said once, and a cancel loses none" {
+test "a path refused for good is lost to its own watch and one refused for the moment is kept, each said once, and a cancel loses none" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1035,6 +1035,31 @@ test "a path that cannot be looked at is lost to its own watch, said once, and a
             try expect.equal(@as(usize, 0), batch.events.items.len);
             continue;
         }
+        if (failure == error.SystemResources) {
+            // Asked again and again while it lasts, and told once.
+            for (0..2) |_| {
+                try tree.rescanDirectory(failing, directory_id, &batch, &added);
+                try tree.rescanFile(failing, file_id, &batch);
+            }
+            try expect.equal(@as(usize, 2), tree.nodes.count());
+            try expect.equal(@as(usize, 2), tree.postponed.count());
+            try expect.equal(@as(usize, 2), batch.events.items.len);
+            for (batch.events.items, [_][]const u8{ root, file }, 0..) |event, path, watch| {
+                try expect.equal(WatchId.fromRaw(@intCast(watch)), event.id);
+                try expect.equal(lookout.Kind.overflow, event.kind);
+                try testing.expectEqualStrings(path, event.path);
+            }
+            // What changed meanwhile is found once it can be looked for.
+            batch.reset(gpa);
+            try tmp.dir.writeFile(io, .{ .sub_path = "meanwhile", .data = "one" });
+            defer tmp.dir.deleteFile(io, "meanwhile") catch {};
+            try tree.rescanDirectory(io, directory_id, &batch, &added);
+            try tree.rescanFile(io, file_id, &batch);
+            try expect.equal(@as(usize, 0), tree.postponed.count());
+            try expect.equal(@as(usize, 1), batch.events.items.len);
+            try expect.equal(lookout.Kind.created, batch.events.items[0].kind);
+            continue;
+        }
         try tree.rescanDirectory(failing, directory_id, &batch, &added);
         // The other watch's node on what was inside stands.
         try expect.equal(@as(usize, 1), tree.nodes.count());
@@ -1052,6 +1077,52 @@ test "a path that cannot be looked at is lost to its own watch, said once, and a
         try tree.rescanFile(io, file_id, &batch);
         try expect.equal(@as(usize, 0), batch.events.items.len);
     }
+}
+
+test "a new directory refused for the moment is found new once it can be opened" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var tree: Tree = .init(gpa, 4096, false);
+    defer tree.deinit(io);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    var added: std.ArrayList(NodeId) = .empty;
+    defer added.deinit(gpa);
+    try tree.addWatch(io, .fromRaw(0), root, .{ .recursive = true }, &added, &batch);
+    const root_id = added.items[0];
+    try tmp.dir.createDirPath(io, "outer/inner");
+
+    // The directory itself, then one in it.
+    for ([_][]const u8{ "outer", "inner" }, [_]usize{ 0, 1 }, [_]usize{ 1, 2 }) |name, reported, nodes| {
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = name } } },
+            .fault = .{ .fail = error.ProcessFdQuotaExceeded },
+            .times = 0,
+        }} });
+        defer fio.deinit();
+        batch.reset(gpa);
+        try tree.rescanDirectory(fio.io(), root_id, &batch, &added);
+        var created: usize = 0;
+        for (batch.events.items) |event| {
+            if (event.kind == .created) created += 1 else try expect.equal(lookout.Kind.overflow, event.kind);
+        }
+        try testing.expect(created >= reported);
+        try expect.equal(nodes, tree.nodes.count());
+        try expect.equal(@as(usize, 1), tree.postponed.count());
+    }
+    batch.reset(gpa);
+    const outer = tree.postponed.keys()[0];
+    try tree.rescanDirectory(io, outer, &batch, &added);
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(lookout.Kind.created, batch.events.items[0].kind);
+    try testing.expect(std.mem.endsWith(u8, batch.events.items[0].path, "inner"));
+    try expect.equal(@as(usize, 3), tree.nodes.count());
+    try expect.equal(@as(usize, 0), tree.postponed.count());
 }
 
 test "a failed tree registration releases every snapshot and path" {

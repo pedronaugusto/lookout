@@ -344,4 +344,15 @@ test "a tree the ignore files now admit and the system refuses is an overflow, a
     try expect.equal(@as(usize, 1), overflows);
     // What the watch had goes on.
     try expectWrite(&watcher, io, tmp.dir, root, "refused", "kept/a.txt", true);
+
+    // Asked again without another change to the files, the tree is watched,
+    // and what it missed until then is told.
+    wait.hurry(&watcher);
+    var again = false;
+    for (try watcher.poll(io, ms(0))) |event| {
+        if (event.kind == .overflow) again = true;
+    }
+    try testing.expect(again);
+    try testing.expect(!watcher.table.get(id).?.ignore.?.owed);
+    try expectWrite(&watcher, io, tmp.dir, root, "admitted", "build/a.txt", true);
 }

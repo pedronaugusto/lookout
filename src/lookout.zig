@@ -2292,6 +2292,57 @@ test "a pending path that appears and cannot be watched says so" {
     try expect.equal(@as(usize, 0), (try watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } })).len);
 }
 
+test "a pending path refused for the moment goes on being waited for, said once" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const wait = @import("testing/timeout.zig");
+    const shakedown = @import("shakedown");
+    // The path when it is opened, when it is looked for, and the folder on
+    // the way to it.
+    const Case = struct { call: shakedown.IoCall, suffix: []const u8, made: []const u8 };
+    for ([_]Case{
+        .{ .call = .dirOpenDir, .suffix = "later", .made = "way/later" },
+        .{ .call = .dirStatFile, .suffix = "later", .made = "way/later" },
+        .{ .call = .dirOpenDir, .suffix = "way", .made = "way" },
+    }) |case| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const target = try std.Io.Dir.path.join(gpa, &.{ root, "way", "later" });
+        defer gpa.free(target);
+        var watcher = try Watcher.init(gpa, std.testing.io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(1) });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, target, .{ .pending = true });
+
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = case.call, .n = 1, .path = .{ .suffix = case.suffix } } },
+            .fault = .{ .fail = error.SystemResources },
+            .times = 0,
+        }} });
+        defer fio.deinit();
+        try tmp.dir.createDirPath(io, case.made);
+        const events = try watcher.poll(fio.io(), wait.ms(0));
+        try expect.equal(@as(usize, 1), events.len);
+        try expect.equal(Kind.overflow, events[0].kind);
+        try expect.equal(id, events[0].id);
+        try testing.expectEqualStrings(target, events[0].path);
+        wait.hurry(&watcher);
+        try expect.equal(@as(usize, 0), (try watcher.poll(fio.io(), wait.ms(0))).len);
+        try expect.equal(@as(usize, 1), watcher.pending.items.len);
+
+        try tmp.dir.createDirPath(io, "way/later");
+        wait.hurry(&watcher);
+        const found = try watcher.poll(io, wait.ms(0));
+        try expect.equal(@as(usize, 1), found.len);
+        try expect.equal(Kind.created, found[0].kind);
+        try testing.expectEqualStrings(target, found[0].path);
+        try expect.equal(@as(usize, 0), watcher.pending.items.len);
+        try testing.expect(!watcher.owes());
+    }
+}
+
 test "auto chooses polling per network or FUSE watch and explicit backends retain their choice" {
     const testing = std.testing;
     const gpa = testing.allocator;

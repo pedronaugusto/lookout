@@ -1,6 +1,7 @@
 //! Watcher integration scenarios for windows.
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const wait = @import("../testing/timeout.zig");
 const windows = std.os.windows;
 const lookout = @import("../lookout.zig");
@@ -67,6 +68,65 @@ test "a read that completes with nothing is an overflow, and the watch reads on"
         }
     }
     try wait.seen(&watcher, found);
+}
+
+test "a watch refused its name or its next read for the moment is kept, said once, and asked again" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{});
+    try wait.drain(&watcher, io);
+    const w = &watcher.impl.windows;
+
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = root } } },
+        .fault = .{ .fail = error.SystemResources },
+        .times = 0,
+    }} });
+    defer fio.deinit();
+    var overflows: usize = 0;
+    for ([_][]const u8{ "one.txt", "two.txt" }) |name| {
+        const made = try std.Io.Dir.path.join(gpa, &.{ root, name });
+        defer gpa.free(made);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        var found = false;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(found)) {
+            for (try pace.poll(fio.io(), ms(200))) |event| {
+                try testing.expect(event.kind != .unwatched and event.kind != .removed);
+                if (event.kind == .overflow) overflows += 1;
+                if (event.kind == .created and std.mem.eql(u8, event.path, made)) found = true;
+            }
+        }
+        try wait.seen(&watcher, found);
+    }
+    try expect.equal(@as(usize, 1), overflows);
+    try testing.expect(w.owes());
+    wait.hurry(&watcher);
+    _ = try watcher.poll(io, ms(0));
+    try testing.expect(!w.owes());
+    try wait.drain(&watcher, io);
+
+    // A next read that was refused: the completion before it stays as it
+    // was left, and is not taken before it is asked again.
+    try w.overflowForTest(io, id);
+    const watch = w.watches.get(id).?;
+    watch.reported = true;
+    watch.unarmed = true;
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+    try testing.expect(watch.unarmed and watch.completion != null);
+    wait.hurry(&watcher);
+    _ = try watcher.poll(io, ms(0));
+    try testing.expect(!w.owes());
+    try testing.expect(watch.request.outstanding or watch.completion != null);
 }
 
 test "a lost read reads the entry counts again, so the budget holds after it" {

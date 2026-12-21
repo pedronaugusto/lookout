@@ -653,12 +653,12 @@ test "a queue overflow that lost the root's own move ends the watch and says so"
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
 
-/// Fails every listing of a directory whose path ends in `name`, as a
-/// system that will not have it listed goes on doing.
-fn refusing(name: []const u8) !*shakedown.FaultIo {
+/// Fails every listing of a directory whose path ends in `name` with `err`,
+/// as a system that will not have it listed goes on doing.
+fn refusing(name: []const u8, err: anyerror) !*shakedown.FaultIo {
     return shakedown.FaultIo.init(std.testing.allocator, std.testing.io, .{ .plan = &.{.{
         .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = name } } },
-        .fault = .{ .fail = error.SystemResources },
+        .fault = .{ .fail = err },
         .times = 0,
     }} });
 }
@@ -687,7 +687,7 @@ test "a queue overflow that cannot list one watch's root ends that watch, and th
     const other = try watcher.add(io, kept, .{ .recursive = true });
     try wait.drain(&watcher, io);
 
-    const fio = try refusing("refused");
+    const fio = try refusing("refused", error.AccessDenied);
     defer fio.deinit();
     try loseQueue(&watcher, fio.io());
     try expectBatch(&watcher, &.{
@@ -726,7 +726,7 @@ test "a queue overflow that cannot list a directory below a root leaves a hole t
 
     // One made that nobody is told of: the walk goes on to find it.
     try tmp.dir.createDirPath(io, "kept/made");
-    const fio = try refusing("refused");
+    const fio = try refusing("refused", error.AccessDenied);
     defer fio.deinit();
     try loseQueue(&watcher, fio.io());
     try expectBatch(&watcher, &.{.{ .id = id, .kind = .overflow, .path = root }});
@@ -763,7 +763,7 @@ test "a new directory that cannot be listed is a hole, and the records behind it
 
     try tmp.dir.createDir(io, "refused", .default_dir);
     try tmp.dir.createDir(io, "later", .default_dir);
-    const fio = try refusing("refused");
+    const fio = try refusing("refused", error.AccessDenied);
     defer fio.deinit();
     // Both records are on the queue: read as one, and through the refusal.
     const n = &watcher.impl.inotify;
@@ -778,6 +778,53 @@ test "a new directory that cannot be listed is a hole, and the records behind it
     try expect.equal(@as(usize, 2), watcher.stats().registrations);
     var holes = [_]Wanted{.{ .id = id, .kind = .unwatched, .path = refused }};
     try expectOnly(&watcher, &holes, &.{});
+}
+
+test "a directory refused for the moment keeps its watch, said once, and is walked again" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // At the watch's root, and below it.
+    for ([_][]const u8{ ".", "refused" }) |at| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "refused/sub");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const refused = if (std.mem.eql(u8, at, ".")) root else "refused";
+        const inside = try below(root, "refused/sub/made/inside");
+        defer gpa.free(inside);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{ .recursive = true });
+        try wait.drain(&watcher, io);
+
+        // One made that nobody is told of.
+        try tmp.dir.createDirPath(io, "refused/sub/made");
+        const fio = try refusing(refused, error.ProcessFdQuotaExceeded);
+        defer fio.deinit();
+        try loseQueue(&watcher, fio.io());
+        try expectBatch(&watcher, &.{.{ .id = id, .kind = .overflow, .path = root }});
+        try testing.expect(watcher.impl.inotify.owes());
+        try expect.equal(@as(usize, 1), (try watcher.poll(fio.io(), ms(0))).len);
+
+        // Asked again and refused again, there is no more to say.
+        wait.hurry(&watcher);
+        try expect.equal(@as(usize, 0), (try watcher.poll(fio.io(), ms(0))).len);
+        try testing.expect(watcher.impl.inotify.owes());
+
+        // Whole again: what was missed until now is told as missed.
+        wait.hurry(&watcher);
+        const events = try watcher.poll(io, ms(0));
+        try expect.equal(@as(usize, 1), events.len);
+        try expect.equal(lookout.Kind.overflow, events[0].kind);
+        try testing.expect(!watcher.impl.inotify.owes());
+        try expect.equal(@as(usize, 4), watcher.stats().registrations);
+        try tmp.dir.createDir(io, "refused/sub/made/inside", .default_dir);
+        var created = [_]Wanted{.{ .id = id, .kind = .created, .path = inside }};
+        try expectOnly(&watcher, &created, &.{});
+    }
 }
 
 test "a watch whose file system is unmounted says so" {

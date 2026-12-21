@@ -15,7 +15,8 @@ const path_cmp = @import("path.zig");
 const Kind = lookout.Kind;
 const Watcher = lookout.Watcher;
 const testing = std.testing;
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const gpa = testing.allocator;
 const io = testing.io;
 
@@ -416,6 +417,48 @@ test "a link past the most a watch follows is reported unwatched" {
         const expected: []const u8 = if (first_is_hole) "watched/second/seen.txt" else "watched/first/seen.txt";
         try f.write(written);
         try f.waitFor(expected, .created, &.{});
+    }
+}
+
+test "a link that cannot be asked where it leads for the moment fails no poll, and is followed after" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(io, "outside/target");
+        const id = try f.watch(.{});
+        const root = try f.path("watched");
+        defer gpa.free(root);
+
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirRealPathFile, .n = 1, .path = .{ .suffix = "link" } } },
+            .fault = .{ .fail = error.SystemResources },
+            .times = 0,
+        }} });
+        defer fio.deinit();
+        try f.link("outside/target", "watched/link");
+        var overflows: usize = 0;
+        {
+            var pace: wait.Pace = try .start(&f.watcher);
+            defer pace.end();
+            while (try pace.past(overflows != 0)) {
+                wait.hurry(&f.watcher);
+                for (try pace.poll(fio.io(), ms(20))) |event| {
+                    try testing.expect(event.kind != .unwatched);
+                    if (event.kind != .overflow) continue;
+                    try expect.equal(id, event.id);
+                    try testing.expectEqualStrings(root, event.path);
+                    overflows += 1;
+                }
+            }
+        }
+        try expect.equal(@as(usize, 1), overflows);
+        try testing.expect(f.watcher.following.items[0].owed);
+
+        wait.hurry(&f.watcher);
+        try f.waitFor("watched", .overflow, &.{});
+        try testing.expect(!f.watcher.following.items[0].owed);
+        try f.write("outside/target/seen.txt");
+        try f.waitFor("watched/link/seen.txt", .created, &.{});
     }
 }
 

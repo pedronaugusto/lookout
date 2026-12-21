@@ -428,6 +428,12 @@ pub fn add(w: *lookout.Watcher, io: Io, path: []const u8, options: lookout.Watch
     };
 }
 
+/// Makes what the system refused `w` in passing due now, and not when its
+/// time comes: the next `poll` asks again.
+pub fn hurry(w: *lookout.Watcher) void {
+    w.again = ms(0);
+}
+
 fn refused() Missed {
     std.debug.print("the system's FSEvents refused a new stream (fseventsd unavailable, restarting or at its client limit): a control watcher's own stream would not start\n", .{});
     return error.FsEventsRefused;
