@@ -244,14 +244,24 @@ test "a refilter to ignore files whose filter is refused, or runs out of memory,
     while (true) : (fail_index += 1) {
         var failing: testing.FailingAllocator = .init(gpa, .{});
         {
-            var watcher: Watcher = try .init(failing.allocator(), io, .{ .backend = .poll });
+            var watcher: Watcher = try .init(failing.allocator(), io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
             defer watcher.deinit(io);
             const id = try watcher.add(io, root, .{ .recursive = true });
             failing.fail_index = failing.alloc_index + fail_index;
             const answer = watcher.refilter(io, id, .{ .ignore = &.{"*.tmp"}, .ignore_files = .{} });
             failing.fail_index = std.math.maxInt(usize);
-            if (answer) |_| {} else |err| try expect.equal(error.OutOfMemory, err);
-            _ = try watcher.poll(io, ms(0));
+            if (answer) |_| {
+                _ = try watcher.poll(io, ms(0));
+            } else |err| {
+                try expect.equal(error.OutOfMemory, err);
+                // Nor does a loss told later, which has the ignore files
+                // read again, put the refused filter in force.
+                try watcher.batch.deferChange(failing.allocator(), io, id, root, .overflow, null, .directory);
+                _ = try watcher.poll(io, ms(0));
+                var buffer: [32]u8 = undefined;
+                const name = try std.mem.print(&buffer, "refused-{d}.tmp", .{fail_index});
+                try expectWrite(&watcher, io, tmp.dir, root, "refused", name, true);
+            }
             watcher.remove(io, id);
         }
         try expect.equal(failing.allocated_bytes, failing.freed_bytes);

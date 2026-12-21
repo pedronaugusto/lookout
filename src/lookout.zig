@@ -347,6 +347,10 @@ pub const Watcher = struct {
     const Ignore = struct {
         state: *IgnoreState,
         spec: CompiledFilter,
+        /// Whether the watch took `spec`. Not yet for one left by a first
+        /// refilter to ignore files that was refused half way, which the
+        /// caller was told: only the next refilter may put it in force.
+        taken: bool = true,
 
         fn deinit(i: *Ignore, io: Io) void {
             i.spec.deinit();
@@ -1213,7 +1217,7 @@ pub const Watcher = struct {
                 // watch's own policy: the watch has a reading only once
                 // there is a filter beside it that no refilter refuses.
                 const taken: CompiledFilter = try .compilePolicy(w.gpa, filter, w.policyOf(id));
-                held.ignore = .{ .state = state, .spec = taken };
+                held.ignore = .{ .state = state, .spec = taken, .taken = false };
             }
             filter.ignore_files = .{ .names = files.names, .state = held.ignore.?.state };
         }
@@ -1224,6 +1228,7 @@ pub const Watcher = struct {
         if (held.ignore) |*ignore| {
             if (spec) |*kept| {
                 std.mem.swap(CompiledFilter, &ignore.spec, kept);
+                ignore.taken = true;
             } else {
                 // No filter holds the reading now.
                 ignore.deinit(io);
@@ -1510,7 +1515,7 @@ pub const Watcher = struct {
         while (i < w.table.count()) : (i += 1) {
             const held = &w.table.values()[i];
             const ignore = if (held.ignore) |*taken| taken else continue;
-            if (lost and w.batch.overflowed(w.table.keys()[i])) ignore.state.changed = true;
+            if (lost and ignore.taken and w.batch.overflowed(w.table.keys()[i])) ignore.state.changed = true;
             if (!ignore.state.changed) continue;
             ignore.state.reset(io);
             w.refilterWith(io, w.table.keys()[i], ignore.spec.spec()) catch |err| switch (err) {
