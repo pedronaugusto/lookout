@@ -1228,7 +1228,12 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         try batch.push(f.gpa, io, record.id, stream.root, .overflow, stream.rootTarget());
         f.useLiveStream(io, record.id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.Unexpected,
+            error.Canceled => return error.Canceled,
+            // The stream goes on, and does not see past the mount. Said of
+            // the mount and not returned: the records of this delivery are
+            // every watch's, and an error would have them read again by
+            // each poll for as long as it lasts.
+            else => try batch.push(f.gpa, io, record.id, if (path_cmp.within(stream.root, record.path)) record.path else stream.root, .unwatched, .directory),
         };
     }
     f.staging.clearRetainingCapacity();
@@ -1513,7 +1518,7 @@ fn reportPlain(
     if (wasReplaced(record.flags) or record.flags & flag.item_removed != 0) {
         trace.log("fsevents push replaced-as-removed path={s}", .{record.path});
         try batch.push(f.gpa, io, record.id, record.path, .removed, record.target());
-        if (record.target() == .directory) try f.refreshKnown(io, record.id, record.path, stream);
+        if (record.target() == .directory) try f.refreshKnown(io, batch, record.id, record.path, stream);
         try f.recount(io, batch, record.path, .unchanged, stream);
         return;
     }
@@ -1653,7 +1658,8 @@ fn wasReplaced(flags: u32) bool {
 }
 
 /// Reports everything inside a directory that has just appeared, and
-/// remembers it.
+/// remembers it. What could not be looked at there is a loss of this
+/// watch's, `incomplete`, and no failure of the delivery.
 fn adopt(
     f: *FsEvents,
     io: Io,
@@ -1690,7 +1696,11 @@ fn adopt(
     walk.treeWithMeta(*Adopting, Adopting.visit, f.gpa, io, root, &adopting) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        else => return error.Unexpected,
+        else => {
+            // Counted in part: counted from disk at their next change.
+            f.budget.forget(root);
+            try f.incomplete(io, batch, stream);
+        },
     };
 }
 
@@ -1922,9 +1932,12 @@ fn forgetWatch(f: *FsEvents, id: WatchId) void {
     }
 }
 
+/// Remembers what is at and below `root` anew, after the directory there was
+/// replaced. What could not be looked at is `incomplete`, as in `adopt`.
 fn refreshKnown(
     f: *FsEvents,
     io: Io,
+    batch: *Batch,
     id: WatchId,
     root: []const u8,
     stream: *const Stream,
@@ -1951,7 +1964,7 @@ fn refreshKnown(
     walk.treeWithMeta(*Refreshing, Refreshing.visit, f.gpa, io, root, &refreshing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        else => return error.Unexpected,
+        else => try f.incomplete(io, batch, stream),
     };
 }
 

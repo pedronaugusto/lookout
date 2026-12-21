@@ -93,6 +93,72 @@ test "FSEvents access failures preserve known paths and report an incomplete ans
     try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
 }
 
+test "what FSEvents names and lookout cannot look into is told of its watch, and the delivery is done with" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "mnt");
+    const mount = try std.Io.Dir.path.join(gpa, &.{ root, "mnt" });
+    defer gpa.free(mount);
+    const made = try std.Io.Dir.path.join(gpa, &.{ root, "made" });
+    defer gpa.free(made);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    watcher.batch.reset(gpa);
+
+    // A directory that arrived, and one that took the place of another,
+    // whose insides cannot be listed.
+    try tmp.dir.createDirPath(io, "made/inside");
+    const listing = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "made" } } },
+        .fault = .{ .fail = error.SystemResources },
+        .times = 0,
+    }} });
+    defer listing.deinit();
+    for ([_]u32{ flag.item_created, flag.item_removed }) |what| {
+        try access.reportPlain(f, listing.io(), &watcher.batch, .{ .id = id, .path = made, .flags = what | flag.item_is_dir, .event = 0 }, stream);
+        try expectTold(&watcher, id, .overflow, root);
+        watcher.batch.reset(gpa);
+    }
+
+    // A mount the stream does not see past, where no stream that would can
+    // be made: the watch goes on and the mount is a hole in it.
+    if (!stream.persistent) return;
+    const starting = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = root } } },
+        .fault = .{ .fail = error.SystemResources },
+        .times = 0,
+    }} });
+    defer starting.deinit();
+    try synthesize(gpa, stream, &.{.{ .path = mount, .flags = flag.mount | flag.item_is_dir }});
+    try access.drain(f, starting.io(), &watcher.batch);
+    try expectTold(&watcher, id, .overflow, root);
+    try expectTold(&watcher, id, .unwatched, mount);
+    try testing.expect(f.streams.get(id).? == stream);
+    // Nothing of the delivery is left to be read again.
+    watcher.batch.reset(gpa);
+    try access.drain(f, starting.io(), &watcher.batch);
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+}
+
+/// Fails unless the watcher's batch holds a `kind` at `path` for `id`.
+fn expectTold(watcher: *const lookout.Watcher, id: WatchId, kind: lookout.Kind, path: []const u8) !void {
+    for (watcher.batch.events.items) |event| {
+        if (event.id == id and event.kind == kind and std.mem.eql(u8, event.path, path)) return;
+    }
+    return error.EventNotPushed;
+}
+
 test "the flags that say the system lost track are one overflow, and the watch goes on" {
     // FSEvents.h on `kFSEventStreamEventFlagMustScanSubDirs`: "Your
     // application must rescan not just the directory given in the event,
