@@ -6,7 +6,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.8.3] - 2026-12-20
 ### Fixed
 
 - On inotify, a recursive watch whose root is moved or removed stops whole, as `Kind.renamed` says: every kernel watch below the root is released with the root's, and no event names a path under the old root afterwards. A `refilter` does not start it again.
@@ -16,15 +15,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On inotify, unmounting a watched file system is reported: `removed` for a watch whose root was on it, and `unwatched` for a directory below a root.
 - On inotify, a directory deleted or moved before `poll` reads its creation, or while a walk reaches it, is reported by what became of it and no longer also as `unwatched`, after which `since` answered null for the rest of the watch.
 - On inotify, deleting or moving a walked directory that the filter leaves out is not reported, as for any other name the filter excludes.
-
-### Changed
-
-- Pins airlock 0.8.2 and sweep 0.4.4 and reactor 0.10.3 and strand 0.16.1 and aegis 0.5.1.
-- Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
-  is in a release's `site.json`.
-
-### Fixed
-
 - `Watcher.add` with `Filter.ignore_files` and a filter that is refused (`InvalidPattern`, `PatternTooLong`) or runs out of memory while it is compiled returns that error and adds nothing: its reading of the ignore files is released once, and no filter is released that was never made.
 - `Watcher.refilter` that turns `Filter.ignore_files` on with a filter that is refused, or runs out of memory while it is compiled, leaves the watch as it was, with no reading of ignore files: the next `poll`, `unreadIgnoreFiles`, `remove` and `deinit` find what the watch held before.
 - A watch added with `AddOptions.pending` whose path appears and cannot be registered (no permission to list it, no room for another watch) stops waiting and says `unwatched` against the path in that `poll`. A path gone again before it could be registered still parks the watch, as does a refused checkpoint.
@@ -42,6 +32,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `inotify`, a directory that cannot be listed while a tree is walked, after an overflow or because the directory is new, is reported `unwatched` and let go of, and at a watch's root it ends that watch. It failed the `poll`, and each one after it, since the record that had the tree walked stayed unread with everything behind it. `add` and `refilter` report such a directory below the root the same way and go on.
 - On FSEvents, a directory that arrives or is replaced and cannot be listed is an `overflow` of its watch, and a mount inside a watched tree that no stream can be made to see past is `unwatched`, with the watch going on. Each failed `poll`, and the same delivery was read again by the next one.
 - On FSEvents, two halves of renames in one delivery are one `renamed` only when the file at the new name is the one last seen at the old name: a file moved out of the watch and another moved in are `removed` and `created`. Where lookout does not know which file the old name held, the halves still pair. A file renamed over a watched one, its other half not paired, is `created` whenever another file is there than the one last seen, whatever older flags the system keeps on the name.
+
+## [0.8.3] - 2026-12-20
+
+### Changed
+
+- Pins airlock 0.8.2 and sweep 0.4.4 and reactor 0.10.3 and strand 0.16.1 and aegis 0.5.1.
+- Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
+  is in a release's `site.json`.
 
 ## [0.8.2] - 2026-12-20
 
