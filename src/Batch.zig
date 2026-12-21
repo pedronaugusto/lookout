@@ -480,6 +480,33 @@ pub fn discard(b: *Batch, gpa: Allocator, id: WatchId) void {
     b.discardEvents(gpa, id);
 }
 
+/// Whether what is collected for `id` says its registration on `subject`
+/// may be over: the path itself gone or moved, or changes lost, the news
+/// of that possibly among them. Asked before `discard` of a watch parked on
+/// an ancestor.
+pub fn endedFor(b: *const Batch, id: WatchId, subject: []const u8) bool {
+    if (b.dropped.contains(id)) return true;
+    for (b.events.items) |event| {
+        if (event.id == id and ends(event.kind, event.path, subject)) return true;
+    }
+    for (b.deferred.items) |change| {
+        if (change.id == id and ends(change.kind, change.path, subject)) return true;
+    }
+    for (b.held.keys(), b.held.values()) |key, entry| {
+        if (entry.id == id and ends(entry.kind, key.path, subject)) return true;
+    }
+    return false;
+}
+
+/// Whether a change of `kind` at `path` can end a registration on `subject`.
+fn ends(kind: Kind, path: []const u8, subject: []const u8) bool {
+    return switch (kind) {
+        .overflow, .unwatched => true,
+        .removed, .renamed => std.mem.eql(u8, path, subject),
+        .created, .modified, .attributes, .closed => false,
+    };
+}
+
 /// Drops held-back state belonging to `id` without touching events already
 /// returned to the caller.
 pub fn discardFuture(b: *Batch, gpa: Allocator, id: WatchId) void {
@@ -1682,4 +1709,26 @@ test "unknown directory capability uses the current Io for deferred aliases" {
     try b.flush(gpa, io);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings(subject, b.events.items[0].path);
+}
+
+test "a batch says when a watch's own registration may be over, however the change is kept" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const id: WatchId = .fromRaw(1);
+    for ([_]Options{ .{}, .{ .debounce = .fromMilliseconds(60_000) } }) |options| {
+        for ([_]struct { Kind, []const u8, bool }{
+            .{ .removed, "/w/build", true },
+            .{ .renamed, "/w/build", true },
+            .{ .overflow, "/w", true },
+            .{ .unwatched, "/w/build", true },
+            .{ .created, "/w/build", false },
+            .{ .removed, "/w/build/out", false },
+        }) |case| {
+            var b: Batch = .init(options);
+            defer b.deinit(gpa);
+            try b.push(gpa, io, id, case[1], case[0], .directory);
+            try expect.equal(case[2], b.endedFor(id, "/w/build"));
+            try expect.equal(false, b.endedFor(.fromRaw(2), "/w/build"));
+        }
+    }
 }

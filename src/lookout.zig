@@ -395,6 +395,12 @@ pub const Watcher = struct {
         /// table, so the real watch registers under `id` beside it and the
         /// ancestor goes only once the real watch stands.
         anchor_id: ?WatchId = null,
+        /// Whether something gathered under `anchor_id` said its
+        /// registration may be over. The ancestor's name says nothing of
+        /// it: another folder made at that name has no watch on it. Kept
+        /// until the watch is parked again, so a `poll` that failed on the
+        /// way leaves it for the next.
+        unseated: bool = false,
         /// The one entry of `anchor` that leads to `target`, which is the
         /// only thing the ancestor watch is about.
         next: []const u8,
@@ -860,6 +866,7 @@ pub const Watcher = struct {
         w.batch.discard(w.gpa, anchor_id);
         p.anchor_id = null;
         p.anchor = null;
+        p.unseated = false;
         w.unregister(p.id);
     }
 
@@ -925,7 +932,12 @@ pub const Watcher = struct {
     /// up as the tree changes, and promotes any whose path has appeared.
     fn settlePending(w: *Watcher, io: Io) PollError!void {
         if (w.pending.items.len == 0) return;
-        for (w.pending.items) |p| if (p.anchor_id) |anchor_id| w.batch.discard(w.gpa, anchor_id);
+        for (w.pending.items) |p| {
+            const anchor_id = p.anchor_id orelse continue;
+            // `anchor` is set with `anchor_id`, and dropped with it.
+            if (w.batch.endedFor(anchor_id, p.anchor.?)) p.unseated = true;
+            w.batch.discard(w.gpa, anchor_id);
+        }
 
         var i: usize = 0;
         while (i < w.pending.items.len) {
@@ -935,11 +947,12 @@ pub const Watcher = struct {
                     _ = w.pending.orderedRemove(i);
                     continue;
                 }
-            } else if (try exists(io, p.next) or !try anchorStands(io, p)) {
+            } else if (p.unseated or try exists(io, p.next) or !try anchorStands(io, p)) {
                 // Something appeared on the way down, or the ancestor the
-                // watch was parked on is itself gone. Either way the
-                // parking place is no longer the right one; it is left
-                // once the new one stands.
+                // watch was parked on is itself gone, whether or not
+                // another folder has its name. Either way the parking
+                // place is no longer the right one; it is left once the
+                // new one stands.
                 if (!try w.reanchorPending(io, p)) {
                     w.dropAnchor(io, p);
                     w.destroyPending(p);
@@ -2019,6 +2032,55 @@ test "a pending watch whose way down cannot be watched says so" {
     try expect.equal(id, events[0].id);
     try testing.expectEqualStrings(target, events[0].path);
     try expect.equal(@as(usize, 0), watcher.pending.items.len);
+}
+
+test "a pending watch parks again on a folder made anew at the name of the one it waited in" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const wait = @import("testing/timeout.zig");
+    for (wait.backends) |choice| {
+        // Windows keeps the name of a deleted folder until its last handle
+        // closes, and the watch holds one: there is no making it anew.
+        if (choice == .windows) continue;
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "build");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const target = try std.Io.Dir.path.join(gpa, &.{ root, "build", "out" });
+        defer gpa.free(target);
+
+        var watcher = try Watcher.init(gpa, std.testing.io, .{ .backend = choice, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, target, .{ .pending = true });
+        try wait.drain(&watcher, io);
+        const before = watcher.pending.items[0].anchor_id.?;
+        try tmp.dir.deleteDir(io, "build");
+        try tmp.dir.createDirPath(io, "build");
+        try expect.equal(@as(usize, 0), (try watcher.poll(io, wait.ms(0))).len);
+        // The kernel's watch went with the folder it was on, so one that is
+        // still the same is on nothing, and a wait with no deadline would
+        // never hear the path appear.
+        if (choice == .kqueue or choice == .inotify) {
+            try testing.expect(watcher.pending.items[0].anchor_id.? != before);
+        }
+
+        try tmp.dir.createDirPath(io, "build/out");
+        var created = false;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(created)) {
+            for (try pace.poll(io, wait.ms(200))) |event| {
+                try expect.equal(id, event.id);
+                try testing.expectEqualStrings(target, event.path);
+                try expect.equal(Kind.created, event.kind);
+                created = true;
+            }
+        }
+        try wait.seen(&watcher, created);
+        try expect.equal(@as(usize, 0), watcher.pending.items.len);
+    }
 }
 
 test "a pending path that appears and cannot be watched says so" {
