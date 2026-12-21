@@ -1473,6 +1473,19 @@ pub const Watcher = struct {
         try w.batch.promote(w.gpa, io);
         try w.settlePending(io);
         try w.followNoted(io);
+        try w.reportDropped(io);
+        try w.rereadIgnoreFiles(io);
+        // What a refilter made of a rename is this delivery's too: a wait
+        // with no deadline would keep it until something else happened. It
+        // meets the ceiling like anything else.
+        try w.batch.flush(w.gpa, io);
+        try w.reportDropped(io);
+        w.uncollected = false;
+    }
+
+    /// Says `overflow` against each watch the batch stopped holding names
+    /// for.
+    fn reportDropped(w: *Watcher, io: Io) Batch.PushError!void {
         while (w.batch.dropped.count() != 0) {
             const id = w.batch.dropped.keys()[0];
             // The batch knows it had to stop holding names; only the
@@ -1484,11 +1497,6 @@ pub const Watcher = struct {
             try w.batch.push(w.gpa, io, id, root, .overflow, w.rootTarget(id));
             w.batch.dropped.swapRemoveAt(0);
         }
-        try w.rereadIgnoreFiles(io);
-        // What a refilter made of a rename is this delivery's too: a wait
-        // with no deadline would keep it until something else happened.
-        try w.batch.flush(w.gpa, io);
-        w.uncollected = false;
     }
 
     /// Refilters each watch an event said one of its ignore files changed
