@@ -1277,9 +1277,14 @@ pub const Watcher = struct {
             pub const Self = @This();
             pub fn excludes(q: Self, root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
                 if (q.filter.isEmpty()) return false;
-                const parent = Io.Dir.path.dirname(subject) orelse root;
-                const policy = identity.read(q.io, parent).policy(q.override);
-                return q.filter.excludesPolicy(q.io, policy, root, subject);
+                return q.filter.excludesPolicy(q.io, q.policyAt(root, subject), root, subject);
+            }
+            pub fn prunes(q: Self, root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+                if (q.filter.isEmpty()) return false;
+                return q.filter.prunesPolicy(q.io, q.policyAt(root, subject), root, subject);
+            }
+            fn policyAt(q: Self, root: []const u8, subject: []const u8) NamePolicy {
+                return identity.read(q.io, Io.Dir.path.dirname(subject) orelse root).policy(q.override);
             }
         };
         const held = w.table.get(id).?;

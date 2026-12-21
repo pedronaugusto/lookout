@@ -598,15 +598,15 @@ pub fn refilter(
     defer verdicts.deinit(gpa);
     for (b.deferred.items) |pending| {
         if (pending.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, pending.path, pending.kind, pending.from));
+        try verdicts.append(gpa, try judge(filter, root, pending.path, pending.kind, pending.from, pending.target));
     }
     for (b.held.keys(), b.held.values()) |key, entry| {
         if (key.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, key.path, entry.kind, entry.from));
+        try verdicts.append(gpa, try judge(filter, root, key.path, entry.kind, entry.from, entry.target));
     }
     if (!handed_out) for (b.events.items) |event| {
         if (event.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, event.path, event.kind, event.from));
+        try verdicts.append(gpa, try judge(filter, root, event.path, event.kind, event.from, event.target));
     };
 
     // A rename out of what the watch is about is told with the next
@@ -724,7 +724,8 @@ fn deferGone(b: *Batch, id: WatchId, source: []const u8, target: Target) void {
 /// a creation of the path, or a removal of its source.
 const Verdict = enum(u8) { keep, drop, created, removed };
 
-fn judge(filter: anytype, root: []const u8, subject: []const u8, kind: Kind, from: ?[]const u8) CompiledFilter.QueryError!Verdict {
+fn judge(filter: anytype, root: []const u8, subject: []const u8, kind: Kind, from: ?[]const u8, target: Target) CompiledFilter.QueryError!Verdict {
+    if (losesBelow(kind, target)) return if (try filter.prunes(root, subject)) .drop else .keep;
     const source = if (kind == .renamed) from else null;
     if (try filter.excludes(root, subject)) {
         const kept = if (source) |path| !try filter.excludes(root, path) else false;
@@ -1359,6 +1360,9 @@ test "a rename a refilter keeps only the source of is its removal" {
         pub fn excludes(_: @This(), _: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
             return std.mem.endsWith(u8, subject, ".tmp");
         }
+        pub fn prunes(q: @This(), root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return q.excludes(root, subject);
+        }
     };
     const Where = enum { ready, held, deferred };
     for ([_]Where{ .ready, .held, .deferred }) |where| {
@@ -1967,10 +1971,54 @@ test "filesystem identity refilters held events with each parent policy" {
         pub fn excludes(q: Self, root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
             return q.filter.excludesPolicy(testing.io, .{ .case_sensitive = !std.mem.startsWith(u8, subject, "/w/folded/") }, root, subject);
         }
+        pub fn prunes(q: Self, root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return q.filter.prunesPolicy(testing.io, .{ .case_sensitive = !std.mem.startsWith(u8, subject, "/w/folded/") }, root, subject);
+        }
     };
     try b.refilter(gpa, id, "/w", Query{ .filter = &filter }, false);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings("/w/sensitive/Foo", b.events.items[0].path);
+}
+
+test "a refilter keeps the loss of a directory on the way to what it wants, and drops one it leaves out" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id: WatchId = .fromRaw(0);
+    const sep = std.Io.Dir.path.sep_str;
+    const root = sep ++ "w";
+    var filter: CompiledFilter = try .compile(gpa, .{ .only = &.{"src/deep/wanted"} });
+    defer filter.deinit();
+    const Query = struct {
+        filter: *const CompiledFilter,
+        pub const Self = @This();
+        pub fn excludes(q: Self, top: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return q.filter.excludes(testing.io, top, subject);
+        }
+        pub fn prunes(q: Self, top: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return q.filter.prunes(testing.io, top, subject);
+        }
+    };
+    // Handed to the batch by a wait, or by the refilter's own walk.
+    for ([_]bool{ false, true }) |walked| {
+        var b = Batch.init(.{});
+        defer b.deinit(gpa);
+        const Lost = struct { path: []const u8, target: Target };
+        for ([_]Lost{
+            .{ .path = root ++ sep ++ "src", .target = .directory },
+            .{ .path = root ++ sep ++ "other", .target = .directory },
+            .{ .path = root ++ sep ++ "src" ++ sep ++ "deep", .target = .file },
+        }) |lost| {
+            if (walked)
+                try b.trouble(gpa, io, id, lost.path, lost.target)
+            else
+                try b.push(gpa, io, id, lost.path, .unwatched, lost.target);
+        }
+        try b.refilter(gpa, id, root, Query{ .filter = &filter }, false);
+        try b.flush(gpa, io);
+        try expect.equal(@as(usize, 1), b.events.items.len);
+        try expect.equal(Kind.unwatched, b.events.items[0].kind);
+        try testing.expectEqualStrings(root ++ sep ++ "src", b.events.items[0].path);
+    }
 }
 
 test "normalized followed alias keeps explicit policy separate from unknown facts" {
