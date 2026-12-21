@@ -19,8 +19,9 @@
 //!   in its place, saying nothing about what was lost; lookout reports
 //!   `lookout.Kind.overflow` against every watch root and the caller should
 //!   rescan. What the caller reads again is watched by then: each tree is
-//!   walked and its registrations made what it holds now. A watcher polled less often than its tree changes wants the
-//!   limit raised, which is the administrator's to do.
+//!   walked and its registrations made what it holds now. A watcher polled
+//!   less often than its tree changes wants the limit raised, which is the
+//!   administrator's to do.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -944,8 +945,9 @@ fn register(n: *Inotify, id: WatchId, watched: []u8, target: Target) contract.Ad
             // One watch reaches a directory under two names where one is
             // mounted over the other, and keeps the first. A name that no
             // longer leads there is one the directory was moved from, by a
-            // change this has not read yet.
-            if (path_cmp.eql(owner.path, watched) or n.leadsTo(owner.path, wd)) return false;
+            // change this has not read yet. The root keeps its name even
+            // so: its own move, still to be read, ends the watch.
+            if (path_cmp.eql(owner.path, watched) or n.rootedAt(owner.*) != null or n.leadsTo(owner.path, wd)) return false;
             n.gpa.free(owner.path);
             owner.path = watched;
             kept = true;

@@ -282,6 +282,35 @@ test "a recursive watch whose root is moved stops whole" {
     try expectOnly(&watcher, &nothing, &.{});
 }
 
+test "a root found below its own old name still ends the watch" {
+    // The refilter walks the directory now at the root's name and finds the
+    // watched one inside it, before the records of its moves are read.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "w");
+    const watched = try below(root, "w");
+    defer gpa.free(watched);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, watched, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.rename("w", tmp.dir, "x", io);
+    try tmp.dir.createDir(io, "w", .default_dir);
+    try tmp.dir.rename("x", tmp.dir, "w/x", io);
+    try watcher.refilter(io, id, .{});
+    var moved = [_]Wanted{.{ .id = id, .kind = .renamed, .path = watched }};
+    try expectOnly(&watcher, &moved, &.{});
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
 test "a directory two watches reach is moved for both" {
     const testing = std.testing;
     const gpa = testing.allocator;
