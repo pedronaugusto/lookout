@@ -1428,17 +1428,32 @@ pub const Watcher = struct {
     fn wait(w: *Watcher, io: Io, until: Io.Timeout) PollError!void {
         w.uncollected = true;
         const mixed = w.polling.registrationCount() != 0;
+        const before = w.batch.revision;
+        // A polled path that cannot be looked at fails its own watch: the
+        // native ones are looked at before the failure is returned.
+        var refused: ?PollError = null;
         if (mixed) {
-            const before = w.batch.revision;
-            try w.polling.scan(io, &w.batch);
+            w.polling.scan(io, &w.batch) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => |e| refused = e,
+            };
             if (w.batch.revision != before) {
                 try io.checkCancel();
                 return;
             }
         }
-        const bounded = if (mixed) timing.soonest(io, until, timing.within(w.polling.interval_ms)) else until;
+        const interval: u32 = if (refused == null) w.polling.interval_ms else 0;
+        const bounded = if (mixed) timing.soonest(io, until, timing.within(interval)) else until;
         switch (w.impl) {
             inline else => |*impl| try impl.wait(io, &w.batch, &w.wakeup, bounded),
+        }
+        if (refused) |err| {
+            try io.checkCancel();
+            // Found something: that is handed out, and the failure is there
+            // again on the next scan.
+            if (w.batch.revision == before) return err;
+            return;
         }
         if (mixed) try w.polling.scan(io, &w.batch);
         try io.checkCancel();

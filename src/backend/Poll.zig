@@ -286,10 +286,18 @@ pub fn wait(
 /// have taken some of the differences and not reported them. The sleep
 /// between scans is where a cancellation ends this backend's wait; see
 /// `Watcher.poll`.
+///
+/// A path that cannot be looked at is its own watch's failure, not the
+/// others': every path is looked at first, and the failure is returned by a
+/// scan that has nothing to report. It is there again on the next one, so
+/// what was found is handed out before it is said. Memory and a cancel end
+/// the scan at once.
 pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    try p.checkRoots(io, batch);
+    const before = batch.revision;
+    var refused: ?Tree.ScanError = null;
+    p.checkRoots(io, batch) catch |err| try hold(&refused, err);
 
     // The node list is copied first: a scan can both add nodes, when a
     // recursive watch sees a new subdirectory, and drop them, when a
@@ -303,10 +311,26 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
 
     for (ids.items) |id| {
         const role = (p.tree.nodes.get(id) orelse continue).role;
-        switch (role) {
-            .directory => try p.tree.rescanDirectory(io, id, batch, &added),
-            .file => try p.tree.rescanFile(io, id, batch),
-        }
+        const looked = switch (role) {
+            .directory => p.tree.rescanDirectory(io, id, batch, &added),
+            .file => p.tree.rescanFile(io, id, batch),
+        };
+        looked catch |err| try hold(&refused, err);
+    }
+    if (refused) |err| {
+        if (batch.revision == before and batch.events.items.len == 0) return err;
+    }
+}
+
+/// Keeps the first failure of a scan for its end, but for the two that end
+/// it.
+fn hold(refused: *?Tree.ScanError, err: Tree.ScanError) error{ OutOfMemory, Canceled }!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => if (refused.* == null) {
+            refused.* = err;
+        },
     }
 }
 
@@ -334,6 +358,7 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
         gone.deinit(p.gpa);
     }
 
+    var refused: ?Tree.ScanError = null;
     for (p.tree.watches.keys(), p.tree.watches.values()) |id, watch| {
         // Only a watch that still has nodes: one already reported gone
         // keeps its id, and must not be reported twice.
@@ -342,7 +367,10 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
             try p.tree.rootStands(io, id, named)
         else |err| switch (err) {
             error.FileNotFound, error.NotDir => false,
-            else => return err,
+            else => |e| {
+                try hold(&refused, e);
+                continue;
+            },
         };
         if (stands) continue;
         const owned = try p.gpa.dupe(u8, watch.root);
@@ -358,6 +386,7 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
         try batch.push(p.gpa, io, item.id, item.path, .removed, item.target);
         p.tree.removeSubtree(io, item.id, item.path);
     }
+    if (refused) |err| return err;
 }
 
 /// Whether any node of `id` is still registered: its root's, without

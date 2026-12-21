@@ -33,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Where a rename comes from is always told: when the window reports its path as something else (`mv a b; rm b`, `rm b; mv a b`, a second rename onto it, an `unwatched` notice, a later change under `debounce`), the old name is reported `removed` in the same window. A `refilter` that leaves the new name out and the old one in does the same, as does a rename restored below a followed link.
 - On `kqueue` and `poll`, a file saved by renaming another over it and a directory deleted and made again at the same name inside one window go on being watched: the new object is registered in place of the old one, the directory's contents are reported `created`, and it is itself `removed`, as any path removed and made again in one window is.
 - On `poll`, a watched directory replaced by another at its name is reported `removed` and stops, as on `kqueue` and `inotify`.
+- On `kqueue` and `poll`, a subdirectory of a recursive watch that may no longer be read is reported `unwatched` and let go of, as one unreadable when the watch was added is. A polled root that cannot be looked at no longer keeps the watcher's other watches, polled or native, from being looked at: what they found is handed out, and `poll` returns the error when there is nothing else to report.
 
 ## [0.8.2] - 2026-12-20
 

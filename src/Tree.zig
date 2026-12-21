@@ -688,7 +688,9 @@ fn pruned(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilt
 /// `added`.
 ///
 /// A node whose directory has disappeared is dropped along with everything
-/// below it, and reported as `lookout.Kind.removed`.
+/// below it, and reported as `lookout.Kind.removed`. One below the watch's
+/// root that may no longer be read is dropped the same way, and reported as
+/// `lookout.Kind.unwatched`.
 /// The baseline advances only after reporting and adoption succeed.
 /// Failure releases newly adopted nodes and leaves the listing retryable.
 pub fn rescanDirectory(
@@ -718,6 +720,17 @@ pub fn rescanDirectory(
             defer t.gpa.free(gone);
             try batch.push(t.gpa, io, watch, gone, .removed, .directory);
             t.removeSubtree(io, watch, gone);
+            return;
+        },
+        // No longer ours to read. The path the caller named is an error;
+        // one that merely happens to sit inside is a hole in the watch, as
+        // it would have been when it was registered, and the rest goes on.
+        error.AccessDenied, error.PermissionDenied => {
+            if (path_cmp.eql(node.path, registration.root)) return err;
+            const shut = try t.gpa.dupe(u8, node.path);
+            defer t.gpa.free(shut);
+            try batch.push(t.gpa, io, watch, shut, .unwatched, .directory);
+            t.removeSubtree(io, watch, shut);
             return;
         },
         else => return err,

@@ -663,6 +663,132 @@ test "a polled root replaced by another directory at its name is gone" {
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
 
+/// Takes the way into the directory `name` away, or `error.SkipZigTest`
+/// where permissions do not stop whoever runs the tests: its entries can
+/// still be listed through a handle already open, and none looked at.
+fn shut(dir: std.Io.Dir, io: std.Io, name: []const u8, entry: []const u8) !void {
+    try dir.setFilePermissions(io, name, .fromMode(0o600), .{});
+    if (dir.statFile(io, entry, .{})) |_| return error.SkipZigTest else |_| {}
+}
+
+test "a polled subdirectory that becomes unreadable is a hole, and the rest is still scanned" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "shut");
+    try tmp.dir.createDirPath(io, "open");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shut/file", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const closed = try std.Io.Dir.path.join(gpa, &.{ root, "shut" });
+    defer gpa.free(closed);
+    const made = try std.Io.Dir.path.join(gpa, &.{ root, "open", "made" });
+    defer gpa.free(made);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, root, .{ .recursive = true });
+    try expect.equal(@as(usize, 3), watcher.stats().registrations);
+
+    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+    try shut(tmp.dir, io, "shut", "shut/file");
+    try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
+    var hole = false;
+    var created = false;
+    for (try watcher.poll(io, ms(0))) |event| {
+        if (std.mem.eql(u8, event.path, closed) and event.kind == .unwatched) hole = true;
+        if (std.mem.eql(u8, event.path, made) and event.kind == .created) created = true;
+    }
+    try std.testing.expect(hole);
+    try std.testing.expect(created);
+    // Said once, and nothing of it is left to fail the next scan.
+    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+    for (try watcher.poll(io, ms(0))) |event| try std.testing.expect(event.kind != .unwatched);
+}
+
+test "a polled root that cannot be read fails poll without hiding what another watch found" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "shut");
+    try tmp.dir.createDirPath(io, "open");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shut/file", .data = "x" });
+    const closed = try tmp.dir.realPathFileAlloc(io, "shut", gpa);
+    defer gpa.free(closed);
+    const open = try tmp.dir.realPathFileAlloc(io, "open", gpa);
+    defer gpa.free(open);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, closed, .{});
+    const id = try watcher.add(io, open, .{});
+
+    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+    try shut(tmp.dir, io, "shut", "shut/file");
+    try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
+    const events = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(id, events[0].id);
+    try expect.equal(Kind.created, events[0].kind);
+    // The failure is still there once there is nothing else to say, and
+    // both watches with it.
+    try expect.failure(error.AccessDenied, watcher.poll(io, ms(0)));
+    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+}
+
+test "a polled watch that fails does not keep the native backend from being looked at" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const fs_type = @import("../filesystem.zig");
+    const Fake = struct {
+        fn read(_: std.mem.Allocator, _: std.Io, subject: []const u8) lookout.Filesystem {
+            return if (std.mem.endsWith(u8, subject, "shut")) .network else .local;
+        }
+    };
+    fs_type.test_access.source = Fake.read;
+    defer fs_type.test_access.source = null;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "shut");
+    try tmp.dir.createDirPath(io, "open");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shut/file", .data = "x" });
+    const closed = try tmp.dir.realPathFileAlloc(io, "shut", gpa);
+    defer gpa.free(closed);
+    const open = try tmp.dir.realPathFileAlloc(io, "open", gpa);
+    defer gpa.free(open);
+    const made = try std.Io.Dir.path.join(gpa, &.{ open, "made" });
+    defer gpa.free(made);
+    var watcher: Watcher = try .init(gpa, io, .{ .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    if (watcher.backend() == .poll) return error.SkipZigTest;
+    _ = try wait.add(&watcher, io, open, .{});
+    try wait.drain(&watcher, io);
+    const polled = try watcher.add(io, closed, .{});
+    try expect.equal(lookout.Backend.poll, watcher.capabilities(polled).?.backend);
+
+    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+    try shut(tmp.dir, io, "shut", "shut/file");
+    try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
+    var seen = false;
+    // Counted, not paced: a poll that fails says nothing of what the system
+    // has delivered, which FSEvents may take its time over.
+    for (0..6_000) |_| {
+        if (seen) break;
+        const events = watcher.poll(io, ms(0)) catch |err| {
+            try expect.equal(error.AccessDenied, err);
+            try io.sleep(.fromMilliseconds(10), .awake);
+            continue;
+        };
+        for (events) |event| {
+            if (std.mem.eql(u8, event.path, made)) seen = true;
+        }
+    }
+    try wait.seen(&watcher, seen);
+}
+
 test "the inotify queue filled past its limit is one overflow, and the watch goes on" {
     // The cross-backend `overflow` guarantee, from a kernel that really
     // lost something. `/proc/sys/fs/inotify/max_queued_events` bounds
