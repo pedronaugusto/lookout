@@ -109,7 +109,16 @@ that the loop absorbs.
   read is a loss of the watch it is in, reported against it once, and not an
   error of `poll`: everything found or queued beside it is handed out in the
   same or the next `poll`. Memory and a cancellation are the errors, being no
-  answer about a path, and a followed link that cannot be asked where it leads.
+  answer about a path.
+- **Only a refusal that lasts ends a watch.** Gone, not a directory and not
+  this process's to read are about the path: `unwatched`. No descriptor, no
+  memory and a failed read are about the moment: `overflow`, the watch stays,
+  and the look is made again on the watcher's own deadline, one second doubling
+  to sixteen, which bounds a `poll` with no timeout. `src/refusal.zig` draws the
+  line for every backend, for followed links, pending watches and ignore files.
+  An error nobody has a name for passes, but for the next read of a Windows
+  watch: one never posted is a watch that never speaks again. The per-user
+  watch limit on Linux lasts, being an administrator's to raise.
 - **Every change within a watch's scope and filters made after `add` returns is
   reported**, subject to coalescing: one event per watch and path per window,
   keeping the most significant kind (`attributes` < `modified` < `closed` <
@@ -168,11 +177,10 @@ that the loop absorbs.
   directory), so their walk stays inside `add`.
 - **`kqueue` and polling compare listings**; `inotify` and Windows are told the
   name. The comparison is the same one `Baseline` offers the caller, kept by the
-  watcher instead. A directory that cannot be listed then is let go of as
-  `unwatched`, the watch ending where it is the root. Keeping it to try again
-  would mean an error of every `poll`, or a silence, for as long as it lasts,
-  and what changed meanwhile would be reported as if it had just happened; the
-  caller knows whether the path is worth another `add`.
+  watcher instead. A directory that may no longer be listed is let go of as
+  `unwatched`, the watch ending where it is the root: the caller knows whether
+  the path is worth another `add`. One refused only for the moment keeps its
+  listing, so what changed meanwhile is found by the comparison that succeeds.
 - **fanotify is left out**: it needs `CAP_SYS_ADMIN`, which a library cannot ask
   of its program.
 - **`inotify`'s registrations are lookout's to keep, so an overflow remakes
@@ -182,9 +190,11 @@ that the loop absorbs.
   is handed out: the caller looks at the tree once, and everything after its
   look is reported. A root found gone from its name ends the watch as
   `unwatched`, since the record that would have said how is lost too. A
-  directory the walk cannot list is a hole in its watch, or the end of it at
+  directory the walk may not list is a hole in its watch, or the end of it at
   the root, and the walk goes on: the record that asked for it is the whole
-  watcher's, and failing it would leave every record behind it unread.
+  watcher's, and failing it would leave every record behind it unread. One
+  refused only for the moment has the tree walked again later, and `overflow`
+  said again once it is whole.
 - **`ReadDirectoryChangesW` is read through a completion port** with one handle
   per watch, opened with `FILE_SHARE_DELETE` so watching a directory does not
   stop anyone deleting it. A completion port is not waitable by another loop,

@@ -214,7 +214,9 @@ pub const AddOptions = struct {
     /// follows at most `max_followed_links`; a link past that is
     /// `Kind.unwatched` and is not followed. A watch that follows a link
     /// produces no checkpoint: see `Watcher.checkpoint`. Where a
-    /// directory's identity cannot be read, no link is followed.
+    /// directory's identity cannot be read, no link is followed. A link
+    /// that cannot be looked at for the moment is a `Kind.overflow` of the
+    /// watch, and is looked at again.
     follow_symlinks: bool = false,
     /// The most links one watch follows with `follow_symlinks`, those
     /// found inside followed directories included. It bounds the depth of
@@ -276,7 +278,9 @@ pub const AddOptions = struct {
     /// watch table -- fails the `add` with that error, as a watch taken
     /// on a path that was there would. Refused later, when the watch
     /// steps down to a folder that has appeared or takes the path itself,
-    /// the watch stops waiting and says `Kind.unwatched` against its path.
+    /// the watch stops waiting and says `Kind.unwatched` against its path;
+    /// where the refusal passes (no descriptor left, no memory) it says
+    /// `Kind.overflow` against it, goes on waiting and tries again.
     pending: bool = false,
 };
 

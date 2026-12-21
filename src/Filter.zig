@@ -114,10 +114,10 @@ allow: ?*const Allow = null,
 /// read again when an event names one of them anywhere under the watch:
 /// the watch is then refiltered (`lookout.Watcher.refilter`) against
 /// what they now say. A `Kind.overflow` reads them again as well, since
-/// the change to one may be among what was lost. A file that is there and cannot be read counts as
-/// absent, as git warns and goes on, and is listed by
-/// `lookout.Watcher.unreadIgnoreFiles`. A read that runs out of memory is
-/// the failure of the `poll`, `add` or `refilter` that asked.
+/// the change to one may be among what was lost. A file that is there and
+/// cannot be read counts as absent, as git warns and goes on, and is listed
+/// by `lookout.Watcher.unreadIgnoreFiles`. A read that runs out of memory
+/// is the failure of the `poll`, `add` or `refilter` that asked.
 ///
 /// `lookout.Baseline` reads no ignore files: a filter with them is
 /// `error.UnsupportedBaselineFilter` there, as one with `allow` is.

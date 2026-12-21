@@ -277,6 +277,14 @@ pub const Kind = enum {
     /// directory holds more entries than `Watcher.Options.max_dir_entries`. The
     /// `path` is the watch root, not an entry inside it.
     ///
+    /// It is also what a look the system refused for the moment comes to: no
+    /// descriptor left, no memory, a read that failed. The watch stays, and
+    /// every other goes on. The look is made again by a later `poll`, a
+    /// second after at first and less often while it is refused, and this is
+    /// said once for as long as that lasts. Where nothing was watched
+    /// meanwhile it is said once more when the look succeeds: rescan then
+    /// too.
+    ///
     /// What was lost is not knowable from here -- the names are gone --
     /// but it is knowable from the tree. `Baseline`, seeded where the
     /// watch was taken, answers it: its `diff` returns the creations,
@@ -296,11 +304,12 @@ pub const Kind = enum {
     /// those used to be swallowed, which left a subtree silently quiet
     /// with no error and no event -- the worst thing a watcher can be.
     ///
-    /// A path that can no longer be read when lookout has to look at it is
-    /// another, whatever the system refused it with: at a change in it on
+    /// A path that is not there, not a directory or not this process's to
+    /// read when lookout has to look at it is another: at a change in it on
     /// `kqueue`, at the next scan on `poll`, and on `inotify` when an
     /// overflow or a new directory has the tree walked. It is said once,
-    /// `poll` does not fail for it, and every other watch goes on. What
+    /// `poll` does not fail for it, and every other watch goes on. A refusal
+    /// that passes ends nothing: see `overflow`. What
     /// the kernel names by itself needs no look: `inotify`, `fsevents` and
     /// `windows` can go on reporting under a directory that lost its read
     /// permission.

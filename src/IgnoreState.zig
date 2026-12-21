@@ -11,8 +11,9 @@
 //! the operation that asked it fails with it.
 //!
 //! An event naming an ignore file under the watch marks it `changed`, and
-//! so does an overflow, which may have swallowed one; the watcher then drops every reading (`reset`) and refilters the watch, so
-//! the next question reads the files afresh.
+//! so does an overflow, which may have swallowed one; the watcher then
+//! drops every reading (`reset`) and refilters the watch, so the next
+//! question reads the files afresh.
 //!
 //! One thread asks at a time: the watcher's.
 
