@@ -18,7 +18,8 @@
 //!   it the kernel drops what does not fit and queues one `IN_Q_OVERFLOW`
 //!   in its place, saying nothing about what was lost; lookout reports
 //!   `lookout.Kind.overflow` against every watch root and the caller should
-//!   rescan. A watcher polled less often than its tree changes wants the
+//!   rescan. What the caller reads again is watched by then: each tree is
+//!   walked and its registrations made what it holds now. A watcher polled less often than its tree changes wants the
 //!   limit raised, which is the administrator's to do.
 
 const std = @import("std");
@@ -238,12 +239,25 @@ pub fn add(
     _ = try n.register(id, try n.gpa.dupe(u8, abs_path), .of(stat.kind));
     if (stat.kind == .directory) try n.budget.seed(io, abs_path);
     if (stat.kind != .directory or !options.recursive) return;
+    try n.coverTree(io, id, abs_path, .uncounted, batch);
+}
 
-    // One kernel watch per directory: inotify does not recurse.
+/// Registers every directory below `root` the watch `id` has not, one
+/// kernel watch each: inotify does not recurse. `counting` says whether
+/// the entries of each new one are counted now or at its first change.
+fn coverTree(
+    n: *Inotify,
+    io: Io,
+    id: WatchId,
+    root: []const u8,
+    counting: enum { counted, uncounted },
+    batch: *Batch,
+) (Allocator.Error || Io.Cancelable || contract.UnexpectedError)!void {
     const Registering = struct {
         n: *Inotify,
         io: Io,
         id: WatchId,
+        counted: bool,
         batch: *Batch,
 
         const Self = @This();
@@ -253,14 +267,16 @@ pub fn add(
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
             if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
-            return switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
-                .new, .held => .into,
-                .gone, .refused => .over,
-            };
+            switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
+                .new => if (r.counted) try r.n.budget.seed(r.io, entry.path),
+                .held => {},
+                .gone, .refused => return .over,
+            }
+            return .into;
         }
     };
-    var registering: Registering = .{ .n = n, .io = io, .id = id, .batch = batch };
-    walk.tree(*Registering, Registering.visit, n.gpa, io, abs_path, &registering) catch |err| switch (err) {
+    var registering: Registering = .{ .n = n, .io = io, .id = id, .counted = counting == .counted, .batch = batch };
+    walk.tree(*Registering, Registering.visit, n.gpa, io, root, &registering) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.Unexpected,
@@ -316,31 +332,8 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 
     // A watch that has stopped holds nothing, its root included, and a new
     // filter does not start it again.
-    if (watch.recursive and watch.target == .directory and n.ownsPath(id, watch.root)) {
-        const Registering = struct {
-            n: *Inotify,
-            io: Io,
-            id: WatchId,
-            batch: *Batch,
-
-            const Self = @This();
-
-            fn visit(r: *Self, entry: walk.Entry) !walk.Step {
-                if (entry.kind != .directory or try r.n.pruned(r.io, r.id, entry.path)) return .over;
-                switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
-                    .new => try r.n.budget.seed(r.io, entry.path),
-                    .held => {},
-                    .gone, .refused => return .over,
-                }
-                return .into;
-            }
-        };
-        var registering: Registering = .{ .n = n, .io = io, .id = id, .batch = batch };
-        walk.tree(*Registering, Registering.visit, n.gpa, io, watch.root, &registering) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => return error.Unexpected,
-        };
+    if (watch.recursive and watch.target == .directory and n.rootDescriptor(id) != null) {
+        try n.coverTree(io, id, watch.root, .counted, batch);
     }
     // Every registration is decided before any is dropped: a question that
     // fails leaves the watch to the rollback above.
@@ -364,12 +357,51 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     previous.deinit();
 }
 
-fn ownsPath(n: *const Inotify, id: WatchId, subject: []const u8) bool {
-    for (n.wds.values()) |*registration| {
-        const owner = registration.owner(id) orelse continue;
-        if (path_cmp.eql(owner.path, subject)) return true;
+/// Makes what the watch `id` has registered what its tree holds now, after
+/// the records that would have said so were lost: a directory made
+/// meanwhile is registered, one moved is registered under its new name, one
+/// gone is released. A root that is no longer at its name ends the watch,
+/// which `unwatched` says: no record of it is coming.
+///
+/// Changes read after this and made before it are already in what it
+/// found. Each leaves the registrations as the change does, so the last
+/// one about a name leaves them as they should be.
+fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!void {
+    const watch = n.watches.get(id) orelse return;
+    const root_wd = n.rootDescriptor(id) orelse return;
+    if (!n.leadsTo(watch.root, root_wd)) {
+        try batch.push(n.gpa, io, id, watch.root, .unwatched, watch.target);
+        n.retire(id);
+        return;
     }
-    return false;
+    if (!watch.recursive or watch.target != .directory) return;
+
+    // From the last: what a release moves into a freed place has been
+    // looked at already, or is still to be.
+    var i: usize = n.wds.count();
+    while (i > 0) : (i = @min(i, n.wds.count())) {
+        i -= 1;
+        const owner = n.wds.values()[i].owner(id) orelse continue;
+        if (n.leadsTo(owner.path, n.wds.keys()[i])) continue;
+        // With everything below it: a name through one that has gone is
+        // not a name in this tree, wherever it leads.
+        const gone = try n.gpa.dupe(u8, owner.path);
+        defer n.gpa.free(gone);
+        n.forgetSubtree(id, gone);
+        n.budget.forget(gone);
+    }
+    try n.coverTree(io, id, watch.root, .counted, batch);
+}
+
+/// The kernel watch on the root of `id`, or null when the watch has
+/// stopped.
+fn rootDescriptor(n: *const Inotify, id: WatchId) ?i32 {
+    const watch = n.watches.getPtr(id) orelse return null;
+    for (n.wds.keys(), n.wds.values()) |wd, *registration| {
+        const owner = registration.owner(id) orelse continue;
+        if (path_cmp.eql(owner.path, watch.root)) return wd;
+    }
+    return null;
 }
 
 /// Whether the kernel still watches `dir` for a watch that is left, so
@@ -542,6 +574,9 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         for (n.watches.keys(), n.watches.values()) |id, watch| {
             try batch.push(n.gpa, io, id, watch.root, .overflow, watch.target);
         }
+        // Before the caller is handed the overflow and looks again, so
+        // that a change made after its look is reported.
+        for (n.watches.keys()) |id| try n.rescan(io, id, batch);
         return;
     }
     // Copied: what a record says changes the registrations.

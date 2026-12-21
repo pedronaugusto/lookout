@@ -166,6 +166,13 @@ that the loop absorbs.
   watcher instead.
 - **fanotify is left out**: it needs `CAP_SYS_ADMIN`, which a library cannot ask
   of its program.
+- **`inotify`'s registrations are lookout's to keep, so an overflow remakes
+  them.** The kernel watches an inode and lookout keeps the name each watch has
+  for it, moved by the records that say so. When the queue overflows those
+  records are lost, so each recursive watch is walked again before `overflow`
+  is handed out: the caller looks at the tree once, and everything after its
+  look is reported. A root found gone from its name ends the watch as
+  `unwatched`, since the record that would have said how is lost too.
 - **`ReadDirectoryChangesW` is read through a completion port** with one handle
   per watch, opened with `FILE_SHARE_DELETE` so watching a directory does not
   stop anyone deleting it. A completion port is not waitable by another loop,
