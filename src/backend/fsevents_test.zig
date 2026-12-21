@@ -279,6 +279,48 @@ fn stopDeliveries(f: *FsEvents, stream: anytype) void {
     access.emptyArrival(f);
 }
 
+test "a file remade under an excluded name and renamed over a watched one is reported" {
+    // What was remembered at the excluded name is the file before it was
+    // remade, so the two halves are not taken for one rename. The half at
+    // the watched name, on which the system keeps an old creation, still
+    // says that another file is there.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    for ([_][]const u8{ "next.new", "saved.txt" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "one" });
+    const next = try std.Io.Dir.path.join(gpa, &.{ root, "next.new" });
+    defer gpa.free(next);
+    const saved = try std.Io.Dir.path.join(gpa, &.{ root, "saved.txt" });
+    defer gpa.free(saved);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .filter = .{ .only = &.{"*.txt"} } });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try testing.expect(f.known.contains(.{ .id = id, .path = next }));
+
+    try tmp.dir.deleteFile(io, "next.new");
+    try tmp.dir.writeFile(io, .{ .sub_path = "next.new", .data = "two" });
+    try tmp.dir.rename("next.new", tmp.dir, "saved.txt", io);
+    try synthesize(gpa, stream, &.{
+        .{ .path = next, .flags = flag.item_created | flag.item_removed | flag.item_renamed },
+        .{ .path = saved, .flags = flag.item_created | flag.item_renamed },
+    });
+    try access.drain(f, io, &watcher.batch);
+    try access.resolveHeld(f, io, &watcher.batch);
+
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.created, watcher.batch.events.items[0].kind);
+    try testing.expectEqualStrings(saved, watcher.batch.events.items[0].path);
+}
+
 test "a rename whose halves arrive in two deliveries is one rename" {
     // FSEvents puts both halves of a rename in one delivery unless a
     // burst is long enough to split them, and then the old name ends one

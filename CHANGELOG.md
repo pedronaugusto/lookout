@@ -34,7 +34,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `kqueue` and `poll`, a file saved by renaming another over it and a directory deleted and made again at the same name inside one window go on being watched: the new object is registered in place of the old one, the directory's contents are reported `created`, and it is itself `removed`, as any path removed and made again in one window is.
 - On `poll`, a watched directory replaced by another at its name is reported `removed` and stops, as on `kqueue` and `inotify`.
 - On `kqueue` and `poll`, a subdirectory of a recursive watch that may no longer be read is reported `unwatched` and let go of, as one unreadable when the watch was added is. A polled root that cannot be looked at no longer keeps the watcher's other watches, polled or native, from being looked at: what they found is handed out, and `poll` returns the error when there is nothing else to report.
-- On FSEvents, two halves of renames in one delivery are one `renamed` only when the file at the new name is the one last seen at the old name: a file moved out of the watch and another moved in are `removed` and `created`. Where lookout does not know which file the old name held, the halves still pair.
+- On FSEvents, two halves of renames in one delivery are one `renamed` only when the file at the new name is the one last seen at the old name: a file moved out of the watch and another moved in are `removed` and `created`. Where lookout does not know which file the old name held, the halves still pair. A file renamed over a watched one, its other half not paired, is `created` whenever another file is there than the one last seen, whatever older flags the system keeps on the name.
 
 ## [0.8.2] - 2026-12-20
 

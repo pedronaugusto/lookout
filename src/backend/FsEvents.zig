@@ -1500,7 +1500,8 @@ fn reportPlain(
         try f.recount(io, batch, record.path, .appeared, stream);
         return;
     }
-    if (record.flags & (flag.item_removed | flag.item_renamed) != 0) try f.identify(io, record.id, record.path);
+    const another = record.flags & (flag.item_removed | flag.item_renamed) != 0 and
+        try f.replaced(io, record.id, record.path);
     // Both flags on a path that still exists and was already known mean
     // that the old entry left and another now occupies its name. Removal
     // wins inside a coalescing window so the caller knows to read it anew.
@@ -1535,13 +1536,15 @@ fn reportPlain(
             trace.log("fsevents push attributes path={s}", .{record.path});
             try batch.push(f.gpa, io, record.id, record.path, .attributes, .file);
         } else if (record.renamed() and
-            record.flags & (flag.item_created | flag.item_removed) == 0)
+            (another or record.flags & (flag.item_created | flag.item_removed) == 0))
         {
             // A rename half alone, on a name that was there and still
-            // is, and nothing else said about it: something was renamed
-            // over the file from a name this watch does not see -- outside
-            // it, or excluded by its filter. The file is a new one, and
-            // `inotify` and Windows say `created` for the same move.
+            // is, and nothing else said about it, or another file there
+            // than the one last seen: something was renamed over the file
+            // from a name this watch does not see -- outside it, or
+            // excluded by its filter -- or from one remade since it was
+            // last seen. The file is a new one, and `inotify` and Windows
+            // say `created` for the same move.
             trace.log("fsevents push created renamed-over path={s}", .{record.path});
             try batch.push(f.gpa, io, record.id, record.path, .created, .file);
         } else {
@@ -1810,6 +1813,16 @@ fn rememberObject(f: *FsEvents, id: WatchId, subject: []const u8, meta: ?Initial
 fn identify(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!void {
     const known = f.known.getPtr(.{ .id = id, .path = subject }) orelse return;
     known.inode = try inodeAt(io, subject);
+}
+
+/// `identify`, and whether another object than the one last seen there is
+/// at the path now. False where either is not known.
+fn replaced(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!bool {
+    const known = f.known.getPtr(.{ .id = id, .path = subject }) orelse return false;
+    const last = known.inode;
+    try f.identify(io, id, subject);
+    const now = known.inode orelse return false;
+    return now != (last orelse return false);
 }
 
 /// Records a path not yet known and returns its slot, in one lookup:
