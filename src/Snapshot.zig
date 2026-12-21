@@ -224,6 +224,12 @@ pub fn accept(s: *Snapshot, gpa: Allocator, next: *Snapshot) void {
     next.* = undefined;
 }
 
+/// Takes `name` out of the listing, so that the next one finds it new.
+pub fn forget(s: *Snapshot, gpa: Allocator, name: []const u8) void {
+    const entry = s.entries.fetchSwapRemove(name) orelse return;
+    gpa.free(entry.key);
+}
+
 /// Reads a listing without advancing the snapshot it will be compared to.
 /// If it is truncated, keeps the remembered entries: an omitted name is
 /// not evidence of a removal. The caller owns the result.

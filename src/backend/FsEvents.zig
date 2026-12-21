@@ -50,6 +50,7 @@ const name_policy = @import("../identity.zig");
 const CompiledFilter = @import("../CompiledFilter.zig");
 const buffer = @import("../buffer.zig");
 const path_cmp = @import("../path.zig");
+const refusal = @import("../refusal.zig");
 const records = @import("fsevents/records.zig");
 const trace = @import("../trace.zig");
 const walk = @import("../walk.zig");
@@ -133,8 +134,15 @@ const Awake = aegis.units.Instant(.awake, .nanosecond, i96);
 /// A watch's seeding walk, while it is under way.
 const Seeding = struct {
     walker: walk.Walker,
-    /// The walk found a directory on another device. See `seedSlice`.
-    cross_device: bool = false,
+    /// The first directory the walk found on another device, owned. See
+    /// `seedSlice`.
+    mount: ?[]u8 = null,
+
+    fn deinit(s: *Seeding, gpa: Allocator) void {
+        s.walker.deinit(gpa);
+        if (s.mount) |mount| gpa.free(mount);
+        s.* = undefined;
+    }
 };
 
 /// Fresh streams replay a conservative device boundary. Remember the initial
@@ -310,6 +318,9 @@ pub const Stream = struct {
     volume: Volume,
     /// False for host streams covering scopes with more than one device.
     persistent: bool,
+    /// A mount this stream does not see past, owned, while the stream that
+    /// would is refused in passing. See `crossMount`.
+    mount: ?[]u8 = null,
     /// The path the caller named, absolute and canonical.
     root: []u8,
     /// Which paths under the stream's own root this watch is about.
@@ -487,7 +498,7 @@ fn latencySeconds(ms: u32) f64 {
 pub fn deinit(f: *FsEvents, io: Io) void {
     for (f.streams.values()) |stream| f.destroy(stream);
     f.streams.deinit(f.gpa);
-    for (f.seeding.values()) |*seeding| seeding.walker.deinit(f.gpa);
+    for (f.seeding.values()) |*seeding| seeding.deinit(f.gpa);
     f.seeding.deinit(f.gpa);
     f.staging.deinit(f.gpa);
     if (f.restarting) |*checkpoint| checkpoint.deinit();
@@ -525,6 +536,8 @@ pub fn fd(f: *const FsEvents) ?posix.fd_t {
 pub fn capture(f: *const FsEvents, gpa: Allocator, batch: *const Batch, include_ready: bool, roots: []const contract.WatchInfo) Allocator.Error!?Checkpoint {
     if (f.staging.items.len != 0 or f.staging_overflowed) return null;
     if (f.seeding.count() != 0) return null;
+    // Nor is there one while a mount waits for the stream that sees past it.
+    if (f.owes()) return null;
     var watches: std.ArrayList(checkpoint_format.Watch) = .empty;
     defer watches.deinit(gpa);
     defer for (watches.items) |watch| {
@@ -656,10 +669,10 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
         error.Canceled => return error.Canceled,
         else => return error.Unexpected,
     }) {}
-    if (f.seeding.fetchOrderedRemove(id)) |seeding| {
-        var walker = seeding.value.walker;
-        walker.deinit(f.gpa);
-        if (seeding.value.cross_device) return error.InvalidCheckpoint;
+    if (f.seeding.fetchOrderedRemove(id)) |entry| {
+        var seeding = entry.value;
+        defer seeding.deinit(f.gpa);
+        if (seeding.mount != null) return error.InvalidCheckpoint;
     }
     if (stream.resume_index) |index| {
         const saved = f.restarting.?.state.value.watches[index];
@@ -857,6 +870,60 @@ fn useLiveStream(f: *FsEvents, io: Io, id: WatchId) contract.AddError!void {
     f.destroy(old);
 }
 
+/// Takes the watch `id` to a stream that sees past the mount at `at`, and
+/// answers whether it has one. The caller says `overflow`.
+///
+/// Refused, the stream it had goes on and does not see past the mount. For
+/// the moment, `retry` asks again; for good, the mount is a hole. Neither is
+/// returned: the records of a delivery are every watch's, and an error would
+/// have them read again by each poll for as long as it lasts.
+fn crossMount(f: *FsEvents, io: Io, id: WatchId, at: []const u8, batch: *Batch) contract.PollError!bool {
+    const stream = f.streams.get(id).?;
+    f.useLiveStream(io, id) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // What a stream that would not start is called, and the system
+            // does not say why it would not: asked again.
+            error.WatchLimitReached => {},
+            else => if (refusal.lasts(err)) {
+                if (path_cmp.within(stream.root, at) and !path_cmp.eql(stream.root, at))
+                    try batch.push(f.gpa, io, id, at, .unwatched, .directory);
+                return false;
+            },
+        }
+        if (stream.mount == null) stream.mount = try f.gpa.dupe(u8, at);
+        return false;
+    };
+    return true;
+}
+
+/// Whether a stream that would see past a mount was refused in passing, and
+/// is to be asked for again: `retry`.
+pub fn owes(f: *const FsEvents) bool {
+    for (f.streams.values()) |stream| if (stream.mount != null) return true;
+    return false;
+}
+
+/// Asks again for each stream refused in passing. One that starts says
+/// `overflow` once more: nothing told what changed past the mount before.
+pub fn retry(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
+    // A stream takes the place of the one it follows: no entry moves.
+    for (f.streams.keys()) |id| {
+        const before = f.streams.get(id).?;
+        const at = before.mount orelse continue;
+        before.mount = null;
+        const crossed = f.crossMount(io, id, at, batch) catch |err| {
+            before.mount = at;
+            return err;
+        };
+        f.gpa.free(at);
+        if (!crossed) continue;
+        const stream = f.streams.get(id).?;
+        try batch.push(f.gpa, io, id, stream.root, .overflow, stream.rootTarget());
+    }
+}
+
 /// Hands the delivery thread every event fseventsd holds for any stream,
 /// its latency window notwithstanding: `FSEventStreamFlushSync` returns only
 /// once the callback has run for each. The next drain reads them. An event
@@ -871,9 +938,9 @@ pub fn flush(f: *FsEvents) void {
 pub fn remove(f: *FsEvents, io: Io, id: WatchId) void {
     _ = io; // Every backend takes it; this one closes nothing through it.
     const entry = f.streams.fetchSwapRemove(id) orelse return;
-    if (f.seeding.fetchOrderedRemove(id)) |seeding| {
-        var walker = seeding.value.walker;
-        walker.deinit(f.gpa);
+    if (f.seeding.fetchOrderedRemove(id)) |old| {
+        var seeding = old.value;
+        seeding.deinit(f.gpa);
     }
     f.budget.release(*const FsEvents, stillCounted, entry.value.root, f);
     f.forgetWatch(id);
@@ -959,7 +1026,7 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
     f.budget.reread(NewlyReached, NewlyReached.includes, io, .{ .reached = &reached });
     if (walker) |fresh| {
         if (f.seeding.fetchOrderedRemove(id)) |old| {
-            var stale = old.value.walker;
+            var stale = old.value;
             stale.deinit(f.gpa);
         }
         f.seeding.putAssumeCapacity(id, .{ .walker = fresh });
@@ -1001,6 +1068,7 @@ fn destroy(f: *FsEvents, stream: *Stream) void {
     std.c.dispatch.sync_f(f.queue, null, settled);
     stream.volume.deinit(f.gpa);
     if (stream.before) |*before| before.deinit(f.gpa);
+    if (stream.mount) |mount| f.gpa.free(mount);
     f.gpa.free(stream.root);
     stream.filter.deinit();
     f.gpa.destroy(stream);
@@ -1226,15 +1294,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         if (stream.scope != .tree or !stream.concerns(record.path)) continue;
         if (!stream.persistent) continue;
         try batch.push(f.gpa, io, record.id, stream.root, .overflow, stream.rootTarget());
-        f.useLiveStream(io, record.id) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            // The stream goes on, and does not see past the mount. Said of
-            // the mount and not returned: the records of this delivery are
-            // every watch's, and an error would have them read again by
-            // each poll for as long as it lasts.
-            else => try batch.push(f.gpa, io, record.id, if (path_cmp.within(stream.root, record.path)) record.path else stream.root, .unwatched, .directory),
-        };
+        _ = try f.crossMount(io, record.id, record.path, batch);
     }
     f.staging.clearRetainingCapacity();
     f.staging_overflowed = false;
@@ -2022,7 +2082,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
         f: *FsEvents,
         io: Io,
         stream: *const Stream,
-        cross_device: *bool,
+        mount: *?[]u8,
 
         const Self = @This();
 
@@ -2036,14 +2096,18 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
                 const name = try s.f.gpa.dupeSentinel(u8, entry.path, 0);
                 defer s.f.gpa.free(name);
                 const device = Volume.deviceOf(name) orelse {
-                    s.cross_device.* = true;
+                    try s.crosses(entry.path);
                     return .over;
                 };
-                if (device != s.stream.volume.device) s.cross_device.* = true;
+                if (device != s.stream.volume.device) try s.crosses(entry.path);
             }
             trace.log("fsevents seed remembered {s}", .{entry.path});
             try s.f.rememberInitial(s.io, s.stream, entry.path, entry.meta);
             return if (s.stream.scope == .tree) .into else .over;
+        }
+
+        fn crosses(s: *const Self, at: []const u8) Allocator.Error!void {
+            if (s.mount.* == null) s.mount.* = try s.f.gpa.dupe(u8, at);
         }
     };
     // Counted from this listing: the walk is the truth of what a folder
@@ -2054,7 +2118,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
     if (walker.done()) return false;
     try f.budget.begin(walker.frontier.items[walker.next]);
     defer f.budget.end();
-    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .cross_device = &seeding.cross_device };
+    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .mount = &seeding.mount };
     return walker.step(*const Seeding_, true, Seeding_.visit, f.gpa, io, &seeder);
 }
 
@@ -2096,15 +2160,12 @@ fn seed(f: *FsEvents, io: Io, batch: *Batch, whole: bool) contract.PollError!boo
         dirs += 1;
         if (!more) {
             var seeding = f.seeding.fetchOrderedRemove(id).?.value;
-            seeding.walker.deinit(f.gpa);
+            defer seeding.deinit(f.gpa);
             const stream = f.streams.get(id).?;
             trace.log("fsevents seeded watch={d} known={d}", .{ id.raw(), f.known.count() });
-            if (seeding.cross_device) {
+            if (seeding.mount) |mount| {
                 try batch.push(f.gpa, io, id, stream.root, .overflow, stream.rootTarget());
-                f.useLiveStream(io, id) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.Unexpected,
-                };
+                _ = try f.crossMount(io, id, mount, batch);
             }
             continue;
         }

@@ -42,6 +42,7 @@ const identity = @import("../identity.zig");
 const CompiledFilter = @import("../CompiledFilter.zig");
 const buffer = @import("../buffer.zig");
 const path_cmp = @import("../path.zig");
+const refusal = @import("../refusal.zig");
 const records = @import("windows/records.zig");
 const timing = @import("../timing.zig");
 const trace = @import("../trace.zig");
@@ -154,6 +155,12 @@ pub const Watch = struct {
     completion: ?Completion = null,
     reported: bool = false,
     cursor: ?records.Iterator = null,
+    /// The next read was refused in passing, and the caller was told. The
+    /// completion before it is kept, for `retry` to finish.
+    unarmed: bool = false,
+    /// Whether the root's name still leads to `handle` could not be asked
+    /// for the moment, and the caller was told. `retry` asks.
+    unasked: bool = false,
 
     /// The target of a path this watch has just lost. A watch on a file
     /// only ever reports its root, whose type it remembers; a watch on a
@@ -563,6 +570,8 @@ fn take(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Tim
         w.retireEnded();
         // A completion already taken is ready whether or not one ended since.
         for (w.watches.values()) |watch| {
+            // `retry` finishes that one.
+            if (watch.unarmed) continue;
             if (watch.completion == null and watch.request.ended()) watch.completion = .of(watch.request.take());
             if (watch.completion != null) {
                 try w.complete(io, watch, batch);
@@ -592,21 +601,7 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
             w.discard(id);
             return;
         } else {
-            if (watch.only == null) switch (rootState(io, watch)) {
-                .stands => {},
-                .gone => {
-                    try w.resolveRemoval(io, watch, batch);
-                    try batch.push(w.gpa, io, id, watch.root, .removed, .directory);
-                    w.discard(id);
-                    return;
-                },
-                .moved, .unknown => {
-                    try w.resolveRemoval(io, watch, batch);
-                    try batch.push(w.gpa, io, id, watch.root, .unwatched, .directory);
-                    w.discard(id);
-                    return;
-                },
-            };
+            if (!try w.rooted(io, watch, batch)) return;
             if (completion.transferred == 0) {
                 try w.resolveRemoval(io, watch, batch);
                 try batch.push(w.gpa, io, id, watch.root, .overflow, .directory);
@@ -626,7 +621,53 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
         watch.completion = null;
         watch.reported = false;
         watch.cursor = null;
+        watch.unarmed = false;
     }
+}
+
+/// Whether something was refused in passing, and is to be asked again:
+/// `retry`.
+pub fn owes(w: *const Windows) bool {
+    for (w.watches.values()) |watch| if (watch.unarmed or watch.unasked) return true;
+    return false;
+}
+
+/// Asks again what was refused in passing. The kernel has kept the changes
+/// made meanwhile for the read posted here, or completes it empty, which is
+/// the `overflow` of too many.
+pub fn retry(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
+    var i: usize = 0;
+    while (i < w.watches.count()) {
+        const id = w.watches.keys()[i];
+        const watch = w.watches.values()[i];
+        if ((!watch.unasked or try w.rooted(io, watch, batch)) and watch.unarmed) try w.complete(io, watch, batch);
+        // A watch that ended gave its place to another.
+        if (i < w.watches.count() and w.watches.keys()[i] == id) i += 1;
+    }
+}
+
+/// Whether `watch` goes on, its root's name still leading to its handle, or
+/// not saying for the moment. False when it is over: it has been told so,
+/// and freed.
+fn rooted(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!bool {
+    if (watch.only != null) return true;
+    const kind: lookout.Kind = switch (rootState(io, watch)) {
+        .stands => {
+            watch.unasked = false;
+            return true;
+        },
+        .unasked => {
+            if (!watch.unasked) try batch.push(w.gpa, io, watch.id, watch.root, .overflow, .directory);
+            watch.unasked = true;
+            return true;
+        },
+        .gone => .removed,
+        .moved, .unknown => .unwatched,
+    };
+    try w.resolveRemoval(io, watch, batch);
+    try batch.push(w.gpa, io, watch.id, watch.root, kind, .directory);
+    w.discard(watch.id);
+    return false;
 }
 
 /// Whether a watch holds a removal for its next read to decide.
@@ -652,13 +693,16 @@ fn resolveRemoval(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.Po
     w.gpa.free(gone);
 }
 
-const RootState = enum { stands, moved, gone, unknown };
+/// `unasked` when the name was refused in passing, and the handle does not
+/// say the directory is gone.
+const RootState = enum { stands, moved, gone, unknown, unasked };
 
 fn rootState(io: Io, watch: *const Watch) RootState {
-    const named = Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false }) catch {
+    const named = Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false }) catch |err| {
         const opened: Io.File = .{ .handle = watch.handle, .flags = .{ .nonblocking = true } };
-        const held = opened.stat(io) catch return .unknown;
-        return if (held.nlink == 0) .gone else .moved;
+        const held = opened.stat(io) catch return if (refusal.lasts(err)) .unknown else .unasked;
+        if (held.nlink == 0) return .gone;
+        return if (refusal.lasts(err)) .moved else .unasked;
     };
     return if (named.inode == watch.root_inode) .stands else .moved;
 }
@@ -690,9 +734,18 @@ fn lost(w: *Windows, io: Io, watch: *const Watch) void {
 /// That used to be swallowed, which left the caller with a live watch id
 /// over a tree that had gone quiet; now the watch is dropped and the
 /// root is reported as `lookout.Kind.unwatched`, which is what it is.
+///
+/// Only a system out of resources is asked again, by `retry`. A code nobody
+/// has a name for ends the watch here, where elsewhere it passes: a read
+/// never posted is a watch that never speaks again.
 fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!bool {
     w.arm(watch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.SystemResources => {
+            if (!watch.unarmed) try batch.push(w.gpa, io, watch.id, watch.root, .overflow, .directory);
+            watch.unarmed = true;
+            return false;
+        },
         else => {
             const root = try w.gpa.dupe(u8, watch.root);
             defer w.gpa.free(root);

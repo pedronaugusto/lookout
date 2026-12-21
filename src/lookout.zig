@@ -33,6 +33,7 @@ const Links = @import("Links.zig");
 const Tree = @import("Tree.zig");
 const walk = @import("walk.zig");
 const path_cmp = @import("path.zig");
+const refusal = @import("refusal.zig");
 const fs_type = @import("filesystem.zig");
 const contract = @import("watch_contract.zig");
 const backends = @import("backend.zig");
@@ -306,6 +307,12 @@ pub const Watcher = struct {
     /// looked at: a `poll` that failed between the two left it, and the
     /// next one collects it before anything else.
     uncollected: bool = false,
+    /// When what the system refused in passing is looked at again, and how
+    /// long after that the next look is. Null while nothing is. See `owes`.
+    again: ?Io.Timeout = null,
+    again_ms: u32 = refusal.again_ms,
+    /// Whether that time has come, and no `collect` has seen it yet.
+    due: bool = false,
     /// Overflow notices `poll` has handed out. See `Stats.overflows`.
     overflows: u64 = 0,
     /// What `poll` has handed out, with `Options.history`. Heap-allocated
@@ -351,6 +358,9 @@ pub const Watcher = struct {
         /// refilter to ignore files that was refused half way, which the
         /// caller was told: only the next refilter may put it in force.
         taken: bool = true,
+        /// Whether a refilter to what the files now say was refused in
+        /// passing, and the caller was told.
+        owed: bool = false,
 
         fn deinit(i: *Ignore, io: Io) void {
             i.spec.deinit();
@@ -405,6 +415,10 @@ pub const Watcher = struct {
         /// until the watch is parked again, so a `poll` that failed on the
         /// way leaves it for the next.
         unseated: bool = false,
+        /// What the last look for the path came to. `waiting` when the
+        /// system would not have it made, or a watch taken, for the moment:
+        /// the caller was told, and nothing is tried before it is due.
+        refused: enum { no, waiting, again } = .no,
         /// The one entry of `anchor` that leads to `target`, which is the
         /// only thing the ancestor watch is about.
         next: []const u8,
@@ -448,17 +462,18 @@ pub const Watcher = struct {
 
     /// Errors `poll` can return.
     ///
-    /// A watched path that can no longer be read is not one of them: it is
-    /// said of its own watch, as `Kind.unwatched`, and the others go on.
-    /// See `Kind.unwatched`.
+    /// A path that cannot be looked at is not one of them, a followed link
+    /// among them: it is said of its own watch, and the others go on. As
+    /// `Kind.unwatched` when the refusal lasts (not there, not a directory,
+    /// not this process's to read), and as `Kind.overflow` when it passes
+    /// (no descriptor left, no memory, a read that failed): the watch stays
+    /// and the look is made again.
     ///
     /// One set for every backend, and true for every one of them.
     /// `error.Canceled` is in it because `poll` is a cancellation point on
     /// all five: see `poll` for where. The backend is chosen when the
     /// watcher is made, not when the program is compiled, so a set per
-    /// backend would be a set per value of `Options.backend`. The
-    /// file-system errors in it are a followed link's: what looking at the
-    /// link or where it leads failed with, past its not being there.
+    /// backend would be a set per value of `Options.backend`.
     pub const PollError = contract.PollError;
 
     /// A system call failed with a code lookout does not model. This is
@@ -881,7 +896,8 @@ pub const Watcher = struct {
     /// rejected checkpoint becomes explicit loss followed by a fresh watch.
     /// An ancestor the system will not register ends the wait with
     /// `Kind.unwatched` against the path, and `false`: the caller stops
-    /// waiting for it, as for a path another watch turned out to have.
+    /// waiting for it, as for a path another watch turned out to have. One
+    /// refused for the moment leaves the watch where it was: `putOff`.
     fn reanchorPending(w: *Watcher, io: Io, p: *Pending) PollError!bool {
         var ids = w.ids;
         w.anchorPending(io, p, &ids) catch |err| switch (err) {
@@ -895,13 +911,42 @@ pub const Watcher = struct {
                     // A token names a root once (Checkpoint.parse), and
                     // resetCheckpoint used it.
                     error.InvalidCheckpoint => unreachable,
-                    else => return w.abandonPending(io, p),
+                    else => |refused| return w.wayRefused(io, p, refused),
                 };
             },
-            else => return w.abandonPending(io, p),
+            else => |refused| return w.wayRefused(io, p, refused),
         };
         w.ids = ids;
         return true;
+    }
+
+    /// What becomes of a watch whose way down was `refused`: as
+    /// `reanchorPending` answers.
+    fn wayRefused(w: *Watcher, io: Io, p: *Pending, refused: AddError) Batch.PushError!bool {
+        if (!passes(refused)) return w.abandonPending(io, p);
+        try w.putOff(io, p);
+        return true;
+    }
+
+    /// Leaves `p` waiting where it is, to be looked at again later, the
+    /// system having refused it something for the moment. `Kind.overflow`
+    /// says so against its path, once for as long as that goes on.
+    fn putOff(w: *Watcher, io: Io, p: *Pending) Batch.PushError!void {
+        if (p.refused == .no) try w.batch.push(w.gpa, io, p.id, p.target, .overflow, .unknown);
+        p.refused = .waiting;
+    }
+
+    /// Whether a registration refused with `refused` may be taken later.
+    /// See `refusal.lasts`, which knows nothing of what is lookout's own to
+    /// refuse.
+    fn passes(refused: AddError) bool {
+        return switch (refused) {
+            error.IdExhausted, error.PathAlreadyWatched, error.InvalidCheckpoint, error.InvalidPattern, error.PatternTooLong => false,
+            // A limit an administrator sets on Linux. Elsewhere it is what
+            // the kernel being out of something is called.
+            error.WatchLimitReached => builtin.target.os.tag != .linux,
+            else => !refusal.lasts(refused),
+        };
     }
 
     /// Stops waiting for a path whose way down could not be watched.
@@ -949,12 +994,19 @@ pub const Watcher = struct {
         var i: usize = 0;
         while (i < w.pending.items.len) {
             const p = w.pending.items[i];
-            if (try exists(io, p.target)) {
+            if (p.refused == .waiting) {
+                if (!w.due) {
+                    i += 1;
+                    continue;
+                }
+                p.refused = .again;
+            }
+            if (try w.appeared(io, p, p.target)) {
                 if (try w.promotePending(io, p)) {
                     _ = w.pending.orderedRemove(i);
                     continue;
                 }
-            } else if (p.unseated or try exists(io, p.next) or !try anchorStands(io, p)) {
+            } else if (p.refused != .waiting and (p.unseated or try exists(io, p.next) or !try anchorStands(io, p))) {
                 // Something appeared on the way down, or the ancestor the
                 // watch was parked on is itself gone, whether or not
                 // another folder has its name. Either way the parking
@@ -977,10 +1029,22 @@ pub const Watcher = struct {
                         _ = w.pending.orderedRemove(i);
                         continue;
                     }
-                } else if (p.anchor != null and try exists(io, p.next)) continue;
+                } else if (p.refused != .waiting and p.anchor != null and try exists(io, p.next)) continue;
             }
+            if (p.refused == .again) p.refused = .no;
             i += 1;
         }
+    }
+
+    /// Whether the path `p` waits for is there. One that cannot be looked at
+    /// for the moment is not, and is looked for again: `putOff`.
+    fn appeared(w: *Watcher, io: Io, p: *Pending, target: []const u8) PollError!bool {
+        _ = Io.Dir.cwd().statFile(io, target, .{}) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            if (!refusal.lasts(err)) try w.putOff(io, p);
+            return false;
+        };
+        return true;
     }
 
     fn anchorStands(io: Io, p: *const Pending) Io.Cancelable!bool {
@@ -990,9 +1054,10 @@ pub const Watcher = struct {
 
     /// Swaps the ancestor watch for the real one and reports the path
     /// appearing. `false` when the path was gone again before it could be
-    /// registered, which parks it again. A path that is there and refused,
-    /// or a way down that cannot be watched, ends the wait with
-    /// `Kind.unwatched` and is `true`.
+    /// registered, which parks it again, or refused only for the moment,
+    /// which leaves it parked. A path that is there and refused, or a way
+    /// down that cannot be watched, ends the wait with `Kind.unwatched` and
+    /// is `true`.
     ///
     /// A path that is, once it is there, one another watch already has
     /// -- reached through a symbolic link that appeared on the way -- is
@@ -1097,8 +1162,13 @@ pub const Watcher = struct {
     /// checkpoint was refused and is now reset, parks again and `false`:
     /// the next look registers it. A path still there cannot be watched:
     /// nothing below the ancestor would say so later, so the wait ends
-    /// with `Kind.unwatched` against it, and `true`.
+    /// with `Kind.unwatched` against it, and `true`. One refused for the
+    /// moment is tried again later: `putOff`, and `false`.
     fn promotionRefused(w: *Watcher, io: Io, p: *Pending, refused: AddError) PollError!bool {
+        if (passes(refused)) {
+            try w.putOff(io, p);
+            return false;
+        }
         const standing = switch (refused) {
             error.FileNotFound, error.NotDir, error.InvalidCheckpoint => false,
             else => try exists(io, p.target),
@@ -1439,8 +1509,9 @@ pub const Watcher = struct {
     /// would be lost, and the `poll` backend protects its scans the same
     /// way. Here is where a cancellation that arrived during any of that is
     /// reported, with everything the wait read already in the batch.
-    fn wait(w: *Watcher, io: Io, until: Io.Timeout) PollError!void {
+    fn wait(w: *Watcher, io: Io, caller_until: Io.Timeout) PollError!void {
         w.uncollected = true;
+        const until = try w.askAgain(io, caller_until);
         const mixed = w.polling.registrationCount() != 0;
         if (mixed) {
             const before = w.batch.revision;
@@ -1456,6 +1527,46 @@ pub const Watcher = struct {
         }
         if (mixed) try w.polling.scan(io, &w.batch);
         try io.checkCancel();
+    }
+
+    /// Whether the system refused something in passing that is to be asked
+    /// again: a directory in a watch, a followed link, a parked watch's
+    /// path, what the ignore files now admit. A watch the `poll` backend
+    /// holds is not among them: its next scan asks.
+    fn owes(w: *const Watcher) bool {
+        for (w.pending.items) |p| if (p.refused != .no) return true;
+        for (w.following.items) |links| if (links.owed) return true;
+        for (w.table.values()) |held| if (held.ignore) |ignore| if (ignore.owed) return true;
+        return switch (w.impl) {
+            inline else => |*impl| impl.owes(),
+        };
+    }
+
+    /// Asks again, when it is due, what the system refused in passing, and
+    /// answers how long the wait may be: no longer than until the next look
+    /// is due, and not at all when this one was, which the `collect` after
+    /// it has to see. See `refusal`.
+    fn askAgain(w: *Watcher, io: Io, until: Io.Timeout) PollError!Io.Timeout {
+        if (!w.owes()) {
+            w.again = null;
+            w.again_ms = refusal.again_ms;
+            return until;
+        }
+        const at = w.again orelse {
+            const first = timing.within(w.again_ms).toDeadline(io);
+            w.again = first;
+            return timing.soonest(io, until, first);
+        };
+        if (!timing.expired(io, at)) return timing.soonest(io, until, at);
+        w.again_ms = @min(w.again_ms * 2, refusal.again_most_ms);
+        w.again = timing.within(w.again_ms).toDeadline(io);
+        w.due = true;
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        switch (w.impl) {
+            inline else => |*impl| try impl.retry(io, &w.batch),
+        }
+        return timing.within(0);
     }
 
     /// What every round of `poll` does with what a backend has just
@@ -1479,6 +1590,7 @@ pub const Watcher = struct {
         try w.batch.flush(w.gpa, io);
         try w.reportDropped(io);
         w.uncollected = false;
+        w.due = false;
     }
 
     /// Says `overflow` against each watch the batch stopped holding names
@@ -1502,6 +1614,10 @@ pub const Watcher = struct {
     /// the refilter reads them again. A watch that lost changes is one of
     /// them: the change to an ignore file may be what was lost, and the
     /// caller's rescan is of the tree as the files now have it.
+    ///
+    /// So is one whose refilter was refused in passing, once it is due. What
+    /// the files admit was not watched until then, which `Kind.overflow`
+    /// says again.
     fn rereadIgnoreFiles(w: *Watcher, io: Io) PollError!void {
         const lost = w.batch.changes_lost;
         var i: usize = 0;
@@ -1509,7 +1625,7 @@ pub const Watcher = struct {
             const held = &w.table.values()[i];
             const ignore = if (held.ignore) |*taken| taken else continue;
             if (lost and ignore.taken and w.batch.overflowed(w.table.keys()[i])) ignore.state.changed = true;
-            if (!ignore.state.changed) continue;
+            if (!ignore.state.changed and !(ignore.owed and w.due)) continue;
             ignore.state.reset(io);
             w.refilterWith(io, w.table.keys()[i], ignore.spec.spec()) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1520,16 +1636,25 @@ pub const Watcher = struct {
                 error.UnknownWatch, error.PathAlreadyWatched, error.InvalidCheckpoint => unreachable,
                 // The watch could not take on what its files now say, and
                 // keeps its registrations as they were: what it reports
-                // until the next change to them may miss paths the files
-                // now admit, and the caller rescans the watch. Whatever
-                // refused it is said this way and not returned, or it
-                // would be every watch's failure, on each poll while it
-                // lasts.
-                else => try w.batch.push(w.gpa, io, w.table.keys()[i], held.path, .overflow, held.target),
+                // until it can may miss paths the files now admit, and the
+                // caller rescans the watch. It is said this way and not
+                // returned, or it would be every watch's failure, on each
+                // poll while it lasts. Another try waits for the next
+                // change to the files, or, where the refusal passes, for
+                // its time.
+                else => |refused| {
+                    const told = ignore.owed;
+                    ignore.owed = passes(refused);
+                    if (told and ignore.owed) continue;
+                    try w.batch.push(w.gpa, io, w.table.keys()[i], held.path, .overflow, held.target);
+                    continue;
+                },
             };
+            if (!ignore.owed) continue;
+            ignore.owed = false;
+            try w.batch.push(w.gpa, io, w.table.keys()[i], held.path, .overflow, held.target);
         }
-        // The notices of this look are answered, the one a refused
-        // refilter left above included: another try waits for a change.
+        // The notices of this look are answered, those above included.
         w.batch.changes_lost = false;
     }
 
@@ -1722,7 +1847,7 @@ pub const Watcher = struct {
         };
         for (w.following.items) |links| {
             if (notes.lost) links.stale = true;
-            try links.settle(io, w.linkHost(), &w.batch, notes.items.items);
+            try links.settle(io, w.linkHost(), &w.batch, notes.items.items, w.due);
         }
     }
 
@@ -1752,7 +1877,8 @@ pub const Watcher = struct {
             errdefer _ = w.batch.aliases.swapRemove(link.id);
             w.addBackend(io, link.id, link.target, link.target, .{ .recursive = true, .filter = link.filter() }) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
-                else => error.Refused,
+                error.Canceled => error.Canceled,
+                else => |refused| if (passes(refused)) error.Refused else error.Ended,
             };
         }
 
@@ -1868,6 +1994,11 @@ pub const Watcher = struct {
     /// which waits on an I/O completion port rather than on a handle
     /// anything else can wait for. Such a watcher is driven by calling
     /// `poll`.
+    ///
+    /// A look the system refused in passing is made again by a `poll`, and
+    /// makes the descriptor readable for nobody: a loop that has been handed
+    /// a `Kind.overflow` calls `poll` once in a while, or a watch with
+    /// nothing else to say is not made whole.
     ///
     /// The descriptor belongs to the watcher. Reading from it, closing it,
     /// or registering it for anything other than readability is illegal

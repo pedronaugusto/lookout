@@ -24,6 +24,7 @@ const Options = @import("../options.zig").Options;
 const AddOptions = @import("../options.zig").AddOptions;
 const milliseconds = @import("../options.zig").milliseconds;
 const contract = @import("../watch_contract.zig");
+const refusal = @import("../refusal.zig");
 const Target = lookout.Target;
 const WatchId = lookout.WatchId;
 
@@ -216,6 +217,13 @@ pub fn deinit(p: *Poll, io: Io) void {
     p.* = undefined;
 }
 
+/// Nothing waits to be asked again here: the next scan asks everything.
+pub fn owes(_: *const Poll) bool {
+    return false;
+}
+
+pub fn retry(_: *Poll, _: Io, _: *Batch) contract.PollError!void {}
+
 /// No descriptor: this backend has nothing to wait on, so a program
 /// cannot fold it into a wait loop of its own and must call
 /// `lookout.Watcher.poll`.
@@ -288,12 +296,15 @@ pub fn wait(
 /// `Watcher.poll`.
 ///
 /// A path that cannot be looked at is its own watch's loss, not the
-/// others': it is reported `lookout.Kind.unwatched` and let go of, and the
-/// scan goes on. Only memory and a cancel end it.
+/// others': it is reported `lookout.Kind.unwatched` and let go of, or, where
+/// the refusal passes, `lookout.Kind.overflow` and looked at again by the
+/// next scan. This one goes on. Only memory and a cancel end it.
 pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    try p.checkRoots(io, batch);
+    var unasked: std.array_hash_map.Auto(Tree.NodeId, void) = .empty;
+    defer unasked.deinit(p.gpa);
+    try p.checkRoots(io, batch, &unasked);
 
     // The node list is copied first: a scan can both add nodes, when a
     // recursive watch sees a new subdirectory, and drop them, when a
@@ -306,6 +317,7 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
     defer added.deinit(p.gpa);
 
     for (ids.items) |id| {
+        if (unasked.contains(id)) continue;
         const role = (p.tree.nodes.get(id) orelse continue).role;
         switch (role) {
             .directory => try p.tree.rescanDirectory(io, id, batch, &added),
@@ -330,8 +342,10 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
 /// A move is reported as `lookout.Kind.removed` rather than
 /// `lookout.Kind.renamed`, because a comparison of names cannot tell the
 /// two apart. See `lookout.reportsRootMove`. A name that cannot be looked at
-/// is `lookout.Kind.unwatched`: whether it stands is not known.
-fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
+/// is `lookout.Kind.unwatched`, whether it stands not being known; one that
+/// cannot be for the moment goes into `unasked`, for this scan to leave the
+/// root as it is until the next asks again.
+fn checkRoots(p: *Poll, io: Io, batch: *Batch, unasked: *std.array_hash_map.Auto(Tree.NodeId, void)) Tree.ScanError!void {
     const Gone = struct { id: WatchId, path: []u8, kind: lookout.Kind, target: Target };
     var gone: std.ArrayList(Gone) = .empty;
     defer {
@@ -342,14 +356,19 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
     for (p.tree.watches.keys(), p.tree.watches.values()) |id, watch| {
         // Only a watch that still has nodes: one already reported gone
         // keeps its id, and must not be reported twice.
-        if (!p.hasNodes(id)) continue;
+        const node = p.tree.rootNode(id) orelse continue;
         const kind: lookout.Kind = if (Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false })) |named| kind: {
             if (try p.tree.rootStands(io, id, named)) continue;
             break :kind .removed;
         } else |err| switch (err) {
             error.FileNotFound, error.NotDir => .removed,
             error.Canceled => return error.Canceled,
-            else => .unwatched,
+            else => kind: {
+                if (refusal.lasts(err)) break :kind .unwatched;
+                try p.tree.postpone(io, node, batch);
+                try unasked.put(p.gpa, node, {});
+                continue;
+            },
         };
         const owned = try p.gpa.dupe(u8, watch.root);
         errdefer p.gpa.free(owned);
@@ -365,12 +384,6 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
         try batch.push(p.gpa, io, item.id, item.path, item.kind, item.target);
         p.tree.removeSubtree(io, item.id, item.path);
     }
-}
-
-/// Whether any node of `id` is still registered: its root's, without
-/// which it has none. One lookup, not a pass over every node per watch.
-fn hasNodes(p: *const Poll, id: WatchId) bool {
-    return p.tree.hasNode(id, p.tree.watchRoot(id));
 }
 
 test "a failed polling removal allocation releases its staged path" {
@@ -390,12 +403,14 @@ test "a failed polling removal allocation releases its staged path" {
 
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
     poll.gpa = failing.allocator();
-    try expect.failure(error.OutOfMemory, poll.checkRoots(io, &batch));
+    var unasked: std.array_hash_map.Auto(Tree.NodeId, void) = .empty;
+    defer unasked.deinit(testing.allocator);
+    try expect.failure(error.OutOfMemory, poll.checkRoots(io, &batch, &unasked));
     try expect.equal(failing.allocated_bytes, failing.freed_bytes);
     try expect.equal(@as(usize, 0), batch.events.items.len);
     try expect.equal(@as(usize, 1), poll.registrationCount());
     poll.gpa = testing.allocator;
-    try poll.checkRoots(io, &batch);
+    try poll.checkRoots(io, &batch, &unasked);
     try expect.equal(@as(usize, 1), batch.events.items.len);
     try expect.equal(lookout.Kind.removed, batch.events.items[0].kind);
     try expect.equal(@as(usize, 0), poll.registrationCount());

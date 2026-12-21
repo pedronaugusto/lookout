@@ -46,16 +46,15 @@ pub const RefilterError = AddError || error{UnknownWatch};
 
 /// Errors `poll` can return.
 ///
-/// A watched path that can no longer be read is not one of them: it is said
-/// of its own watch, as `types.Kind.unwatched`, and the others go on.
+/// A path that cannot be looked at is not one of them, a followed link
+/// among them: it is said of its own watch, as `types.Kind.unwatched` or
+/// `types.Kind.overflow`, and the others go on.
 ///
 /// One set for every backend, and true for every one of them.
 /// `error.Canceled` is in it because `poll` is a cancellation point on
 /// all five: see `poll` for where. The backend is chosen when the
 /// watcher is made, not when the program is compiled, so a set per
-/// backend would be a set per value of `Options.backend`. The file-system
-/// errors in it are a followed link's, `Links.Error`: what looking at a link
-/// or where it leads failed with, past the link not being there.
+/// backend would be a set per value of `Options.backend`.
 pub const PollError = Tree.ScanError || Io.Cancelable || Links.Error || UnexpectedError;
 
 /// A system call failed with a code lookout does not model. This is

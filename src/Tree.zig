@@ -24,6 +24,7 @@ const CompiledFilter = @import("CompiledFilter.zig");
 const Snapshot = @import("Snapshot.zig");
 const stamp = @import("stamp.zig");
 const path_cmp = @import("path.zig");
+const refusal = @import("refusal.zig");
 const AddOptions = @import("options.zig").AddOptions;
 const Target = lookout.Target;
 const WatchId = lookout.WatchId;
@@ -67,6 +68,10 @@ dropped: std.ArrayList(NodeId) = .empty,
 /// Set when `dropped` could not grow: which nodes went is then not
 /// known, and the backend has to look at all of its own.
 dropped_lost: bool = false,
+/// The nodes the system would not have looked at when they were last asked
+/// about, for a reason that passes. They stand as they were, and are to be
+/// scanned again. See `postpone`.
+postponed: std.array_hash_map.Auto(NodeId, void) = .empty,
 /// The caller's watches, keyed by the id `lookout.Watcher.add` returned.
 watches: std.array_hash_map.Auto(WatchId, Watch),
 /// The next node id to issue, one per registered path and 64 bits wide: no
@@ -152,7 +157,7 @@ pub const AddError = Allocator.Error || Io.Dir.OpenError || Io.Dir.StatFileError
     Io.Dir.RealPathFileAllocError || Snapshot.RefreshError || CompiledFilter.Error;
 
 /// Errors rescanning a watch can return: memory, and a cancel. What the
-/// file system refuses is told of the path it refused. See `lose`.
+/// file system refuses is told of the watch it is in. See `refused`.
 pub const ScanError = Allocator.Error || CompiledFilter.QueryError;
 
 /// A tree that holds nothing.
@@ -176,6 +181,7 @@ pub fn deinit(t: *Tree, io: Io) void {
     t.pool.deinit(t.gpa);
     t.index.deinit(t.gpa);
     t.dropped.deinit(t.gpa);
+    t.postponed.deinit(t.gpa);
     for (t.watches.values()) |*watch| {
         t.gpa.free(watch.root);
         watch.filter.deinit();
@@ -287,7 +293,7 @@ fn descend(t: *Tree, io: Io, parent_id: NodeId, added: *std.ArrayList(NodeId), b
             // One that is not ours to read is neither, and it is not
             // nothing either: it is a hole in the watch, and saying so
             // is the difference between a quiet subtree and a silent one.
-            error.FileNotFound, error.AccessDenied, error.NotDir => {
+            error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NotDir => {
                 if (err != error.FileNotFound) {
                     try batch.trouble(t.gpa, io, watch, child_path, .directory);
                 }
@@ -469,6 +475,7 @@ fn dropSubtree(t: *Tree, io: Io, top: NodeId) void {
 }
 
 fn noteDropped(t: *Tree, id: NodeId) void {
+    _ = t.postponed.swapRemove(id);
     if (!t.keeps_dropped) return;
     t.dropped.append(t.gpa, id) catch {
         t.dropped_lost = true;
@@ -615,6 +622,30 @@ pub fn lose(t: *Tree, io: Io, id: NodeId, batch: *Batch) Batch.PushError!void {
     t.dropSubtree(io, id);
 }
 
+/// Keeps the node `id`, which cannot be looked at for the moment, as it is:
+/// what changed is found by comparison once it can be. `overflow` says so of
+/// the watch, once for as long as the refusal goes on.
+///
+/// Who scans again, and when, is the backend's: `postponed` says what.
+pub fn postpone(t: *Tree, io: Io, id: NodeId, batch: *Batch) Batch.PushError!void {
+    if (t.postponed.contains(id)) return;
+    const watch = (t.nodes.get(id) orelse return).watch;
+    try t.postponed.ensureUnusedCapacity(t.gpa, 1);
+    try batch.push(t.gpa, io, watch, t.watchRoot(watch), .overflow, t.watchRootTarget(watch));
+    t.postponed.putAssumeCapacity(id, {});
+}
+
+/// What becomes of the node `id`, a look at which failed with `err`: see
+/// `@import("refusal.zig")`.
+pub fn refused(t: *Tree, io: Io, id: NodeId, err: anyerror, batch: *Batch) Batch.PushError!void {
+    return if (refusal.lasts(err)) t.lose(io, id, batch) else t.postpone(io, id, batch);
+}
+
+/// The node a watch's root is, or null when the watch has ended.
+pub fn rootNode(t: *const Tree, id: WatchId) ?NodeId {
+    return t.index.get(.{ .watch = id, .path = t.watchRoot(id) });
+}
+
 /// Frees everything `node` holds, its path included, and gives its slot
 /// back. It is out of the table already, or about to be.
 fn destroy(t: *Tree, io: Io, node: *Node) void {
@@ -637,7 +668,7 @@ fn release(t: *Tree, io: Io, node: *Node) void {
 /// `named` is a look at the name, and a directory's node holds the one that
 /// was there when it was added. True where the held one cannot be asked.
 pub fn rootStands(t: *const Tree, io: Io, id: WatchId, named: Io.File.Stat) Io.Cancelable!bool {
-    const node_id = t.index.get(.{ .watch = id, .path = t.watchRoot(id) }) orelse return false;
+    const node_id = t.rootNode(id) orelse return false;
     const node = t.nodes.get(node_id).?;
     // A file is looked at by name on every scan, whichever file it is.
     if (node.role != .directory) return true;
@@ -707,7 +738,8 @@ fn pruned(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilt
 /// A node whose directory has disappeared is dropped along with everything
 /// below it, and reported as `lookout.Kind.removed`. One that can no longer
 /// be read, the watch's root among them, is dropped the same way, and
-/// reported as `lookout.Kind.unwatched`.
+/// reported as `lookout.Kind.unwatched`. One the system refuses only for the
+/// moment stays: see `postpone`.
 /// The baseline advances only after reporting and adoption succeed.
 /// Failure releases newly adopted nodes and leaves the listing retryable.
 pub fn rescanDirectory(
@@ -741,8 +773,7 @@ pub fn rescanDirectory(
         },
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        // Not ours to read any more, or the system will not have it read.
-        else => return t.lose(io, id, batch),
+        else => return t.refused(io, id, err, batch),
     };
 
     errdefer next.deinit(t.gpa);
@@ -756,6 +787,7 @@ pub fn rescanDirectory(
     }
 
     const dir_path = t.nodes.get(id).?.path;
+    var put_off = false;
     for (t.changes.items) |change| {
         // A subdirectory's own modification time moves whenever anything
         // inside it moves. Reporting that would make every ancestor of a
@@ -777,14 +809,19 @@ pub fn rescanDirectory(
         // it, so an excluded directory never becomes a registration.
         const pruned_here = try t.pruned(io, watch, child);
         const out = try t.excluded(io, watch, child);
-        if (!out) {
+        if (recursive and !pruned_here and change.file_kind == .directory and (remade or change.kind == .created)) {
             if (remade) {
-                try batch.push(t.gpa, io, watch, child, .removed, .directory);
-                try batch.push(t.gpa, io, watch, child, .created, .directory);
-            } else {
-                try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+                if (!out) try batch.push(t.gpa, io, watch, child, .removed, .directory);
+                t.removeSubtree(io, watch, child);
             }
+            // Left out of the listing, it is found new by the next scan.
+            if (!try t.adopt(io, watch, id, child, !out, batch, added)) {
+                next.forget(t.gpa, change.name);
+                put_off = true;
+            }
+            continue;
         }
+        if (!out) try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
         if (pruned_here) continue;
 
         if (change.file_kind == .file) {
@@ -805,17 +842,7 @@ pub fn rescanDirectory(
             }
             continue;
         }
-        if (!recursive or change.file_kind != .directory) continue;
-        if (remade) {
-            t.removeSubtree(io, watch, child);
-            try t.adopt(io, watch, id, child, batch, added);
-            continue;
-        }
-        switch (change.kind) {
-            .created => try t.adopt(io, watch, id, child, batch, added),
-            .removed => t.removeSubtree(io, watch, child),
-            else => {},
-        }
+        if (recursive and change.file_kind == .directory and change.kind == .removed) t.removeSubtree(io, watch, child);
     }
     // A file this scan cannot yet call settled keeps its hold.
     if (batch.held.count() != 0) for (next.entries.keys(), next.entries.values()) |name, meta| {
@@ -824,7 +851,9 @@ pub fn rescanDirectory(
         defer t.gpa.free(child);
         batch.keep(io, watch, child);
     };
+    if (put_off) try t.postpone(io, id, batch);
     t.nodes.get(id).?.snapshot.accept(t.gpa, &next);
+    if (!put_off) _ = t.postponed.swapRemove(id);
 }
 
 /// Registers a directory that has appeared under a recursive watch, and
@@ -839,17 +868,23 @@ pub fn rescanDirectory(
 ///
 /// Iterative rather than recursive: the tree being adopted was made by
 /// somebody else and its depth is not this library's to bound.
+///
+/// `told` says whether `root` itself is reported. False when `root` could
+/// not be opened for the moment: nothing is reported of it then, and the
+/// caller has the directory it is in scanned again, which finds it new. One
+/// further down is put off the same way here.
 fn adopt(
     t: *Tree,
     io: Io,
     watch: WatchId,
-    parent: ?NodeId,
+    parent: NodeId,
     root: []const u8,
+    told: bool,
     batch: *Batch,
     added: *std.ArrayList(NodeId),
-) ScanError!void {
+) ScanError!bool {
     // Each directory still to register, with the node it was listed in.
-    const Found = struct { path: []u8, parent: ?NodeId };
+    const Found = struct { path: []u8, parent: NodeId };
     var frontier: std.ArrayList(Found) = .empty;
     defer {
         for (frontier.items) |found| t.gpa.free(found.path);
@@ -864,24 +899,35 @@ fn adopt(
     var i: usize = 0;
     while (i < frontier.items.len) : (i += 1) {
         const current = frontier.items[i].path;
-        const id = registering: {
+        const above = frontier.items[i].parent;
+        const registered: ?NodeId = registering: {
             const owned = try t.gpa.dupe(u8, current);
             errdefer t.gpa.free(owned);
-            break :registering t.createDirectory(io, watch, frontier.items[i].parent, owned, added) catch |err| switch (err) {
+            break :registering t.createDirectory(io, watch, above, owned, added) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
                 // Created and gone again, or not ours to open: reported
                 // through its parent, and as a hole in the watch when the
                 // reason is that it cannot be read rather than that it has
                 // gone.
                 else => {
-                    if (err != error.FileNotFound) {
+                    if (!refusal.lasts(err)) {
+                        if (i == 0) {
+                            t.gpa.free(owned);
+                            return false;
+                        }
+                        try t.postpone(io, above, batch);
+                        t.nodes.get(above).?.snapshot.forget(t.gpa, std.Io.Dir.path.basename(owned));
+                    } else if (err != error.FileNotFound) {
                         try batch.trouble(t.gpa, io, watch, owned, .directory);
                     }
                     t.gpa.free(owned);
-                    continue;
+                    break :registering null;
                 },
             };
         };
+        if (i == 0 and told) try batch.push(t.gpa, io, watch, root, .created, .directory);
+        const id = registered orelse continue;
 
         var j: usize = 0;
         while (true) : (j += 1) {
@@ -908,12 +954,14 @@ fn adopt(
             }
         }
     }
+    return true;
 }
 
 /// Re-stats the file node `id` and pushes what changed into `batch`. Used
 /// by the `poll` backend, which is told nothing by the kernel. One that can
 /// no longer be looked at is dropped, and reported as
-/// `lookout.Kind.unwatched`.
+/// `lookout.Kind.unwatched`; one refused only for the moment stays, as in
+/// `rescanDirectory`.
 pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!void {
     const node = t.nodes.get(id) orelse return;
     if (node.role != .file) return;
@@ -929,7 +977,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
             return;
         },
         error.Canceled => return error.Canceled,
-        else => return t.lose(io, id, batch),
+        else => return t.refused(io, id, err, batch),
     };
     const before = node.meta;
     const next = try Snapshot.capture(io, .cwd(), node.path, stat, taken, t.check_contents, before.racy);
@@ -940,6 +988,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
     }
     if (next.uncertain()) batch.keep(io, node.watch, node.path);
     node.meta = next;
+    _ = t.postponed.swapRemove(id);
 }
 
 const shakedown = @import("shakedown");

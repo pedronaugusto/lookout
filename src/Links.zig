@@ -27,6 +27,7 @@ const CompiledFilter = @import("CompiledFilter.zig");
 const airlock = @import("airlock");
 const names = @import("identity.zig");
 const path_cmp = @import("path.zig");
+const refusal = @import("refusal.zig");
 const types = @import("types.zig");
 const walk = @import("walk.zig");
 const builtin = @import("builtin");
@@ -54,9 +55,9 @@ pub const Host = struct {
         return h.issue_fn(h);
     }
 
-    /// All a refusal means here is a hole in the watch: the link is
-    /// reported `Kind.unwatched`, whatever the system's reason.
-    pub const RegisterError = Allocator.Error || error{Refused};
+    /// `Ended` is a hole in the watch, and the link is reported
+    /// `Kind.unwatched`. `Refused` passes: the link is looked at again.
+    pub const RegisterError = Allocator.Error || Io.Cancelable || error{ Ended, Refused };
 
     fn register(h: *Host, io: Io, link: *Link) RegisterError!void {
         return h.register_fn(io, h, link);
@@ -80,8 +81,9 @@ root: []u8,
 filter: CompiledFilter,
 /// `AddOptions.max_followed_links`: the most links followed at once.
 limit: aegis.bounded.Limit(usize),
-/// What the root is.
-identity: Identity,
+/// What the root is. Null until it can be read, and nothing is followed
+/// before that: no link could be shown not to lead back.
+identity: ?Identity,
 followed: std.ArrayList(*Link) = .empty,
 /// Links seen and not followed: they lead to no directory, or to one the
 /// watch reaches another way. Each is looked at again when it changes,
@@ -90,6 +92,9 @@ idle: std.ArrayList([]u8) = .empty,
 /// A change went unread, or reading one failed half way: every link is
 /// looked at again on the next `settle`.
 stale: bool = false,
+/// The system would not have a link, or where it leads, looked at for the
+/// moment, and the caller was told. See `postpone`.
+owed: bool = false,
 
 /// One followed link. Heap-allocated and never moved: the batch holds its
 /// alias, and its registration's filter holds the link.
@@ -136,19 +141,33 @@ pub const Link = struct {
     }
 };
 
-/// What a look at a link, or at where it leads, fails with past the
-/// link's absence: a cancel, a system fault, a refusal of another kind.
-/// Absence (`absent`) is handled where it is met.
-pub const Error = Allocator.Error || Io.Dir.StatFileError || names.CanonicalError || Identity.PathError || CompiledFilter.QueryError;
+/// What following links fails with. What the file system refuses is not in
+/// it: that is the watch's to hear, and no other's. See `postpone`.
+pub const Error = Allocator.Error || CompiledFilter.QueryError;
 
-/// Whether `err` says what was looked at is not there to look at: gone,
-/// a step on the way not a directory, not this process's to read, a loop
-/// of links, a name too long.
-fn absent(err: Error) bool {
-    return switch (err) {
-        error.FileNotFound, error.NotDir, error.AccessDenied, error.SymLinkLoop, error.NameTooLong => true,
-        else => false,
-    };
+/// What one look at a link, or at where it leads, fails with: `Refused` when
+/// the system would not have it looked at for the moment.
+const LookError = Error || error{Refused};
+
+/// Returns when `err` says that what was looked at is not there to look at:
+/// gone, a step on the way not a directory, not this process's to read, a
+/// loop of links, a name too long. See `@import("refusal.zig")`.
+fn absent(err: anyerror) LookError!void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => if (!refusal.lasts(err)) return error.Refused,
+    }
+}
+
+/// Has every link looked at again later, one having been refused for the
+/// moment. `overflow` says so of the watch, once for as long as it goes on:
+/// what is under the link may change unseen until then.
+fn postpone(l: *Links, io: Io, batch: *Batch) Batch.PushError!void {
+    l.stale = true;
+    if (l.owed) return;
+    try batch.deferChange(l.gpa, io, l.owner, l.root, .overflow, null, .directory);
+    l.owed = true;
 }
 
 fn prunes(l: *const Links, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
@@ -158,10 +177,12 @@ fn prunes(l: *const Links, io: Io, subject: []const u8) CompiledFilter.QueryErro
 }
 
 /// The links of the watch `owner`, of which none are followed yet. Null
-/// when the root's identity cannot be read: without it no link can be
-/// shown not to lead back.
+/// when the root is not there to read.
 pub fn create(gpa: Allocator, io: Io, owner: WatchId, root: []const u8, filter: Filter, policy: names.Policy, identity_override: ?names.Policy, max: usize) Error!?*Links {
-    const identity = (try identityOf(io, root)) orelse return null;
+    const identity: ?Identity = if (identityOf(io, root)) |read| read orelse return null else |err| switch (err) {
+        error.Refused => null,
+        else => |e| return e,
+    };
     const l = try gpa.create(Links);
     errdefer gpa.destroy(l);
     const owned = try gpa.dupe(u8, root);
@@ -207,17 +228,23 @@ pub const Verdict = union(enum) {
 };
 
 /// Whether the link at `subject` leads somewhere this watch should follow.
-pub fn consider(l: *const Links, io: Io, subject: []const u8) Error!Verdict {
-    const named = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| return if (absent(err)) .none else err;
+fn consider(l: *const Links, io: Io, subject: []const u8) LookError!Verdict {
+    const named = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| {
+        try absent(err);
+        return .none;
+    };
     if (named.kind != .sym_link) return .none;
     if (l.find(subject)) |link| return .{ .followed = link };
-    const real = names.canonical(l.gpa, io, subject) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+    const real = names.canonical(l.gpa, io, subject) catch |err| {
         // Leads nowhere, or nowhere this process may look.
-        else => return if (absent(err)) .idle else err,
+        try absent(err);
+        return .idle;
     };
     defer l.gpa.free(real);
-    const reached = Io.Dir.cwd().statFile(io, real, .{}) catch |err| return if (absent(err)) .idle else err;
+    const reached = Io.Dir.cwd().statFile(io, real, .{}) catch |err| {
+        try absent(err);
+        return .idle;
+    };
     if (reached.kind != .directory) return .idle;
     const identity = (try identityOf(io, real)) orelse return .idle;
     if (try l.reaches(io, real, identity)) return .reached;
@@ -234,7 +261,7 @@ fn full(l: *const Links) bool {
 /// Whether the watch reaches the directory `target`, which is `identity`,
 /// already: it is the root or a followed link's target, it is below one
 /// of them, or it holds one of them -- a link back to an ancestor.
-fn reaches(l: *const Links, io: Io, target: []const u8, identity: Identity) Error!bool {
+fn reaches(l: *const Links, io: Io, target: []const u8, identity: Identity) LookError!bool {
     if (l.holds(identity)) return true;
     var above = std.Io.Dir.path.dirname(target);
     while (above) |dir| : (above = std.Io.Dir.path.dirname(dir)) {
@@ -247,19 +274,22 @@ fn reaches(l: *const Links, io: Io, target: []const u8, identity: Identity) Erro
 
 /// Whether `identity` is the root's or a followed link target's.
 fn holds(l: *const Links, identity: Identity) bool {
-    if (l.identity.eql(identity)) return true;
+    if (l.identity) |own| if (own.eql(identity)) return true;
     for (l.followed.items) |link| if (link.identity.eql(identity)) return true;
     return false;
 }
 
 /// The identity of what `path` names, symbolic links followed: device and
 /// inode, or volume and file id. Null when it is not there to read.
-fn identityOf(io: Io, path: []const u8) Error!?Identity {
-    return Identity.ofPath(io, Io.Dir.cwd(), path, .{}) catch |err| return if (absent(err)) null else err;
+fn identityOf(io: Io, path: []const u8) LookError!?Identity {
+    return Identity.ofPath(io, Io.Dir.cwd(), path, .{}) catch |err| {
+        try absent(err);
+        return null;
+    };
 }
 
 /// Whether the directory that is `identity` is a proper ancestor of `inner`.
-fn isAbove(io: Io, identity: Identity, inner: []const u8) Error!bool {
+fn isAbove(io: Io, identity: Identity, inner: []const u8) LookError!bool {
     var above = std.Io.Dir.path.dirname(inner);
     while (above) |dir| : (above = std.Io.Dir.path.dirname(dir)) {
         const there = (try identityOf(io, dir)) orelse continue;
@@ -278,23 +308,37 @@ pub fn find(l: *const Links, subject: []const u8) ?*Link {
 /// link below the directories those lead to. `dir` is spelled as the
 /// watch reaches it.
 pub fn followBelow(l: *Links, io: Io, host: *Host, batch: *Batch, dir: []const u8) Error!void {
+    if (!try l.rooted(io, batch)) return;
     var found: std.ArrayList([]u8) = .empty;
     defer {
         for (found.items) |item| l.gpa.free(item);
         found.deinit(l.gpa);
     }
-    try l.discover(io, dir, &found);
+    try l.discover(io, batch, dir, &found);
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         const link = try l.follow(io, host, batch, found.items[i]) orelse continue;
-        try l.discover(io, link.path, &found);
+        try l.discover(io, batch, link.path, &found);
     }
+}
+
+/// Whether the root's identity is known, reading it if it was not.
+fn rooted(l: *Links, io: Io, batch: *Batch) Error!bool {
+    if (l.identity != null) return true;
+    l.identity = identityOf(io, l.root) catch |err| switch (err) {
+        error.Refused => {
+            try l.postpone(io, batch);
+            return false;
+        },
+        else => |e| return e,
+    };
+    return l.identity != null;
 }
 
 /// Appends every link below `dir` to `found`, leaving out what the filter
 /// prunes. Links are listed, not walked through: `followBelow` decides
 /// which to go into.
-fn discover(l: *const Links, io: Io, dir: []const u8, found: *std.ArrayList([]u8)) Error!void {
+fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.ArrayList([]u8)) Error!void {
     const Finding = struct {
         l: *const Links,
         found: *std.ArrayList([]u8),
@@ -319,8 +363,9 @@ fn discover(l: *const Links, io: Io, dir: []const u8, found: *std.ArrayList([]u8
     walk.tree(Finding, Finding.visit, l.gpa, io, dir, Finding{ .l = l, .found = found, .io = io }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        // gone again, or not ours to read: nothing to follow there
-        else => {},
+        // Gone again, or not ours to read: nothing to follow there. What is
+        // refused for the moment is listed again later.
+        else => if (!refusal.lasts(err)) try l.postpone(io, batch),
     };
 }
 
@@ -331,10 +376,18 @@ fn discover(l: *const Links, io: Io, dir: []const u8, found: *std.ArrayList([]u8
 /// A link past `max`, or one whose target the system refuses to watch,
 /// is a hole in the watch and is reported `Kind.unwatched`. A link that
 /// leads to no directory, or to one the watch reaches another way, is
-/// remembered as idle.
+/// remembered as idle. One refused for the moment is put off: `postpone`.
 pub fn follow(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8) Error!?*Link {
     if (try l.prunes(io, subject)) return null;
-    switch (try l.consider(io, subject)) {
+    if (!try l.rooted(io, batch)) return null;
+    const verdict = l.consider(io, subject) catch |err| switch (err) {
+        error.Refused => {
+            try l.postpone(io, batch);
+            return null;
+        },
+        else => |e| return e,
+    };
+    switch (verdict) {
         .none => return null,
         .followed => |link| return link,
         .idle, .reached => {
@@ -354,8 +407,12 @@ pub fn follow(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8
             const link = try l.adopt(subject, found.target, found.identity, id);
             host.register(io, link) catch |err| {
                 l.forget(link);
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                try batch.trouble(l.gpa, io, l.owner, subject, .directory);
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Canceled => return error.Canceled,
+                    error.Refused => try l.postpone(io, batch),
+                    error.Ended => try batch.trouble(l.gpa, io, l.owner, subject, .directory),
+                }
                 return null;
             };
             return link;
@@ -439,10 +496,24 @@ fn wake(l: *Links, subject: []const u8, below: bool) void {
 }
 
 /// Whether a followed link still leads where it was followed to, and is
-/// still something the watch is about.
-fn stands(l: *const Links, io: Io, link: *const Link) Error!bool {
+/// still something the watch is about. One that cannot be asked for the
+/// moment is taken to, and looked at again later.
+fn stands(l: *Links, io: Io, batch: *Batch, link: *const Link) Error!bool {
     if (try l.prunes(io, link.path)) return false;
-    const named = Io.Dir.cwd().statFile(io, link.path, .{ .follow_symlinks = false }) catch |err| return if (absent(err)) false else err;
+    return leadsBack(io, link) catch |err| switch (err) {
+        error.Refused => {
+            try l.postpone(io, batch);
+            return true;
+        },
+        else => |e| return e,
+    };
+}
+
+fn leadsBack(io: Io, link: *const Link) LookError!bool {
+    const named = Io.Dir.cwd().statFile(io, link.path, .{ .follow_symlinks = false }) catch |err| {
+        try absent(err);
+        return false;
+    };
     if (named.kind != .sym_link) return false;
     const now = (try identityOf(io, link.path)) orelse return false;
     return now.eql(link.identity);
@@ -457,7 +528,7 @@ fn recheck(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8, b
     while (i < l.followed.items.len) {
         const link = l.followed.items[i];
         const named = if (below) path_cmp.within(subject, link.path) else path_cmp.eql(subject, link.path);
-        if (!named or try l.stands(io, link)) {
+        if (!named or try l.stands(io, batch, link)) {
             i += 1;
             continue;
         }
@@ -489,13 +560,11 @@ fn retry(l: *Links, io: Io, host: *Host, batch: *Batch) Error!void {
 /// Follows what changed under the watch since the last time: links that
 /// appeared, links that changed or went, and directories that arrived
 /// with links in them. `notes` may hold other watches' notes, which are
-/// passed over.
-pub fn settle(l: *Links, io: Io, host: *Host, batch: *Batch, notes: []const Batch.Note) Error!void {
+/// passed over. What was refused in passing is looked at again when it is
+/// `due`, and what changed meanwhile is followed as it comes.
+pub fn settle(l: *Links, io: Io, host: *Host, batch: *Batch, notes: []const Batch.Note, due: bool) Error!void {
     errdefer l.stale = true;
-    if (l.stale) {
-        l.stale = false;
-        return l.refresh(io, host, batch);
-    }
+    if (l.stale and (due or !l.owed)) return l.refresh(io, host, batch);
     var went = false;
     for (notes) |item| {
         if (item.id != l.owner) continue;
@@ -506,11 +575,18 @@ pub fn settle(l: *Links, io: Io, host: *Host, batch: *Batch, notes: []const Batc
 
 /// Looks at every link again: the ones followed, the idle ones, and
 /// every link anywhere under the root.
+///
+/// One that finds nothing refused any more says `overflow` again: nothing
+/// told what changed under a link that was not followed.
 pub fn refresh(l: *Links, io: Io, host: *Host, batch: *Batch) Error!void {
     errdefer l.stale = true;
+    l.stale = false;
     _ = try l.recheck(io, host, batch, l.root, true);
     try l.retry(io, host, batch);
     try l.followBelow(io, host, batch, l.root);
+    if (l.stale or !l.owed) return;
+    try batch.deferChange(l.gpa, io, l.owner, l.root, .overflow, null, .directory);
+    l.owed = false;
 }
 
 /// What one change means for the links. Whether a followed link went.
@@ -530,7 +606,13 @@ fn noted(l: *Links, io: Io, host: *Host, batch: *Batch, item: Batch.Note) Error!
         .removed, .created, .renamed => {
             l.wake(item.path, true);
             const went = try l.recheck(io, host, batch, item.path, true);
-            const named = Io.Dir.cwd().statFile(io, item.path, .{ .follow_symlinks = false }) catch |err| return if (absent(err)) went else err;
+            const named = Io.Dir.cwd().statFile(io, item.path, .{ .follow_symlinks = false }) catch |err| {
+                absent(err) catch |refused| switch (refused) {
+                    error.Refused => try l.postpone(io, batch),
+                    else => |e| return e,
+                };
+                return went;
+            };
             switch (named.kind) {
                 .sym_link => if (try l.follow(io, host, batch, item.path)) |link| try l.followBelow(io, host, batch, link.path),
                 .directory => try l.followBelow(io, host, batch, item.path),

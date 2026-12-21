@@ -19,8 +19,10 @@
 //!
 //! A directory is read again only when the kernel says it changed. One that
 //! cannot be read then is lost, and said so as `lookout.Kind.unwatched`: a
-//! hole below a watch's root, and the end of the watch at it. The event is
-//! dealt with either way, so what is queued behind it is never held up.
+//! hole below a watch's root, and the end of the watch at it. One refused
+//! only for the moment is `lookout.Kind.overflow`, and read again by `retry`.
+//! The event is dealt with either way, so what is queued behind it is never
+//! held up.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -238,6 +240,27 @@ pub fn wait(k: *Kqueue, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: I
     }
 }
 
+/// Whether a look was refused in passing, and is to be made again: `retry`.
+pub fn owes(k: *const Kqueue) bool {
+    return k.tree.postponed.count() != 0;
+}
+
+/// Looks again at what the system would not have looked at before. What
+/// changed there meanwhile is found by comparing listings, as at any event.
+pub fn retry(k: *Kqueue, io: Io, batch: *Batch) contract.PollError!void {
+    // Copied first: each look can put off, or drop, what is in the table.
+    const ids = try k.gpa.dupe(Tree.NodeId, k.tree.postponed.keys());
+    defer k.gpa.free(ids);
+    for (ids) |id| {
+        if (!try k.registered(io, id, batch)) continue;
+        switch ((k.tree.nodes.get(id) orelse continue).role) {
+            .directory => try k.rescan(io, id, batch),
+            .file => try k.tree.rescanFile(io, id, batch),
+        }
+    }
+    k.closeOrphanedRegistrations();
+}
+
 /// Reports every event of the delivery, in order.
 ///
 /// An event stays at the head until it is dealt with, and the ones behind
@@ -289,23 +312,13 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
     switch (node.role) {
         .directory => {
             if (flags & (std.c.NOTE.WRITE | std.c.NOTE.EXTEND) != 0) {
-                var added: std.ArrayList(Tree.NodeId) = .empty;
-                defer added.deinit(k.gpa);
-                try k.tree.rescanDirectory(io, node_id, batch, &added);
+                try k.rescan(io, node_id, batch);
                 if (builtin.is_test) if (k.tree.nodes.get(node_id)) |scanned| {
                     k.log.add(event.udata, flags, scanned.path, scanned.snapshot.entries.count(), scanned.snapshot.truncated);
                 };
-                k.closeOrphanedRegistrations();
                 // Gone, or lost, which the scan has said: nothing else the
                 // event holds is news of it.
                 if (!k.tree.nodes.contains(node_id)) return;
-                k.register(io, added.items, batch) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    // Only a root is refused with an error, and a scan
-                    // finds none. `register` has already said which paths
-                    // it could not take.
-                    else => {},
-                };
             }
             // NOTE_LINK on a directory only says its subdirectory count
             // moved, which the listing already reports as a creation or a
@@ -323,6 +336,21 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
             }
         },
     }
+}
+
+/// Lists the directory node `id` again, reports what changed in it, and
+/// registers what is new.
+fn rescan(k: *Kqueue, io: Io, id: Tree.NodeId, batch: *Batch) Tree.ScanError!void {
+    var added: std.ArrayList(Tree.NodeId) = .empty;
+    defer added.deinit(k.gpa);
+    try k.tree.rescanDirectory(io, id, batch, &added);
+    k.closeOrphanedRegistrations();
+    k.register(io, added.items, batch) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Only a root is refused with an error, and a scan finds none.
+        // `register` has already said which paths it could not take.
+        else => {},
+    };
 }
 
 /// Tells the kernel about newly created nodes.
@@ -397,17 +425,28 @@ fn retryRegistrations(k: *Kqueue, io: Io, batch: *Batch) Tree.ScanError!void {
     // into its place.
     const ids = try k.gpa.dupe(Tree.NodeId, k.tree.nodes.keys());
     defer k.gpa.free(ids);
-    for (ids) |id| {
-        k.register(io, &.{id}, batch) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            // A watch's root, refused now: the end of that watch, and no
-            // reason to keep the others from being waited on.
-            else => try k.tree.lose(io, id, batch),
-        };
-    }
+    for (ids) |id| _ = try k.registered(io, id, batch);
     k.closeOrphanedRegistrations();
     k.retry_registration = false;
+}
+
+/// Registers the node `id` if it is not, and answers whether it is now. A
+/// watch's root refused is told of that watch, and no reason to keep the
+/// others from being waited on.
+fn registered(k: *Kqueue, io: Io, id: Tree.NodeId, batch: *Batch) Tree.ScanError!bool {
+    const pass_owed = k.retry_registration;
+    k.register(io, &.{id}, batch) catch |err| {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            // What the kernel being out of memory is called on this backend.
+            error.WatchLimitReached => try k.tree.postpone(io, id, batch),
+            else => |refused| try k.tree.refused(io, id, refused, batch),
+        }
+        // Told: the pass over every node is for what was not.
+        k.retry_registration = pass_owed;
+    };
+    return k.registrations.contains(id);
 }
 
 /// Closes the file descriptors of nodes the tree no longer holds. Closing

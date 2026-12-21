@@ -16,6 +16,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/buffer.zig",
         "src/path.zig",
         "src/trace.zig",
+        "src/refusal.zig",
         "src/walk.zig",
         "src/IgnoreState.zig",
         "src/Filter.zig",

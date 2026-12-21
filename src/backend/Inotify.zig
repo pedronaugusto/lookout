@@ -25,8 +25,10 @@
 //!
 //! Neither walk fails a poll for what one path is. A directory it cannot
 //! list is reported as `lookout.Kind.unwatched` and let go of: a hole below
-//! a watch's root, and the end of the watch at it. The rest is walked, and
-//! the records behind the one that asked for the walk are read.
+//! a watch's root, and the end of the watch at it. One refused only for the
+//! moment is `lookout.Kind.overflow`: the watch keeps what it has, and its
+//! tree is walked again by `retry`. The rest is walked, and the records
+//! behind the one that asked for the walk are read.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -48,6 +50,7 @@ const walk = @import("../walk.zig");
 const timing = @import("../timing.zig");
 const Options = @import("../options.zig").Options;
 const contract = @import("../watch_contract.zig");
+const refusal = @import("../refusal.zig");
 const AddOptions = @import("../options.zig").AddOptions;
 const builtin = @import("builtin");
 const aegis = @import("aegis");
@@ -98,6 +101,11 @@ const Watch = struct {
     /// never registered, so the kernel is never asked for a watch on it.
     filter: CompiledFilter,
     identity_override: ?identity.Policy = null,
+    /// The tree is to be walked again, a directory in it having been
+    /// refused in passing, and the caller was told. See `postpone`.
+    owed: bool = false,
+    /// Whether the walk under way was refused one.
+    put_off: bool = false,
 };
 
 /// One half of a rename, waiting for the other.
@@ -252,9 +260,9 @@ pub fn add(
 /// kernel watch each: inotify does not recurse. `counting` says whether
 /// the entries of each new one are counted now or at its first change.
 ///
-/// One that cannot be listed is a hole in the watch, and said so. That
-/// `root` itself cannot be is `error.Unexpected`, for the caller to say what
-/// becomes of the watch; nothing else is.
+/// One that cannot be listed is a hole in the watch, and said so, or put
+/// off: `forgo`. That `root` itself cannot be is returned, for the caller to
+/// say what becomes of the watch; no other refusal is.
 fn coverTree(
     n: *Inotify,
     io: Io,
@@ -262,24 +270,24 @@ fn coverTree(
     root: []const u8,
     counting: enum { counted, uncounted },
     batch: *Batch,
-) (Allocator.Error || Io.Cancelable || contract.UnexpectedError)!void {
+) (Allocator.Error || walk.Refused)!void {
     const Registering = struct {
         n: *Inotify,
         io: Io,
         id: WatchId,
         root: []const u8,
-        root_refused: bool = false,
+        root_refused: ?walk.Refused = null,
         counted: bool,
         batch: *Batch,
 
         const Self = @This();
 
-        fn hole(r: *Self, dir: []const u8) walk.Ended!void {
+        fn hole(r: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
             if (path_cmp.eql(dir, r.root)) {
-                r.root_refused = true;
+                r.root_refused = refused;
                 return;
             }
-            try r.n.lose(r.io, r.id, dir, r.batch);
+            try r.n.forgo(r.io, r.id, dir, refused, r.batch);
         }
 
         fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
@@ -297,7 +305,7 @@ fn coverTree(
     };
     var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .counted = counting == .counted, .batch = batch };
     try walk.treeWithHoles(*Registering, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
-    if (registering.root_refused) return error.Unexpected;
+    if (registering.root_refused) |refused| return refused;
 }
 
 /// Stops watching `id` and releases its kernel watches.
@@ -379,14 +387,15 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 /// meanwhile is registered, one moved is registered under its new name, one
 /// gone is released. A root that is no longer at its name ends the watch,
 /// which `unwatched` says: no record of it is coming. So does one that
-/// cannot be listed, and what the tree holds now with it. That is told and
-/// not returned: the records behind the loss are every watch's.
+/// cannot be listed, and what the tree holds now with it; one that cannot be
+/// for the moment is walked again later. That is told and not returned: the
+/// records behind the loss are every watch's.
 ///
 /// Changes read after this and made before it are already in what it
 /// found. Each leaves the registrations as the change does, so the last
 /// one about a name leaves them as they should be.
 fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!void {
-    const watch = n.watches.get(id) orelse return;
+    const watch = n.watches.getPtr(id) orelse return;
     const root_wd = n.rootDescriptor(id) orelse return;
     if (!n.leadsTo(watch.root, root_wd)) return n.end(io, id, batch);
     if (!watch.recursive or watch.target != .directory) return;
@@ -405,11 +414,59 @@ fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!vo
         n.forgetSubtree(id, gone);
         n.budget.forget(gone);
     }
+    // Nothing in the walk adds or removes a watch: `watch` stays good.
+    watch.put_off = false;
     n.coverTree(io, id, watch.root, .counted, batch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        error.Unexpected => try n.end(io, id, batch),
+        else => |refused| {
+            if (refusal.lasts(refused)) return n.end(io, id, batch);
+            try n.postpone(io, id, batch);
+        },
     };
+    if (!watch.put_off) watch.owed = false;
+}
+
+/// Whether a walk was refused a directory in passing, and is to be made
+/// again: `retry`.
+pub fn owes(n: *const Inotify) bool {
+    for (n.watches.values()) |watch| if (watch.owed) return true;
+    return false;
+}
+
+/// Walks again each tree a directory of which was refused in passing.
+///
+/// One walked whole says `overflow` once more: until its directories were
+/// registered nothing said what changed in them, and the caller's look at
+/// the tree was before that.
+pub fn retry(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
+    for (n.watches.keys(), n.watches.values()) |id, *watch| {
+        if (!watch.owed) continue;
+        try n.rescan(io, id, batch);
+        // A watch that ended has said more than that, and holds nothing.
+        if (n.rootDescriptor(id) == null) watch.owed = false;
+        if (watch.owed or n.rootDescriptor(id) == null) continue;
+        errdefer watch.owed = true;
+        try batch.push(n.gpa, io, id, watch.root, .overflow, watch.target);
+    }
+}
+
+/// Keeps the watch `id` as it is where the system would not, for the
+/// moment, have a directory in it listed or registered. `overflow` says so,
+/// once for as long as it goes on, and `retry` walks the tree again.
+fn postpone(n: *Inotify, io: Io, id: WatchId, batch: *Batch) Batch.PushError!void {
+    const watch = n.watches.getPtr(id) orelse return;
+    watch.put_off = true;
+    if (watch.owed) return;
+    // Not `push`: `add` and `refilter` come here too.
+    try batch.deferChange(n.gpa, io, id, watch.root, .overflow, null, watch.target);
+    watch.owed = true;
+}
+
+/// Goes on without the directory `subject`, which was refused with `err`:
+/// see `@import("../refusal.zig")`.
+fn forgo(n: *Inotify, io: Io, id: WatchId, subject: []const u8, err: anyerror, batch: *Batch) Batch.PushError!void {
+    return if (refusal.lasts(err)) n.lose(io, id, subject, batch) else n.postpone(io, id, batch);
 }
 
 /// Ends the watch `id` and says so, as `lookout.Kind.unwatched` at its
@@ -887,7 +944,7 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
 /// reports whatever is already inside them as created -- a directory can
 /// be populated before the watch on it exists, and those events would
 /// otherwise be lost. One that cannot be listed is let go of and reported,
-/// `root` among them.
+/// or put off, `root` among them: `forgo`.
 fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) contract.PollError!void {
     switch (try n.cover(io, id, root, batch)) {
         .new, .held => try n.budget.seed(io, root),
@@ -902,8 +959,8 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
 
         const Self = @This();
 
-        fn hole(a: *Self, dir: []const u8) walk.Ended!void {
-            try a.n.lose(a.io, a.id, dir, a.batch);
+        fn hole(a: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+            try a.n.forgo(a.io, a.id, dir, refused, a.batch);
         }
 
         fn visit(a: *Self, entry: walk.Entry) walk.Ended!walk.Step {
@@ -941,13 +998,13 @@ const Covered = enum {
 /// is watched, so the record of what became of it is there to be read. One
 /// that is not ours to read, or that is past the per-user watch limit, is,
 /// and saying so is the difference between a quiet subtree and a silent
-/// one. See `lose`.
+/// one. See `forgo`.
 fn cover(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) Batch.PushError!Covered {
     const new = n.register(id, try n.gpa.dupe(u8, subject), .directory) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => return .gone,
         else => {
-            try n.lose(io, id, subject, batch);
+            try n.forgo(io, id, subject, err, batch);
             return .refused;
         },
     };
