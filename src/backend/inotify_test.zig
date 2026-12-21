@@ -258,3 +258,233 @@ test "a recursive watch whose root is moved stops whole" {
     var nothing = [_]Wanted{};
     try expectOnly(&watcher, &nothing, &.{});
 }
+
+test "a directory two watches reach is moved for both" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "d/x/sub");
+    const inner_root = try below(root, "d");
+    defer gpa.free(inner_root);
+    const old = try below(root, "d/x");
+    defer gpa.free(old);
+    const new = try below(root, "d/y");
+    defer gpa.free(new);
+    const sub = try below(root, "d/y/sub");
+    defer gpa.free(sub);
+    const a = try below(root, "d/y/a");
+    defer gpa.free(a);
+    const b = try below(root, "d/y/sub/b");
+    defer gpa.free(b);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const outer = try watcher.add(io, root, .{ .recursive = true });
+    const inner = try watcher.add(io, inner_root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    const held = watcher.stats().registrations;
+
+    try tmp.dir.rename("d/x", tmp.dir, "d/y", io);
+    var moved = [_]Wanted{
+        .{ .id = outer, .kind = .renamed, .path = new, .from = old },
+        .{ .id = inner, .kind = .renamed, .path = new, .from = old },
+    };
+    try expectOnly(&watcher, &moved, &.{sub});
+    try expect.equal(held, watcher.stats().registrations);
+
+    try tmp.dir.createDir(io, "d/y/a", .default_dir);
+    try tmp.dir.createDir(io, "d/y/sub/b", .default_dir);
+    var made = [_]Wanted{
+        .{ .id = outer, .kind = .created, .path = a },
+        .{ .id = inner, .kind = .created, .path = a },
+        .{ .id = outer, .kind = .created, .path = b },
+        .{ .id = inner, .kind = .created, .path = b },
+    };
+    try expectOnly(&watcher, &made, &.{});
+}
+
+test "a watch's own root moved inside a wider watch goes on in the wider one" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "d");
+    const old = try below(root, "d");
+    defer gpa.free(old);
+    const new = try below(root, "e");
+    defer gpa.free(new);
+    const made = try below(root, "e/made");
+    defer gpa.free(made);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const outer = try watcher.add(io, root, .{ .recursive = true });
+    const inner = try watcher.add(io, old, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.rename("d", tmp.dir, "e", io);
+    var moved = [_]Wanted{
+        .{ .id = outer, .kind = .renamed, .path = new, .from = old },
+        .{ .id = inner, .kind = .renamed, .path = old },
+    };
+    try expectOnly(&watcher, &moved, &.{});
+
+    try tmp.dir.createDir(io, "e/made", .default_dir);
+    var created = [_]Wanted{.{ .id = outer, .kind = .created, .path = made }};
+    try expectOnly(&watcher, &created, &.{});
+}
+
+test "two watched names of one file are each reported by the watch on them" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "x" });
+    try tmp.dir.hardLink("one", tmp.dir, "two", io, .{});
+    const one = try below(root, "one");
+    defer gpa.free(one);
+    const two = try below(root, "two");
+    defer gpa.free(two);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const first = try watcher.add(io, one, .{});
+    const second = try watcher.add(io, two, .{});
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "xy" });
+    var modified = [_]Wanted{
+        .{ .id = first, .kind = .modified, .path = one },
+        .{ .id = second, .kind = .modified, .path = two },
+    };
+    try expectOnly(&watcher, &modified, &.{});
+}
+
+test "a directory moved into one just made is watched under its new name" {
+    // The new directory is read when its creation is, and what was moved
+    // into it is there already, on a kernel watch it has under the old name
+    // until the record of the move is read after.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "old/x/sub");
+    const made = try below(root, "made");
+    defer gpa.free(made);
+    const old = try below(root, "old/x");
+    defer gpa.free(old);
+    const new = try below(root, "made/x");
+    defer gpa.free(new);
+    const sub = try below(root, "made/x/sub");
+    defer gpa.free(sub);
+    const inside = try below(root, "made/x/sub/inside");
+    defer gpa.free(inside);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.createDir(io, "made", .default_dir);
+    try tmp.dir.rename("old/x", tmp.dir, "made/x", io);
+    var moved = [_]Wanted{
+        .{ .id = id, .kind = .created, .path = made },
+        .{ .id = id, .kind = .created, .path = new },
+        .{ .id = id, .kind = .created, .path = sub },
+        .{ .id = id, .kind = .removed, .path = old },
+    };
+    try expectOnly(&watcher, &moved, &.{});
+
+    try tmp.dir.createDir(io, "made/x/sub/inside", .default_dir);
+    var created = [_]Wanted{.{ .id = id, .kind = .created, .path = inside }};
+    try expectOnly(&watcher, &created, &.{});
+}
+
+test "a directory made or moved where another one was is watched" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    for ([_][]const u8{ "left", "empty", "full" }) |name| try tmp.dir.createDirPath(io, name);
+    const left = try below(root, "left");
+    defer gpa.free(left);
+    const empty = try below(root, "empty");
+    defer gpa.free(empty);
+    const full = try below(root, "full");
+    defer gpa.free(full);
+    const in_left = try below(root, "left/a");
+    defer gpa.free(in_left);
+    const in_empty = try below(root, "empty/a");
+    defer gpa.free(in_empty);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    // One leaves the watch and its name is made again; one is renamed over
+    // another, which goes.
+    try tmp.dir.rename("left", outside.dir, "left", io);
+    try tmp.dir.createDir(io, "left", .default_dir);
+    try tmp.dir.rename("full", tmp.dir, "empty", io);
+    var renamed = [_]Wanted{.{ .id = id, .kind = .renamed, .path = empty, .from = full }};
+    try expectOnly(&watcher, &renamed, &.{left});
+    try expect.equal(@as(usize, 3), watcher.stats().registrations);
+
+    try tmp.dir.createDir(io, "left/a", .default_dir);
+    try tmp.dir.createDir(io, "empty/a", .default_dir);
+    var created = [_]Wanted{
+        .{ .id = id, .kind = .created, .path = in_left },
+        .{ .id = id, .kind = .created, .path = in_empty },
+    };
+    try expectOnly(&watcher, &created, &.{});
+}
+
+test "a walked directory the filter leaves out goes unreported when it is deleted or moved" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "deleted");
+    try tmp.dir.createDirPath(io, "moved");
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .only = &.{"**/*.zig"} } });
+    try wait.drain(&watcher, io);
+    // Both are watched, for the names below them the filter keeps.
+    try expect.equal(@as(usize, 3), watcher.stats().registrations);
+
+    try tmp.dir.deleteDir(io, "deleted");
+    try tmp.dir.rename("moved", tmp.dir, "again", io);
+    var nothing = [_]Wanted{};
+    try expectOnly(&watcher, &nothing, &.{});
+    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+}

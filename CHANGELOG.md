@@ -10,6 +10,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - On inotify, a recursive watch whose root is moved or removed stops whole, as `Kind.renamed` says: every kernel watch below the root is released with the root's, and no event names a path under the old root afterwards. A `refilter` does not start it again.
+- On inotify, each watch has its own name for what it watches, where overlapping watches shared the first one's. A directory two watches reach goes on being reported to both, under its new path, after it is moved; the watch of a root moved inside a wider watch stops and the wider one goes on; and two watched hard links of one file are each reported under their own path.
+- On inotify, a directory moved into one made since the last `poll`, made again under the name of one that left the watch, or renamed over an empty one is watched where it is now, and an empty one renamed over is not reported `removed` in place of the rename.
+- On inotify, deleting or moving a walked directory that the filter leaves out is not reported, as for any other name the filter excludes.
 
 ### Changed
 

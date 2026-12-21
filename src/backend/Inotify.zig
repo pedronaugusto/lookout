@@ -54,7 +54,7 @@ gpa: Allocator,
 ifd: posix.fd_t,
 /// The caller's watches.
 watches: std.array_hash_map.Auto(WatchId, Watch),
-/// Kernel watch descriptor to the directory or file it stands for.
+/// Kernel watch descriptor to what each of the caller's watches has on it.
 wds: std.array_hash_map.Auto(i32, Registration),
 /// How many entries each watched directory holds, against
 /// `@import("../options.zig").Options.max_dir_entries`.
@@ -106,11 +106,34 @@ const PendingKey = struct {
 };
 
 /// One kernel watch descriptor.
+///
+/// The kernel gives an inode one descriptor however many names lead to it,
+/// so the name is each watch's own: two watched files can be hard links of
+/// one, and a directory two watches reach is moved for one of them when
+/// its records are handled and for the other after.
 const Registration = struct {
-    /// Absolute path the descriptor stands for, owned by the backend.
-    path: []u8,
     /// Every caller watch that owns this kernel descriptor.
-    watches: std.ArrayList(WatchId),
+    owners: std.ArrayList(Owner),
+
+    /// What `id` has on the descriptor, or null when it is not an owner.
+    fn owner(r: *const Registration, id: WatchId) ?Owner {
+        for (r.owners.items) |held| if (held.watch == id) return held;
+        return null;
+    }
+
+    fn deinit(r: *Registration, gpa: Allocator) void {
+        for (r.owners.items) |held| gpa.free(held.path);
+        r.owners.deinit(gpa);
+        r.* = undefined;
+    }
+};
+
+/// One caller watch on one kernel descriptor.
+const Owner = struct {
+    watch: WatchId,
+    /// Absolute path the descriptor stands for in that watch, owned by the
+    /// backend.
+    path: []u8,
 };
 
 /// Everything lookout asks the kernel to report. `IN.EXCL_UNLINK` keeps a
@@ -156,10 +179,7 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Inotify 
 
 /// Closes the descriptors and releases every watch.
 pub fn deinit(n: *Inotify, io: Io) void {
-    for (n.wds.values()) |*registration| {
-        n.gpa.free(registration.path);
-        registration.watches.deinit(n.gpa);
-    }
+    for (n.wds.values()) |*registration| registration.deinit(n.gpa);
     n.wds.deinit(n.gpa);
     for (n.watches.values()) |*watch| {
         n.gpa.free(watch.root);
@@ -215,7 +235,7 @@ pub fn add(
     // report a fraction of a tree and look like a quiet one.
     errdefer n.removeWatchDescriptors(id);
 
-    try n.register(id, try n.gpa.dupe(u8, abs_path));
+    _ = try n.register(id, try n.gpa.dupe(u8, abs_path));
     if (stat.kind == .directory) try n.budget.seed(io, abs_path);
     if (stat.kind != .directory or !options.recursive) return;
 
@@ -233,7 +253,7 @@ pub fn add(
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
             if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
-            r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
+            _ = r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // A subdirectory that vanished, or that is not ours to
                 // read -- including one past the per-user watch limit:
@@ -286,12 +306,15 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
         watch.filter = previous;
         var rollback: usize = 0;
         while (rollback < n.wds.count()) {
-            const registration = &n.wds.values()[rollback];
+            const owner = n.wds.values()[rollback].owner(id) orelse {
+                rollback += 1;
+                continue;
+            };
             // Patterns only: an error path cannot ask a question that
             // fails. A registration the ignore files would prune stays, a
             // cost and never a hole.
-            if (!path_cmp.eql(registration.path, watch.root) and
-                previous.prunesWithoutReading(previous.policy, watch.root, registration.path))
+            if (!path_cmp.eql(owner.path, watch.root) and
+                previous.prunesWithoutReading(previous.policy, watch.root, owner.path))
             {
                 if (!n.removeOwner(rollback, id)) rollback += 1;
             } else rollback += 1;
@@ -312,16 +335,14 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 
             fn visit(r: *Self, entry: walk.Entry) !walk.Step {
                 if (entry.kind != .directory or try r.n.pruned(r.io, r.id, entry.path)) return .over;
-                if (!r.n.ownsPath(r.id, entry.path)) {
-                    r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => {
-                            try r.batch.trouble(r.n.gpa, r.io, r.id, entry.path, .directory);
-                            return .over;
-                        },
-                    };
-                    try r.n.budget.seed(r.io, entry.path);
-                }
+                const new = r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try r.batch.trouble(r.n.gpa, r.io, r.id, entry.path, .directory);
+                        return .over;
+                    },
+                };
+                if (new) try r.n.budget.seed(r.io, entry.path);
                 return .into;
             }
         };
@@ -337,7 +358,13 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     var pruning: std.ArrayList(bool) = .empty;
     defer pruning.deinit(n.gpa);
     try pruning.ensureTotalCapacity(n.gpa, n.wds.count());
-    for (n.wds.values()) |registration| pruning.appendAssumeCapacity(!path_cmp.eql(registration.path, watch.root) and try n.pruned(io, id, registration.path));
+    for (n.wds.values()) |*registration| {
+        const drops = if (registration.owner(id)) |owner|
+            !path_cmp.eql(owner.path, watch.root) and try n.pruned(io, id, owner.path)
+        else
+            false;
+        pruning.appendAssumeCapacity(drops);
+    }
     // From the last, so a removal moves in only an entry already decided.
     var i: usize = n.wds.count();
     while (i > 0) {
@@ -349,9 +376,9 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 }
 
 fn ownsPath(n: *const Inotify, id: WatchId, subject: []const u8) bool {
-    for (n.wds.values()) |registration| {
-        if (!path_cmp.eql(registration.path, subject)) continue;
-        for (registration.watches.items) |owner| if (owner == id) return true;
+    for (n.wds.values()) |*registration| {
+        const owner = registration.owner(id) orelse continue;
+        if (path_cmp.eql(owner.path, subject)) return true;
     }
     return false;
 }
@@ -361,7 +388,7 @@ fn ownsPath(n: *const Inotify, id: WatchId, subject: []const u8) bool {
 /// `Budget.release`.
 fn stillCounted(n: *const Inotify, dir: []const u8) bool {
     for (n.wds.values()) |registration| {
-        if (path_cmp.eql(registration.path, dir)) return true;
+        for (registration.owners.items) |owner| if (path_cmp.eql(owner.path, dir)) return true;
     }
     return false;
 }
@@ -495,8 +522,9 @@ const Change = struct {
     watch: WatchId,
     /// The kernel watch descriptor the event arrived on.
     wd: i32,
-    /// The directory the watch descriptor stands for, owned by `handle`.
-    dir: []u8,
+    /// The directory the watch descriptor stands for in the watch, borrowed
+    /// from `handle`.
+    dir: []const u8,
     /// The absolute path of the entry, owned by `handle`.
     path: []u8,
     /// Whether the kernel named an entry of `dir`, rather than reporting
@@ -527,11 +555,9 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         }
         return;
     }
-    const registration = n.wds.get(event.wd) orelse return;
-    const owners = try n.gpa.dupe(WatchId, registration.watches.items);
-    defer n.gpa.free(owners);
-    const base = try n.gpa.dupe(u8, registration.path);
-    defer n.gpa.free(base);
+    // Copied: what a record says changes the registrations.
+    const owners = try n.ownersOf(event.wd) orelse return;
+    defer n.freeOwners(owners);
 
     // IN_IGNORED is the kernel saying the watch is already gone, and it
     // follows IN_DELETE_SELF, so neither asks for `inotify_rm_watch`.
@@ -539,23 +565,26 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         n.drop(event.wd);
         return;
     }
+    // A deletion or a move of the watched path itself is news only to a
+    // watch whose root it is. A directory below a root is an entry of one
+    // the watch has too, whose records name it, both names of a move, and
+    // are asked of the filter.
     if (event.mask & linux.IN.DELETE_SELF != 0) {
-        for (owners) |watch| {
-            try batch.push(n.gpa, io, watch, base, .removed, n.targetOfWatchPath(watch, base));
+        for (owners) |owner| {
+            const watch = n.rootedAt(owner) orelse continue;
+            try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
         }
         n.drop(event.wd);
-        for (owners) |watch| {
-            if (n.isRoot(watch, base)) n.retire(watch);
+        for (owners) |owner| {
+            if (n.rootedAt(owner) != null) n.retire(owner.watch);
         }
         return;
     }
     if (event.mask & linux.IN.MOVE_SELF != 0) {
-        for (owners) |watch| {
-            try batch.push(n.gpa, io, watch, base, .renamed, n.targetOfWatchPath(watch, base));
-        }
-        n.forget(event.wd);
-        for (owners) |watch| {
-            if (n.isRoot(watch, base)) n.retire(watch);
+        for (owners) |owner| {
+            const watch = n.rootedAt(owner) orelse continue;
+            try batch.push(n.gpa, io, owner.watch, owner.path, .renamed, watch.target);
+            n.retire(owner.watch);
         }
         return;
     }
@@ -564,7 +593,8 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
     // make of it: before any of them is asked, and whether or not one
     // keeps the entry. A pending watch parked on the folder, which is
     // about one name in it, lets every other change there go by, and a
-    // directory watch taken there later counts on what this keeps.
+    // directory watch taken there later counts on what this keeps. A
+    // count is a set of names, so one told of a change twice moves once.
     if (event.name) |name| {
         const move: Budget.Move = if (event.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0)
             .appeared
@@ -572,14 +602,13 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
             .vanished
         else
             .unchanged;
-        if (move != .unchanged and n.budget.count(base) != null) _ = try n.budget.note(io, base, name, move);
+        if (move != .unchanged) for (owners) |owner| {
+            if (n.budget.count(owner.path) != null) _ = try n.budget.note(io, owner.path, name, move);
+        };
     }
-    for (owners) |watch| {
-        var change = (try n.decode(io, event, watch, base)) orelse continue;
-        defer {
-            n.gpa.free(change.path);
-            n.gpa.free(change.dir);
-        }
+    for (owners) |owner| {
+        const change = (try n.decode(io, event, owner)) orelse continue;
+        defer n.gpa.free(change.path);
         const paired = try n.pair(io, &change, batch);
         try n.emit(io, change, paired, batch);
         try n.bookkeep(io, change, paired, batch);
@@ -589,10 +618,9 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
 /// Reads the flags, and answers everything that is over before an entry
 /// is named: the queue overflowing, a watch going away, and the watched
 /// path itself being deleted or moved.
-fn decode(n: *Inotify, io: Io, event: records.Record, watch: WatchId, watched: []const u8) contract.PollError!?Change {
-    const base = try n.gpa.dupe(u8, watched);
-    errdefer n.gpa.free(base);
-
+fn decode(n: *Inotify, io: Io, event: records.Record, owner: Owner) contract.PollError!?Change {
+    const watch = owner.watch;
+    const base = owner.path;
     const full = if (event.name) |name|
         try std.Io.Dir.path.join(n.gpa, &.{ base, name })
     else
@@ -605,7 +633,6 @@ fn decode(n: *Inotify, io: Io, event: records.Record, watch: WatchId, watched: [
     // path is not part of this watch at all.
     if (try n.excluded(io, watch, full) and try n.pruned(io, watch, full)) {
         n.gpa.free(full);
-        n.gpa.free(base);
         return null;
     }
 
@@ -646,6 +673,15 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
             .path = owned,
             .is_dir = change.is_dir,
         });
+        // The watches below a moved directory are still on the right
+        // inodes but under the wrong names, so they are dropped with the
+        // old name, and taken again at the new one if it has one here.
+        // Not at the second half: until then the name is free, and a
+        // directory made under it is one to watch.
+        if (change.is_dir) {
+            n.forgetSubtree(change.watch, change.path);
+            n.budget.forget(change.path);
+        }
         return true;
     }
     if (change.moved_to) {
@@ -659,13 +695,6 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
             try batch.push(n.gpa, io, change.watch, change.path, .created, change.target());
         } else if (keeps_from) {
             try batch.push(n.gpa, io, change.watch, half.path, .removed, change.target());
-        }
-        // The watches below a moved directory are still on the right
-        // inodes but under the wrong names, so they are dropped and
-        // taken again at the name the tree now has.
-        if (change.is_dir) {
-            n.forgetSubtree(change.watch, half.path);
-            n.budget.forget(half.path);
         }
         _ = n.pending_renames.swapRemove(key);
         n.gpa.free(half.path);
@@ -734,14 +763,31 @@ fn recursive(n: *const Inotify, id: WatchId) bool {
     return (n.watches.get(id) orelse return false).recursive;
 }
 
-fn targetOfWatchPath(n: *const Inotify, id: WatchId, subject: []const u8) Target {
-    const watch = n.watches.get(id) orelse return .unknown;
-    return if (path_cmp.eql(watch.root, subject)) watch.target else .directory;
+/// The watch whose own root `owner` is on, or null when it is on a
+/// directory below one.
+fn rootedAt(n: *const Inotify, owner: Owner) ?*const Watch {
+    const watch = n.watches.getPtr(owner.watch) orelse return null;
+    return if (path_cmp.eql(watch.root, owner.path)) watch else null;
 }
 
-fn isRoot(n: *const Inotify, id: WatchId, subject: []const u8) bool {
-    const watch = n.watches.get(id) orelse return false;
-    return path_cmp.eql(watch.root, subject);
+/// A copy of what every watch has on `wd`, or null when there is nothing.
+/// The caller frees it with `freeOwners`.
+fn ownersOf(n: *const Inotify, wd: i32) Allocator.Error!?[]Owner {
+    const registration = n.wds.getPtr(wd) orelse return null;
+    const owners = try n.gpa.alloc(Owner, registration.owners.items.len);
+    errdefer n.gpa.free(owners);
+    var copied: usize = 0;
+    errdefer for (owners[0..copied]) |owner| n.gpa.free(owner.path);
+    for (registration.owners.items, owners) |held, *owner| {
+        owner.* = .{ .watch = held.watch, .path = try n.gpa.dupe(u8, held.path) };
+        copied += 1;
+    }
+    return owners;
+}
+
+fn freeOwners(n: *const Inotify, owners: []Owner) void {
+    for (owners) |owner| n.gpa.free(owner.path);
+    n.gpa.free(owners);
 }
 
 /// Releases every kernel watch of a watch whose root is no longer at its
@@ -771,10 +817,6 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
             .removed,
             if (half.is_dir) .directory else .file,
         );
-        if (half.is_dir) {
-            n.forgetSubtree(key.watch, half.path);
-            n.budget.forget(half.path);
-        }
         n.pending_renames.swapRemoveAt(0);
         n.gpa.free(half.path);
     }
@@ -785,7 +827,7 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
 /// be populated before the watch on it exists, and those events would
 /// otherwise be lost.
 fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) contract.PollError!void {
-    n.register(id, try n.gpa.dupe(u8, root)) catch |err| switch (err) {
+    _ = n.register(id, try n.gpa.dupe(u8, root)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             try batch.trouble(n.gpa, io, id, root, .directory);
@@ -808,7 +850,7 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
                 try a.batch.push(a.n.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             if (entry.kind != .directory) return .over;
-            a.n.register(a.id, try a.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
+            _ = a.n.register(a.id, try a.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     try a.batch.trouble(a.n.gpa, a.io, a.id, entry.path, .directory);
@@ -827,92 +869,84 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
     };
 }
 
-/// Asks the kernel for a watch on `path`, taking ownership of it.
-fn register(n: *Inotify, id: WatchId, watched: []u8) contract.AddError!void {
-    if (n.ownsPath(id, watched)) {
-        n.gpa.free(watched);
-        return;
-    }
-    const path_z = posix.toPosixPath(watched) catch {
-        n.gpa.free(watched);
-        return error.NameTooLong;
-    };
-    const rc = linux.inotify_add_watch(n.ifd, &path_z, n.mask);
-    switch (linux.errno(rc)) {
-        .SUCCESS => {},
-        .NOSPC => {
-            n.gpa.free(watched);
-            return error.WatchLimitReached;
-        },
-        .ACCES => {
-            n.gpa.free(watched);
-            return error.AccessDenied;
-        },
-        .NOENT => {
-            n.gpa.free(watched);
-            return error.FileNotFound;
-        },
-        .NOMEM => {
-            n.gpa.free(watched);
-            return error.SystemResources;
-        },
-        else => {
-            n.gpa.free(watched);
-            return error.Unexpected;
-        },
-    }
-    const wd: i32 = @intCast(rc);
+/// Has the watch `id` watch `watched`, taking ownership of the path, and
+/// answers whether that is new to it.
+fn register(n: *Inotify, id: WatchId, watched: []u8) contract.AddError!bool {
+    var kept = false;
+    defer if (!kept) n.gpa.free(watched);
+    const wd = try n.kernelWatch(watched);
 
     // The kernel returns the existing descriptor when the same inode is
     // registered twice. Keep both caller watches attached to it.
     if (n.wds.getPtr(wd)) |registration| {
-        for (registration.watches.items) |owner| {
-            if (owner == id) {
-                n.gpa.free(watched);
-                return;
-            }
+        for (registration.owners.items) |*owner| {
+            if (owner.watch != id) continue;
+            // One watch reaches a directory under two names where one is
+            // mounted over the other, and keeps the first. A name that no
+            // longer leads there is one the directory was moved from, by a
+            // change this has not read yet.
+            if (path_cmp.eql(owner.path, watched) or n.leadsTo(owner.path, wd)) return false;
+            n.gpa.free(owner.path);
+            owner.path = watched;
+            kept = true;
+            return true;
         }
-        registration.watches.append(n.gpa, id) catch |err| {
-            n.gpa.free(watched);
-            return err;
-        };
-        n.gpa.free(watched);
-        return;
+        try registration.owners.append(n.gpa, .{ .watch = id, .path = watched });
+        kept = true;
+        return true;
     }
 
-    var owners: std.ArrayList(WatchId) = .empty;
-    owners.append(n.gpa, id) catch |err| {
-        _ = linux.inotify_rm_watch(n.ifd, wd);
-        n.gpa.free(watched);
-        return err;
-    };
+    errdefer _ = linux.inotify_rm_watch(n.ifd, wd);
+    var owners: std.ArrayList(Owner) = .empty;
     errdefer owners.deinit(n.gpa);
-    n.wds.put(n.gpa, wd, .{ .path = watched, .watches = owners }) catch |err| {
-        _ = linux.inotify_rm_watch(n.ifd, wd);
-        n.gpa.free(watched);
-        return err;
-    };
+    try owners.append(n.gpa, .{ .watch = id, .path = watched });
+    try n.wds.put(n.gpa, wd, .{ .owners = owners });
+    kept = true;
+    return true;
 }
 
-/// Asks the kernel to drop one watch, and forgets the path it stood for.
-fn forget(n: *Inotify, wd: i32) void {
-    if (!n.wds.contains(wd)) return;
-    _ = linux.inotify_rm_watch(n.ifd, wd);
-    n.drop(wd);
+/// The kernel's descriptor for what `subject` leads to: the one it already
+/// has when that is watched, a new one when it is not.
+fn kernelWatch(n: *const Inotify, subject: []const u8) contract.AddError!i32 {
+    const path_z = posix.toPosixPath(subject) catch return error.NameTooLong;
+    const rc = linux.inotify_add_watch(n.ifd, &path_z, n.mask);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .NOSPC => return error.WatchLimitReached,
+        .ACCES => return error.AccessDenied,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.NotDir,
+        .NOMEM => return error.SystemResources,
+        else => return error.Unexpected,
+    }
+}
+
+/// Whether `subject` still leads to what `wd` watches, which only the
+/// kernel can say. Yes when it cannot be asked: what is held stays held.
+fn leadsTo(n: *const Inotify, subject: []const u8, wd: i32) bool {
+    const found = n.kernelWatch(subject) catch |err| return switch (err) {
+        // The last is a directory that would take a watch of its own.
+        error.FileNotFound, error.NotDir, error.WatchLimitReached => false,
+        else => true,
+    };
+    // Asked about and not wanted: whoever wants it registers it.
+    if (!n.wds.contains(found)) _ = linux.inotify_rm_watch(n.ifd, found);
+    return found == wd;
 }
 
 /// Forgets a watch the kernel has already dropped.
 fn drop(n: *Inotify, wd: i32) void {
     var entry = n.wds.fetchSwapRemove(wd) orelse return;
-    n.gpa.free(entry.value.path);
-    entry.value.watches.deinit(n.gpa);
+    entry.value.deinit(n.gpa);
 }
 
 /// Drops one caller watch's ownership of `root` and everything below it.
+/// `root` is not a path a registration owns: those are freed here.
 fn forgetSubtree(n: *Inotify, id: WatchId, root: []const u8) void {
     var i: usize = 0;
     while (i < n.wds.count()) {
-        if (path_cmp.within(root, n.wds.values()[i].path)) {
+        const owner = n.wds.values()[i].owner(id);
+        if (owner != null and path_cmp.within(root, owner.?.path)) {
             if (!n.removeOwner(i, id)) i += 1;
         } else {
             i += 1;
@@ -931,13 +965,13 @@ fn removeWatchDescriptors(n: *Inotify, id: WatchId) void {
 /// Removes `id`; answers whether the registration itself became empty.
 fn removeOwner(n: *Inotify, registration_index: usize, id: WatchId) bool {
     const registration = &n.wds.values()[registration_index];
-    for (registration.watches.items, 0..) |owner, owner_index| {
-        if (owner != id) continue;
-        _ = registration.watches.orderedRemove(owner_index);
-        if (registration.watches.items.len != 0) return false;
+    for (registration.owners.items, 0..) |owner, owner_index| {
+        if (owner.watch != id) continue;
+        n.gpa.free(owner.path);
+        _ = registration.owners.orderedRemove(owner_index);
+        if (registration.owners.items.len != 0) return false;
         _ = linux.inotify_rm_watch(n.ifd, n.wds.keys()[registration_index]);
-        n.gpa.free(registration.path);
-        registration.watches.deinit(n.gpa);
+        registration.deinit(n.gpa);
         n.wds.swapRemoveAt(registration_index);
         return true;
     }
