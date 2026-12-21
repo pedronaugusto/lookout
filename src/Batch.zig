@@ -174,10 +174,13 @@ pub const Alias = struct {
         return spelled;
     }
 
-    fn keeps(alias: *const Alias, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
+    fn keeps(alias: *const Alias, io: Io, subject: []const u8, kind: Kind) CompiledFilter.QueryError!bool {
         if (alias.filter.isEmpty()) return true;
         const parent = std.Io.Dir.path.dirname(subject) orelse alias.root;
         const policy = alias.identity_override orelse identity.read(io, parent).policy(null);
+        // What is no longer watched may be on the way to what is wanted
+        // and not wanted itself. Its loss is no less a hole in the watch.
+        if (kind == .unwatched) return !try alias.filter.prunesPolicy(io, policy, alias.root, subject);
         return !try alias.filter.excludesPolicy(io, policy, alias.root, subject);
     }
 };
@@ -376,9 +379,9 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     // An ignore file changed is a change to the rules, kept or not.
     alias.filter.noticeEvent(alias.root, here);
     if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled);
-    const keeps = try alias.keeps(io, here);
+    const keeps = try alias.keeps(io, here, kind);
     if (kind == .renamed and there != null) {
-        const keeps_from = try alias.keeps(io, there.?);
+        const keeps_from = try alias.keeps(io, there.?, kind);
         if (keeps and keeps_from) return b.pushDetail(gpa, io, alias.owner, here, .renamed, there, target);
         if (keeps) return b.pushDetail(gpa, io, alias.owner, here, .created, null, target);
         if (keeps_from) return b.pushDetail(gpa, io, alias.owner, there.?, .removed, null, target);
@@ -796,9 +799,9 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
         defer gpa.free(here);
         const there = if (from) |source| try alias.spellAlloc(gpa, source) else null;
         defer if (there) |spelled| gpa.free(spelled);
-        const keeps = try alias.keeps(io, here);
+        const keeps = try alias.keeps(io, here, kind);
         if (there) |spelled| {
-            const keeps_from = try alias.keeps(io, spelled);
+            const keeps_from = try alias.keeps(io, spelled, kind);
             if (keeps and keeps_from) return b.deferChange(gpa, io, alias.owner, here, .renamed, spelled, target);
             if (keeps) return b.deferChange(gpa, io, alias.owner, here, .created, null, target);
             if (keeps_from) return b.deferChange(gpa, io, alias.owner, spelled, .removed, null, target);
@@ -1988,6 +1991,40 @@ test "normalized followed alias keeps explicit policy separate from unknown fact
     try b.flush(gpa, io);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings(sep ++ "watch" ++ sep ++ "link" ++ sep ++ "e", b.events.items[0].path);
+}
+
+test "the loss of a followed link's directory is told where the filter wants only what is in it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var b = Batch.init(.{});
+    defer b.deinit(gpa);
+    const sep = std.Io.Dir.path.sep_str;
+    var filter: CompiledFilter = try .compilePolicy(gpa, .{ .only = &.{"link/made"}, .ignore = &.{"skip"} }, .{});
+    defer filter.deinit();
+    const alias: Alias = .{
+        .owner = .fromRaw(0),
+        .root = sep ++ "watch",
+        .filter = &filter,
+        .physical = sep ++ "elsewhere",
+        .logical = sep ++ "watch" ++ sep ++ "link",
+        .identity_override = .{},
+    };
+    const registration: WatchId = .fromRaw(9);
+    try b.aliases.put(gpa, registration, &alias);
+    // The link's own name is not wanted, and neither is what is ignored.
+    try b.push(gpa, io, registration, sep ++ "elsewhere", .metadata, .directory);
+    try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "skip", .unwatched, .directory);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+
+    try b.push(gpa, io, registration, sep ++ "elsewhere", .unwatched, .directory);
+    try b.trouble(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .directory);
+    try b.flush(gpa, io);
+    try expect.equal(@as(usize, 2), b.events.items.len);
+    for (b.events.items, [_][]const u8{ sep ++ "watch" ++ sep ++ "link", sep ++ "watch" ++ sep ++ "link" ++ sep ++ "made" }) |event, subject| {
+        try expect.equal(alias.owner, event.id);
+        try expect.equal(Kind.unwatched, event.kind);
+        try testing.expectEqualStrings(subject, event.path);
+    }
 }
 
 test "unknown directory capability uses the current Io for deferred aliases" {
