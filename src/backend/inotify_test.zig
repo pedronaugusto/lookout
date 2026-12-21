@@ -488,3 +488,48 @@ test "a walked directory the filter leaves out goes unreported when it is delete
     try expectOnly(&watcher, &nothing, &.{});
     try expect.equal(@as(usize, 2), watcher.stats().registrations);
 }
+
+test "a directory gone before its creation is read is no hole in the watch" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const brief = try below(root, "brief");
+    defer gpa.free(brief);
+    const first = try below(root, "first");
+    defer gpa.free(first);
+    const final = try below(root, "final");
+    defer gpa.free(final);
+    const inside = try below(root, "final/inside");
+    defer gpa.free(inside);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify, .history = 64 });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    const before = watcher.clock(io).?;
+
+    // Deleted, and moved, before anything polls.
+    try tmp.dir.createDir(io, "brief", .default_dir);
+    try tmp.dir.deleteDir(io, "brief");
+    try tmp.dir.createDir(io, "first", .default_dir);
+    try tmp.dir.rename("first", tmp.dir, "final", io);
+    var reported = [_]Wanted{
+        .{ .id = id, .kind = .removed, .path = brief },
+        .{ .id = id, .kind = .created, .path = first },
+        .{ .id = id, .kind = .renamed, .path = final, .from = first },
+    };
+    try expectOnly(&watcher, &reported, &.{});
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    try testing.expect(try watcher.since(io, arena_state.allocator(), id, before) != null);
+
+    try tmp.dir.createDir(io, "final/inside", .default_dir);
+    var created = [_]Wanted{.{ .id = id, .kind = .created, .path = inside }};
+    try expectOnly(&watcher, &created, &.{});
+}

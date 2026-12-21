@@ -235,7 +235,7 @@ pub fn add(
     // report a fraction of a tree and look like a quiet one.
     errdefer n.removeWatchDescriptors(id);
 
-    _ = try n.register(id, try n.gpa.dupe(u8, abs_path));
+    _ = try n.register(id, try n.gpa.dupe(u8, abs_path), .of(stat.kind));
     if (stat.kind == .directory) try n.budget.seed(io, abs_path);
     if (stat.kind != .directory or !options.recursive) return;
 
@@ -253,18 +253,10 @@ pub fn add(
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
             if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
-            _ = r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // A subdirectory that vanished, or that is not ours to
-                // read -- including one past the per-user watch limit:
-                // a hole in the watch, and saying so is the difference
-                // between a quiet subtree and a silent one.
-                else => {
-                    try r.batch.trouble(r.n.gpa, r.io, r.id, entry.path, .directory);
-                    return .over;
-                },
+            return switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
+                .new, .held => .into,
+                .gone, .refused => .over,
             };
-            return .into;
         }
     };
     var registering: Registering = .{ .n = n, .io = io, .id = id, .batch = batch };
@@ -335,14 +327,11 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 
             fn visit(r: *Self, entry: walk.Entry) !walk.Step {
                 if (entry.kind != .directory or try r.n.pruned(r.io, r.id, entry.path)) return .over;
-                const new = r.n.register(r.id, try r.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try r.batch.trouble(r.n.gpa, r.io, r.id, entry.path, .directory);
-                        return .over;
-                    },
-                };
-                if (new) try r.n.budget.seed(r.io, entry.path);
+                switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
+                    .new => try r.n.budget.seed(r.io, entry.path),
+                    .held => {},
+                    .gone, .refused => return .over,
+                }
                 return .into;
             }
         };
@@ -827,14 +816,10 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
 /// be populated before the watch on it exists, and those events would
 /// otherwise be lost.
 fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) contract.PollError!void {
-    _ = n.register(id, try n.gpa.dupe(u8, root)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            try batch.trouble(n.gpa, io, id, root, .directory);
-            return;
-        },
-    };
-    try n.budget.seed(io, root);
+    switch (try n.cover(io, id, root, batch)) {
+        .new, .held => try n.budget.seed(io, root),
+        .gone, .refused => return,
+    }
 
     const Adopting = struct {
         n: *Inotify,
@@ -850,14 +835,10 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
                 try a.batch.push(a.n.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             if (entry.kind != .directory) return .over;
-            _ = a.n.register(a.id, try a.n.gpa.dupe(u8, entry.path)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    try a.batch.trouble(a.n.gpa, a.io, a.id, entry.path, .directory);
-                    return .over;
-                },
-            };
-            try a.n.budget.seed(a.io, entry.path);
+            switch (try a.n.cover(a.io, a.id, entry.path, a.batch)) {
+                .new, .held => try a.n.budget.seed(a.io, entry.path),
+                .gone, .refused => return .over,
+            }
             return .into;
         }
     };
@@ -869,12 +850,46 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
     };
 }
 
-/// Has the watch `id` watch `watched`, taking ownership of the path, and
-/// answers whether that is new to it.
-fn register(n: *Inotify, id: WatchId, watched: []u8) contract.AddError!bool {
+/// What came of watching a directory below a root. See `cover`.
+const Covered = enum {
+    /// The watch has it, and had not.
+    new,
+    /// The watch had it already.
+    held,
+    /// It is not there any more, or is no directory any more.
+    gone,
+    /// The system would not have it watched, which was reported.
+    refused,
+};
+
+/// Has the watch `id` watch the directory `subject`, found below its root.
+///
+/// One that is gone again is no hole in the watch: the directory it was in
+/// is watched, so the record of what became of it is there to be read. One
+/// that is not ours to read, or that is past the per-user watch limit, is,
+/// and saying so is the difference between a quiet subtree and a silent
+/// one.
+fn cover(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) Batch.PushError!Covered {
+    const new = n.register(id, try n.gpa.dupe(u8, subject), .directory) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return .gone,
+        else => {
+            try batch.trouble(n.gpa, io, id, subject, .directory);
+            return .refused;
+        },
+    };
+    return if (new) .new else .held;
+}
+
+/// Has the watch `id` watch `watched`, which is a `target`, taking
+/// ownership of the path, and answers whether that is new to it.
+fn register(n: *Inotify, id: WatchId, watched: []u8, target: Target) contract.AddError!bool {
     var kept = false;
     defer if (!kept) n.gpa.free(watched);
-    const wd = try n.kernelWatch(watched);
+    // What was a directory when it was listed or reported can be a file by
+    // now, and is then not what was meant.
+    const only: u32 = if (target == .directory) linux.IN.ONLYDIR else 0;
+    const wd = try n.kernelWatch(watched, n.mask | only);
 
     // The kernel returns the existing descriptor when the same inode is
     // registered twice. Keep both caller watches attached to it.
@@ -907,9 +922,9 @@ fn register(n: *Inotify, id: WatchId, watched: []u8) contract.AddError!bool {
 
 /// The kernel's descriptor for what `subject` leads to: the one it already
 /// has when that is watched, a new one when it is not.
-fn kernelWatch(n: *const Inotify, subject: []const u8) contract.AddError!i32 {
+fn kernelWatch(n: *const Inotify, subject: []const u8, mask: u32) contract.AddError!i32 {
     const path_z = posix.toPosixPath(subject) catch return error.NameTooLong;
-    const rc = linux.inotify_add_watch(n.ifd, &path_z, n.mask);
+    const rc = linux.inotify_add_watch(n.ifd, &path_z, mask);
     switch (linux.errno(rc)) {
         .SUCCESS => return @intCast(rc),
         .NOSPC => return error.WatchLimitReached,
@@ -924,7 +939,7 @@ fn kernelWatch(n: *const Inotify, subject: []const u8) contract.AddError!i32 {
 /// Whether `subject` still leads to what `wd` watches, which only the
 /// kernel can say. Yes when it cannot be asked: what is held stays held.
 fn leadsTo(n: *const Inotify, subject: []const u8, wd: i32) bool {
-    const found = n.kernelWatch(subject) catch |err| return switch (err) {
+    const found = n.kernelWatch(subject, n.mask) catch |err| return switch (err) {
         // The last is a directory that would take a watch of its own.
         error.FileNotFound, error.NotDir, error.WatchLimitReached => false,
         else => true,
