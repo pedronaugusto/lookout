@@ -230,6 +230,13 @@ test "a refilter to ignore files whose filter is refused, or runs out of memory,
         try expectWrite(&watcher, io, tmp.dir, root, "refused", name, true);
         watcher.remove(io, id);
         try expect.equal(@as(usize, 0), watcher.stats().watches);
+
+        // A pattern only the watch's own naming policy refuses: the watch
+        // keeps no reading of files it was never given.
+        const composing = try wait.add(&watcher, io, root, .{ .recursive = true, .identity = .{ .normalization = .nfc } });
+        try expect.failure(error.InvalidPattern, watcher.refilter(io, composing, .{ .ignore = &.{"[x\u{301}]"}, .ignore_files = .{} }));
+        try testing.expect(watcher.table.get(composing).?.ignore == null);
+        watcher.remove(io, composing);
     }
     // Every allocation of the refilter fails in turn; the watch is polled
     // and removed after each.

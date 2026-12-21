@@ -1208,9 +1208,10 @@ pub const Watcher = struct {
                 const state = try IgnoreState.create(w.gpa);
                 errdefer state.destroy(io);
                 filter.ignore_files = .{ .names = files.names, .state = state };
-                // Compiled aside, as in `addResolved`: the watch has a
-                // reading only once there is a filter beside it.
-                const taken: CompiledFilter = try .compile(w.gpa, filter);
+                // Compiled aside, as in `addResolved`, and under the
+                // watch's own policy: the watch has a reading only once
+                // there is a filter beside it that no refilter refuses.
+                const taken: CompiledFilter = try .compilePolicy(w.gpa, filter, w.policyOf(id));
                 held.ignore = .{ .state = state, .spec = taken };
             }
             filter.ignore_files = .{ .names = files.names, .state = held.ignore.?.state };
@@ -1230,6 +1231,14 @@ pub const Watcher = struct {
         }
     }
 
+    /// The policy a watch's patterns are compiled under: what was measured
+    /// where it stands, or, while its path is not there, what it was added
+    /// with.
+    fn policyOf(w: *const Watcher, id: WatchId) NamePolicy {
+        for (w.pending.items) |p| if (p.id == id) return p.filter.policy;
+        return w.table.get(id).?.capabilities.policy;
+    }
+
     /// `refilter`, its filter's ignore files already the watch's reading.
     fn refilterWith(w: *Watcher, io: Io, id: WatchId, filter: Filter) RefilterError!void {
         // What the new filter admits had no changes kept; forgetting before
@@ -1238,15 +1247,13 @@ pub const Watcher = struct {
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
         // A pattern refused is refused before anything changes.
+        var compiled: CompiledFilter = try .compilePolicy(w.gpa, filter, w.policyOf(id));
+        defer compiled.deinit();
         for (w.pending.items) |p| {
             if (p.id != id) continue;
-            var compiled: CompiledFilter = try .compilePolicy(w.gpa, filter, p.filter.policy);
-            defer compiled.deinit();
             std.mem.swap(CompiledFilter, &p.filter, &compiled);
             return;
         }
-        var compiled: CompiledFilter = try .compilePolicy(w.gpa, filter, w.table.get(id).?.capabilities.policy);
-        defer compiled.deinit();
         if (w.table.get(id).?.capabilities.backend == .poll and w.backend() != .poll) {
             try w.polling.refilter(io, id, filter, &w.batch);
         } else switch (w.impl) {

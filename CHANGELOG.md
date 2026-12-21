@@ -26,7 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `Watcher.add` with `Filter.ignore_files` and a filter that is refused (`InvalidPattern`, `PatternTooLong`) or runs out of memory while it is compiled returns that error and adds nothing: its reading of the ignore files is released once, and no filter is released that was never made.
-- `Watcher.refilter` that turns `Filter.ignore_files` on with a filter that is refused or runs out of memory leaves the watch as it was, with no reading of ignore files: the next `poll`, `unreadIgnoreFiles`, `remove` and `deinit` find what the watch held before.
+- `Watcher.refilter` that turns `Filter.ignore_files` on with a filter that is refused, or runs out of memory while it is compiled, leaves the watch as it was, with no reading of ignore files: the next `poll`, `unreadIgnoreFiles`, `remove` and `deinit` find what the watch held before.
 - A watch added with `AddOptions.pending` whose path appears and cannot be registered (no permission to list it, no room for another watch) stops waiting and says `unwatched` against the path in that `poll`. A path gone again before it could be registered still parks the watch, as does a refused checkpoint.
 - A pending watch whose waiting folder is deleted and made anew at the same name parks on the new one, so a `poll` with no timeout, or one driven by `fd`, wakes when the path appears.
 - A watch with `Filter.ignore_files` that lost changes (`Kind.overflow`) reads its ignore files again in that `poll` and is refiltered against them, so what it reports and which directories it registers follow the files as they are now, whether or not the change to one was among what was lost.
