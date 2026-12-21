@@ -1516,9 +1516,11 @@ pub const Watcher = struct {
                 // The watch could not take on what its files now say, and
                 // keeps its registrations as they were: what it reports
                 // until the next change to them may miss paths the files
-                // now admit, and the caller rescans the watch.
-                error.WatchLimitReached, error.IdExhausted => try w.batch.push(w.gpa, io, w.table.keys()[i], held.path, .overflow, held.target),
-                else => |e| return e,
+                // now admit, and the caller rescans the watch. Whatever
+                // refused it is said this way and not returned, or it
+                // would be every watch's failure, on each poll while it
+                // lasts.
+                else => try w.batch.push(w.gpa, io, w.table.keys()[i], held.path, .overflow, held.target),
             };
         }
         // The notices of this look are answered, the one a refused

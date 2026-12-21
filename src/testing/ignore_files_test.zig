@@ -11,7 +11,8 @@ const wait = @import("timeout.zig");
 const ms = wait.ms;
 const Watcher = lookout.Watcher;
 const testing = std.testing;
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 
 /// Polls until an event named `expected` is reported, when `wanted`, or
 /// else until the system is past what was caused before (`wait.Pace`), and
@@ -307,4 +308,40 @@ test "an overflow reads the ignore files again, so a change to one that was lost
     try expectWrite(&watcher, io, tmp.dir, root, "changed, and the loss told", "kept/c.txt", false);
     // Answered once: the files are not read again until there is news.
     try testing.expect(!watcher.batch.changes_lost);
+}
+
+test "a tree the ignore files now admit and the system refuses is an overflow, and not every poll's failure" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "build");
+    try tmp.dir.createDirPath(io, "kept");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+    try wait.drain(&watcher, io);
+
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "build" } } },
+        .fault = .{ .fail = error.ProcessFdQuotaExceeded },
+        .times = 0,
+    }} });
+    defer fio.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "nothing/\n" });
+    var overflows: usize = 0;
+    for (0..3) |_| {
+        for (try watcher.poll(fio.io(), ms(0))) |event| {
+            if (event.kind != .overflow) continue;
+            try expect.equal(id, event.id);
+            try testing.expectEqualStrings(root, event.path);
+            overflows += 1;
+        }
+    }
+    try expect.equal(@as(usize, 1), overflows);
+    // What the watch had goes on.
+    try expectWrite(&watcher, io, tmp.dir, root, "refused", "kept/a.txt", true);
 }
