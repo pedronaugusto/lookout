@@ -305,10 +305,13 @@ pub const Kind = enum {
     /// `windows` can go on reporting under a directory that lost its read
     /// permission.
     ///
-    /// Nothing starts again when the path is readable again. A watch that
-    /// ended keeps its id, and its path, until `Watcher.remove`, which
+    /// Nothing starts again because the path is readable again. A watch
+    /// that ended keeps its id, and its path, until `Watcher.remove`, which
     /// comes before the `Watcher.add` that watches the path anew;
-    /// `Watcher.refilter` does not start it.
+    /// `Watcher.refilter` does not start it. A hole below a root is looked
+    /// at again only where the tree is walked for another reason, a
+    /// `Watcher.refilter` or on `inotify` an overflow: it is watched from
+    /// then on if it can be, and reported once more if it cannot.
     ///
     /// Like `overflow` it is not an error, and it outranks it: an
     /// `overflow` says look again, and this says looking again is the
