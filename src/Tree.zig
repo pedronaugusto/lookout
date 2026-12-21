@@ -1278,7 +1278,6 @@ test "a name that comes back as another kind replaces its node" {
     try expect.equal(Node.Role.directory, tree.nodes.get(tree.index.get(.{ .watch = .fromRaw(0), .path = name }).?).?.role);
 }
 
-// F03: two kernel names on a known case-sensitive root are distinct.
 test "a name that leads to another object of the same kind takes a node of its own" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -1343,6 +1342,7 @@ test "a name that leads to another object of the same kind takes a node of its o
     try expect.equal(@as(usize, 0), added.items.len);
 }
 
+// F03: two kernel names on a known case-sensitive root are distinct.
 test "filesystem identity preserves case-distinct kernel names" {
     const context: KeyContext = .{};
     const a: Key = .{ .watch = .fromRaw(1), .path = "/w/A" };
