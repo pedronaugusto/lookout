@@ -296,10 +296,25 @@ pub const Kind = enum {
     /// those used to be swallowed, which left a subtree silently quiet
     /// with no error and no event -- the worst thing a watcher can be.
     ///
+    /// A path that can no longer be read when lookout has to look at it is
+    /// another, whatever the system refused it with: at a change in it on
+    /// `kqueue`, at the next scan on `poll`, and on `inotify` when an
+    /// overflow or a new directory has the tree walked. It is said once,
+    /// `poll` does not fail for it, and every other watch goes on. What
+    /// the kernel names by itself needs no look: `inotify`, `fsevents` and
+    /// `windows` can go on reporting under a directory that lost its read
+    /// permission.
+    ///
+    /// Nothing starts again when the path is readable again. A watch that
+    /// ended keeps its id, and its path, until `Watcher.remove`, which
+    /// comes before the `Watcher.add` that watches the path anew;
+    /// `Watcher.refilter` does not start it.
+    ///
     /// Like `overflow` it is not an error, and it outranks it: an
     /// `overflow` says look again, and this says looking again is the
     /// only way you will ever hear about this path. A caller that wants
-    /// the path back adds a watch on it.
+    /// the path back adds a watch on it, at a root after removing the one
+    /// that ended.
     unwatched,
 };
 

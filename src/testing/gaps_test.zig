@@ -707,38 +707,80 @@ test "a polled subdirectory that becomes unreadable is a hole, and the rest is s
     for (try watcher.poll(io, ms(0))) |event| try std.testing.expect(event.kind != .unwatched);
 }
 
-test "a polled root that cannot be read fails poll without hiding what another watch found" {
+test "a root that cannot be read any more ends its own watch, said once, and holds back no other" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "shut");
-    try tmp.dir.createDirPath(io, "open");
-    try tmp.dir.writeFile(io, .{ .sub_path = "shut/file", .data = "x" });
-    const closed = try tmp.dir.realPathFileAlloc(io, "shut", gpa);
-    defer gpa.free(closed);
-    const open = try tmp.dir.realPathFileAlloc(io, "open", gpa);
-    defer gpa.free(open);
-    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(20) });
-    defer watcher.deinit(io);
-    _ = try watcher.add(io, closed, .{});
-    const id = try watcher.add(io, open, .{});
+    // The two that read a directory again to say what changed in it.
+    for ([_]lookout.Backend{ .poll, .kqueue }) |backend| {
+        if (!lookout.supported(backend)) continue;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "shut");
+        try tmp.dir.createDirPath(io, "open");
+        try tmp.dir.writeFile(io, .{ .sub_path = "shut/file", .data = "x" });
+        const closed = try tmp.dir.realPathFileAlloc(io, "shut", gpa);
+        defer gpa.free(closed);
+        const open = try tmp.dir.realPathFileAlloc(io, "open", gpa);
+        defer gpa.free(open);
+        const made = try std.Io.Dir.path.join(gpa, &.{ open, "made" });
+        defer gpa.free(made);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        const lost = try watcher.add(io, closed, .{});
+        const kept = try watcher.add(io, open, .{});
+        try wait.drain(&watcher, io);
 
-    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
-    try shut(tmp.dir, io, "shut", "shut/file");
-    try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
-    const events = try watcher.poll(io, ms(0));
-    try expect.equal(@as(usize, 1), events.len);
-    try expect.equal(id, events[0].id);
-    try expect.equal(Kind.created, events[0].kind);
-    // The failure is still there once there is nothing else to say, and
-    // both watches with it.
-    try expect.failure(error.AccessDenied, watcher.poll(io, ms(0)));
-    try expect.equal(@as(usize, 2), watcher.stats().registrations);
+        // The change in the closed one is the older, so the kernel's word
+        // of it is ahead of the other's.
+        defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+        try tmp.dir.writeFile(io, .{ .sub_path = "shut/unseen", .data = "x" });
+        try shut(tmp.dir, io, "shut", "shut/file");
+        try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
+        var ends: usize = 0;
+        var created = false;
+        {
+            var pace: wait.Pace = try .start(&watcher);
+            defer pace.end();
+            while (try pace.past(created and ends != 0)) {
+                for (try pace.poll(io, ms(50))) |event| {
+                    if (event.id == lost) {
+                        try expect.equal(Kind.unwatched, event.kind);
+                        try std.testing.expectEqualStrings(closed, event.path);
+                        ends += 1;
+                    } else {
+                        try expect.equal(kept, event.id);
+                        if (event.kind == .created and std.mem.eql(u8, event.path, made)) created = true;
+                    }
+                }
+            }
+        }
+        try wait.seen(&watcher, created);
+        try expect.equal(@as(usize, 1), ends);
+
+        // Readable again, it is still over: nothing in it is reported, and
+        // the path is the ended watch's until that is removed.
+        try tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{});
+        try tmp.dir.writeFile(io, .{ .sub_path = "shut/after", .data = "x" });
+        try watcher.refilter(io, lost, .{});
+        {
+            var pace: wait.Pace = try .start(&watcher);
+            defer pace.end();
+            while (try pace.running()) {
+                for (try pace.poll(io, ms(50))) |event| try std.testing.expect(event.id != lost);
+            }
+        }
+        try expect.failure(error.PathAlreadyWatched, watcher.add(io, closed, .{}));
+        watcher.remove(io, lost);
+        _ = try watcher.add(io, closed, .{});
+        const again = try std.Io.Dir.path.join(gpa, &.{ closed, "again" });
+        defer gpa.free(again);
+        try tmp.dir.writeFile(io, .{ .sub_path = "shut/again", .data = "x" });
+        try wait.seen(&watcher, try told(&watcher, io, again, .created));
+    }
 }
 
-test "a polled watch that fails does not keep the native backend from being looked at" {
+test "a polled watch that ends does not keep the native backend from being looked at" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -773,20 +815,20 @@ test "a polled watch that fails does not keep the native backend from being look
     try shut(tmp.dir, io, "shut", "shut/file");
     try tmp.dir.writeFile(io, .{ .sub_path = "open/made", .data = "x" });
     var seen = false;
-    // Counted, not paced: a poll that fails says nothing of what the system
-    // has delivered, which FSEvents may take its time over.
-    for (0..6_000) |_| {
-        if (seen) break;
-        const events = watcher.poll(io, ms(0)) catch |err| {
-            try expect.equal(error.AccessDenied, err);
-            try io.sleep(.fromMilliseconds(10), .awake);
-            continue;
-        };
-        for (events) |event| {
-            if (std.mem.eql(u8, event.path, made)) seen = true;
+    var ends: usize = 0;
+    var pace: wait.Pace = try .start(&watcher);
+    defer pace.end();
+    while (try pace.until(seen and ends != 0)) {
+        for (try pace.poll(io, ms(50))) |event| {
+            if (event.id == polled) {
+                try expect.equal(Kind.unwatched, event.kind);
+                try std.testing.expectEqualStrings(closed, event.path);
+                ends += 1;
+            } else if (std.mem.eql(u8, event.path, made)) seen = true;
         }
     }
     try wait.seen(&watcher, seen);
+    try expect.equal(@as(usize, 1), ends);
 }
 
 test "the inotify queue filled past its limit is one overflow, and the watch goes on" {

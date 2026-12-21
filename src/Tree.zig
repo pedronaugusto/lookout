@@ -151,8 +151,9 @@ pub const OwnedDir = aegis.own.Dir;
 pub const AddError = Allocator.Error || Io.Dir.OpenError || Io.Dir.StatFileError ||
     Io.Dir.RealPathFileAllocError || Snapshot.RefreshError || CompiledFilter.Error;
 
-/// Errors rescanning a watch can return.
-pub const ScanError = Allocator.Error || Snapshot.RefreshError || CompiledFilter.QueryError;
+/// Errors rescanning a watch can return: memory, and a cancel. What the
+/// file system refuses is told of the path it refused. See `lose`.
+pub const ScanError = Allocator.Error || CompiledFilter.QueryError;
 
 /// A tree that holds nothing.
 pub fn init(gpa: Allocator, max_dir_entries: usize, track_entries: bool) Tree {
@@ -598,6 +599,22 @@ pub fn removeSubtree(t: *Tree, io: Io, watch: WatchId, root: []const u8) void {
     t.dropSubtree(io, id);
 }
 
+/// Reports the node `id`, which can no longer be looked at, as
+/// `lookout.Kind.unwatched`, and drops it with every node below it: a hole
+/// in the watch, or the end of it where the node is the watch's root.
+///
+/// Told of the path and not returned: an error would be every watch's, and
+/// a path that stays refused would fail each scan for all of them. A failed
+/// report leaves the node for the next try.
+pub fn lose(t: *Tree, io: Io, id: NodeId, batch: *Batch) Batch.PushError!void {
+    const node = t.nodes.get(id) orelse return;
+    try batch.push(t.gpa, io, node.watch, node.path, .unwatched, switch (node.role) {
+        .directory => .directory,
+        .file => .file,
+    });
+    t.dropSubtree(io, id);
+}
+
 /// Frees everything `node` holds, its path included, and gives its slot
 /// back. It is out of the table already, or about to be.
 fn destroy(t: *Tree, io: Io, node: *Node) void {
@@ -688,9 +705,9 @@ fn pruned(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilt
 /// `added`.
 ///
 /// A node whose directory has disappeared is dropped along with everything
-/// below it, and reported as `lookout.Kind.removed`. One below the watch's
-/// root that may no longer be read is dropped the same way, and reported as
-/// `lookout.Kind.unwatched`.
+/// below it, and reported as `lookout.Kind.removed`. One that can no longer
+/// be read, the watch's root among them, is dropped the same way, and
+/// reported as `lookout.Kind.unwatched`.
 /// The baseline advances only after reporting and adoption succeed.
 /// Failure releases newly adopted nodes and leaves the listing retryable.
 pub fn rescanDirectory(
@@ -722,18 +739,10 @@ pub fn rescanDirectory(
             t.removeSubtree(io, watch, gone);
             return;
         },
-        // No longer ours to read. The path the caller named is an error;
-        // one that merely happens to sit inside is a hole in the watch, as
-        // it would have been when it was registered, and the rest goes on.
-        error.AccessDenied, error.PermissionDenied => {
-            if (path_cmp.eql(node.path, registration.root)) return err;
-            const shut = try t.gpa.dupe(u8, node.path);
-            defer t.gpa.free(shut);
-            try batch.push(t.gpa, io, watch, shut, .unwatched, .directory);
-            t.removeSubtree(io, watch, shut);
-            return;
-        },
-        else => return err,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // Not ours to read any more, or the system will not have it read.
+        else => return t.lose(io, id, batch),
     };
 
     errdefer next.deinit(t.gpa);
@@ -902,7 +911,9 @@ fn adopt(
 }
 
 /// Re-stats the file node `id` and pushes what changed into `batch`. Used
-/// by the `poll` backend, which is told nothing by the kernel.
+/// by the `poll` backend, which is told nothing by the kernel. One that can
+/// no longer be looked at is dropped, and reported as
+/// `lookout.Kind.unwatched`.
 pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!void {
     const node = t.nodes.get(id) orelse return;
     if (node.role != .file) return;
@@ -917,7 +928,8 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
             t.removeSubtree(io, node.watch, gone);
             return;
         },
-        else => return err,
+        error.Canceled => return error.Canceled,
+        else => return t.lose(io, id, batch),
     };
     const before = node.meta;
     const next = try Snapshot.capture(io, .cwd(), node.path, stat, taken, t.check_contents, before.racy);
@@ -932,7 +944,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
 
 const shakedown = @import("shakedown");
 
-test "tree access failures keep registrations and report no removals" {
+test "a path that cannot be looked at is lost to its own watch, said once, and a cancel loses none" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -962,10 +974,31 @@ test "tree access failures keep registrations and report no removals" {
         } });
         defer fio.deinit();
         const failing = fio.io();
-        try expect.failure(failure, tree.rescanDirectory(failing, directory_id, &batch, &added));
-        try expect.failure(failure, tree.rescanFile(failing, file_id, &batch));
-        try expect.equal(@as(usize, 2), tree.nodes.count());
-        try expect.equal(@as(usize, 0), batch.events.items.len);
+        if (failure == error.Canceled) {
+            // No answer about the path: it reaches the caller, and nothing
+            // is reported or dropped.
+            try expect.failure(error.Canceled, tree.rescanDirectory(failing, directory_id, &batch, &added));
+            try expect.failure(error.Canceled, tree.rescanFile(failing, file_id, &batch));
+            try expect.equal(@as(usize, 2), tree.nodes.count());
+            try expect.equal(@as(usize, 0), batch.events.items.len);
+            try tree.rescanDirectory(io, directory_id, &batch, &added);
+            try tree.rescanFile(io, file_id, &batch);
+            try expect.equal(@as(usize, 0), batch.events.items.len);
+            continue;
+        }
+        try tree.rescanDirectory(failing, directory_id, &batch, &added);
+        // The other watch's node on what was inside stands.
+        try expect.equal(@as(usize, 1), tree.nodes.count());
+        try tree.rescanFile(failing, file_id, &batch);
+        try expect.equal(@as(usize, 0), tree.nodes.count());
+        try expect.equal(@as(usize, 2), batch.events.items.len);
+        for (batch.events.items, [_][]const u8{ root, file }, 0..) |event, path, watch| {
+            try expect.equal(WatchId.fromRaw(@intCast(watch)), event.id);
+            try expect.equal(lookout.Kind.unwatched, event.kind);
+            try testing.expectEqualStrings(path, event.path);
+        }
+        // Readable again: the watches are over, and say nothing more.
+        batch.reset(gpa);
         try tree.rescanDirectory(io, directory_id, &batch, &added);
         try tree.rescanFile(io, file_id, &batch);
         try expect.equal(@as(usize, 0), batch.events.items.len);

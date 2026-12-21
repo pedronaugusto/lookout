@@ -446,16 +446,19 @@ pub const Watcher = struct {
     /// Errors changing a live watch's filter.
     pub const RefilterError = contract.RefilterError;
 
-    /// Errors `poll` can return, on top of the file-system errors of
-    /// re-reading watched directories.
+    /// Errors `poll` can return.
+    ///
+    /// A watched path that can no longer be read is not one of them: it is
+    /// said of its own watch, as `Kind.unwatched`, and the others go on.
+    /// See `Kind.unwatched`.
     ///
     /// One set for every backend, and true for every one of them.
     /// `error.Canceled` is in it because `poll` is a cancellation point on
     /// all five: see `poll` for where. The backend is chosen when the
     /// watcher is made, not when the program is compiled, so a set per
-    /// backend would be a set per value of `Options.backend` — and every
-    /// backend re-reads directories through `std.Io`, whose file-system
-    /// errors carry `error.Canceled` anyway.
+    /// backend would be a set per value of `Options.backend`. The
+    /// file-system errors in it are a followed link's: what looking at the
+    /// link or where it leads failed with, past its not being there.
     pub const PollError = contract.PollError;
 
     /// A system call failed with a code lookout does not model. This is
@@ -1434,32 +1437,17 @@ pub const Watcher = struct {
     fn wait(w: *Watcher, io: Io, until: Io.Timeout) PollError!void {
         w.uncollected = true;
         const mixed = w.polling.registrationCount() != 0;
-        const before = w.batch.revision;
-        // A polled path that cannot be looked at fails its own watch: the
-        // native ones are looked at before the failure is returned.
-        var refused: ?PollError = null;
         if (mixed) {
-            w.polling.scan(io, &w.batch) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Canceled => return error.Canceled,
-                else => |e| refused = e,
-            };
+            const before = w.batch.revision;
+            try w.polling.scan(io, &w.batch);
             if (w.batch.revision != before) {
                 try io.checkCancel();
                 return;
             }
         }
-        const interval: u32 = if (refused == null) w.polling.interval_ms else 0;
-        const bounded = if (mixed) timing.soonest(io, until, timing.within(interval)) else until;
+        const bounded = if (mixed) timing.soonest(io, until, timing.within(w.polling.interval_ms)) else until;
         switch (w.impl) {
             inline else => |*impl| try impl.wait(io, &w.batch, &w.wakeup, bounded),
-        }
-        if (refused) |err| {
-            try io.checkCancel();
-            // Found something: that is handed out, and the failure is there
-            // again on the next scan.
-            if (w.batch.revision == before) return err;
-            return;
         }
         if (mixed) try w.polling.scan(io, &w.batch);
         try io.checkCancel();

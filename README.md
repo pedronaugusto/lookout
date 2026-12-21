@@ -102,7 +102,10 @@ Their spans are `std.Io.Duration`s, kept to the millisecond and rounded up.
 `latency` combines events collected together. `settle` waits for modified file
 contents to stop changing. `debounce` holds ordinary changes until the path is quiet
 and reports the last kind; it takes precedence over the other windows. Overflow and
-unwatched notices bypass these waits. A seeded `Baseline` can diff the current tree
+unwatched notices bypass these waits. A watched path that can no longer be read does
+not fail `poll`: it is reported `unwatched` once, against its own watch, and every other
+watch goes on. At a watch's root that is the end of the watch, and it does not start
+again when the path is readable: `remove` it, then `add` the path. A seeded `Baseline` can diff the current tree
 after an overflow. A baseline does not follow symbolic links, so for a watch with
 `follow_symlinks` it answers for the tree itself and not for what lies below its links.
 `save(io, filename, .{})` atomically replaces a versioned, SHA-256 checksummed file;

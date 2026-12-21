@@ -105,6 +105,11 @@ that the loop absorbs.
   events against the watch root, and an allocation failure that may have cost
   events does the same on the next `poll`. Those two kinds bypass every wait
   and outrank ordinary changes.
+- **One watch's failure is never another's.** A path the system will not have
+  read is a loss of the watch it is in, reported against it once, and not an
+  error of `poll`: everything found or queued beside it is handed out in the
+  same or the next `poll`. Memory and a cancellation are the errors, being no
+  answer about a path, and a followed link that cannot be asked where it leads.
 - **Every change within a watch's scope and filters made after `add` returns is
   reported**, subject to coalescing: one event per watch and path per window,
   keeping the most significant kind (`attributes` < `modified` < `closed` <
@@ -163,7 +168,11 @@ that the loop absorbs.
   directory), so their walk stays inside `add`.
 - **`kqueue` and polling compare listings**; `inotify` and Windows are told the
   name. The comparison is the same one `Baseline` offers the caller, kept by the
-  watcher instead.
+  watcher instead. A directory that cannot be listed then is let go of as
+  `unwatched`, the watch ending where it is the root. Keeping it to try again
+  would mean an error of every `poll`, or a silence, for as long as it lasts,
+  and what changed meanwhile would be reported as if it had just happened; the
+  caller knows whether the path is worth another `add`.
 - **fanotify is left out**: it needs `CAP_SYS_ADMIN`, which a library cannot ask
   of its program.
 - **`inotify`'s registrations are lookout's to keep, so an overflow remakes

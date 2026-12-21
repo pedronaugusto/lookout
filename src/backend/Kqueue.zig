@@ -16,6 +16,11 @@
 //!   `removed` and then stops producing events, because the descriptor
 //!   still refers to the old file. Watch the containing directory to
 //!   follow a path rather than a file.
+//!
+//! A directory is read again only when the kernel says it changed. One that
+//! cannot be read then is lost, and said so as `lookout.Kind.unwatched`: a
+//! hole below a watch's root, and the end of the watch at it. The event is
+//! dealt with either way, so what is queued behind it is never held up.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -47,7 +52,8 @@ registrations: std.array_hash_map.Auto(Tree.NodeId, Registration),
 retry_registration: bool = false,
 
 /// EV_CLEAR has already removed these flags from the kernel queue.
-/// Keep the delivery and its position across failed reporting attempts.
+/// Keep the delivery and its position across a reporting attempt that ran
+/// out of memory, the one failure an event has that is not its path's own.
 delivery: [events_per_call]posix.Kevent = undefined,
 delivery_len: usize = 0,
 delivery_at: usize = 0,
@@ -232,7 +238,12 @@ pub fn wait(k: *Kqueue, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: I
     }
 }
 
-fn drain(k: *Kqueue, io: Io, batch: *Batch) contract.PollError!void {
+/// Reports every event of the delivery, in order.
+///
+/// An event stays at the head until it is dealt with, and the ones behind
+/// it, any watch's, wait. So `handle` fails for memory alone: a path the
+/// system will not have read is told as that path's loss.
+fn drain(k: *Kqueue, io: Io, batch: *Batch) Tree.ScanError!void {
     while (k.delivery_at < k.delivery_len) : (k.delivery_at += 1) {
         try k.handle(io, k.delivery[k.delivery_at], batch);
     }
@@ -241,7 +252,7 @@ fn drain(k: *Kqueue, io: Io, batch: *Batch) contract.PollError!void {
 }
 
 /// Turns one kernel event into lookout events.
-fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) contract.PollError!void {
+fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError!void {
     // A C/OS boundary: `udata` is the node id given at registration.
     const node_id: Tree.NodeId = .fromRaw(event.udata);
     const node = k.tree.nodes.get(node_id) orelse {
@@ -285,11 +296,14 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) contract.PollE
                     k.log.add(event.udata, flags, scanned.path, scanned.snapshot.entries.count(), scanned.snapshot.truncated);
                 };
                 k.closeOrphanedRegistrations();
+                // Gone, or lost, which the scan has said: nothing else the
+                // event holds is news of it.
+                if (!k.tree.nodes.contains(node_id)) return;
                 k.register(io, added.items, batch) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    // The descriptor limit, reached while registering
-                    // the path the caller named. `register` has already
-                    // said which paths it could not take.
+                    // Only a root is refused with an error, and a scan
+                    // finds none. `register` has already said which paths
+                    // it could not take.
                     else => {},
                 };
             }
@@ -312,6 +326,10 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) contract.PollE
 }
 
 /// Tells the kernel about newly created nodes.
+///
+/// One the system refuses is reported as `lookout.Kind.unwatched` and
+/// dropped, and the rest are registered. Refusing the path the caller named
+/// is an error instead.
 fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contract.AddError!void {
     errdefer k.retry_registration = true;
     for (ids) |id| {
@@ -357,17 +375,13 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
         };
         const rc = std.c.kevent(k.kq, (&change)[0..1], 1, undefined, 0, null);
         if (rc < 0) {
-            const root = std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch));
-            switch (posix.errno(rc)) {
-                .NOMEM => {
-                    if (root) return error.WatchLimitReached;
-                    try batch.trouble(k.gpa, io, node.watch, node.path, .directory);
-                    k.tree.removeSubtree(io, node.watch, node.path);
-                    continue;
-                },
-                .NOENT, .BADF => continue,
-                else => return error.Unexpected,
-            }
+            const refused = posix.errno(rc);
+            if (refused == .NOENT or refused == .BADF) continue;
+            if (std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch)))
+                return if (refused == .NOMEM) error.WatchLimitReached else error.Unexpected;
+            try batch.trouble(k.gpa, io, node.watch, node.path, if (role == .directory) .directory else .file);
+            k.tree.removeSubtree(io, node.watch, node.path);
+            continue;
         }
         k.registrations.putAssumeCapacity(id, .{ .fd = target, .owns_file = role == .file });
         installed = true;
@@ -377,18 +391,22 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
 /// Reconciles an interrupted registration pass without depending on the
 /// caller's temporary list of newly created nodes. Only failures need
 /// this full traversal; ordinary waits still do work per kernel event.
-fn retryRegistrations(k: *Kqueue, io: Io, batch: *Batch) contract.PollError!void {
+fn retryRegistrations(k: *Kqueue, io: Io, batch: *Batch) Tree.ScanError!void {
     k.closeOrphanedRegistrations();
-    var i: usize = 0;
-    while (i < k.tree.nodes.count()) {
-        const id = k.tree.nodes.keys()[i];
+    // Copied first: a node refused is dropped, and the table moves another
+    // into its place.
+    const ids = try k.gpa.dupe(Tree.NodeId, k.tree.nodes.keys());
+    defer k.gpa.free(ids);
+    for (ids) |id| {
         k.register(io, &.{id}, batch) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Unexpected => return error.Unexpected,
-            else => {},
+            error.Canceled => return error.Canceled,
+            // A watch's root, refused now: the end of that watch, and no
+            // reason to keep the others from being waited on.
+            else => try k.tree.lose(io, id, batch),
         };
-        if (k.tree.nodes.contains(id)) i += 1;
     }
+    k.closeOrphanedRegistrations();
     k.retry_registration = false;
 }
 

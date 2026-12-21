@@ -287,17 +287,13 @@ pub fn wait(
 /// between scans is where a cancellation ends this backend's wait; see
 /// `Watcher.poll`.
 ///
-/// A path that cannot be looked at is its own watch's failure, not the
-/// others': every path is looked at first, and the failure is returned by a
-/// scan that has nothing to report. It is there again on the next one, so
-/// what was found is handed out before it is said. Memory and a cancel end
-/// the scan at once.
+/// A path that cannot be looked at is its own watch's loss, not the
+/// others': it is reported `lookout.Kind.unwatched` and let go of, and the
+/// scan goes on. Only memory and a cancel end it.
 pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    const before = batch.revision;
-    var refused: ?Tree.ScanError = null;
-    p.checkRoots(io, batch) catch |err| try hold(&refused, err);
+    try p.checkRoots(io, batch);
 
     // The node list is copied first: a scan can both add nodes, when a
     // recursive watch sees a new subdirectory, and drop them, when a
@@ -311,31 +307,15 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
 
     for (ids.items) |id| {
         const role = (p.tree.nodes.get(id) orelse continue).role;
-        const looked = switch (role) {
-            .directory => p.tree.rescanDirectory(io, id, batch, &added),
-            .file => p.tree.rescanFile(io, id, batch),
-        };
-        looked catch |err| try hold(&refused, err);
-    }
-    if (refused) |err| {
-        if (batch.revision == before and batch.events.items.len == 0) return err;
+        switch (role) {
+            .directory => try p.tree.rescanDirectory(io, id, batch, &added),
+            .file => try p.tree.rescanFile(io, id, batch),
+        }
     }
 }
 
-/// Keeps the first failure of a scan for its end, but for the two that end
-/// it.
-fn hold(refused: *?Tree.ScanError, err: Tree.ScanError) error{ OutOfMemory, Canceled }!void {
-    switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => if (refused.* == null) {
-            refused.* = err;
-        },
-    }
-}
-
-/// Reports a watch root that is no longer there, and stops watching
-/// below it.
+/// Reports a watch root that is no longer there, or that nothing can say
+/// is, and stops watching below it.
 ///
 /// A directory node is listed through the handle opened for it, and on
 /// POSIX that handle outlives the name: the listing of a deleted
@@ -349,44 +329,42 @@ fn hold(refused: *?Tree.ScanError, err: Tree.ScanError) error{ OutOfMemory, Canc
 ///
 /// A move is reported as `lookout.Kind.removed` rather than
 /// `lookout.Kind.renamed`, because a comparison of names cannot tell the
-/// two apart. See `lookout.reportsRootMove`.
+/// two apart. See `lookout.reportsRootMove`. A name that cannot be looked at
+/// is `lookout.Kind.unwatched`: whether it stands is not known.
 fn checkRoots(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
-    const Gone = struct { id: WatchId, path: []u8, target: Target };
+    const Gone = struct { id: WatchId, path: []u8, kind: lookout.Kind, target: Target };
     var gone: std.ArrayList(Gone) = .empty;
     defer {
         for (gone.items) |item| p.gpa.free(item.path);
         gone.deinit(p.gpa);
     }
 
-    var refused: ?Tree.ScanError = null;
     for (p.tree.watches.keys(), p.tree.watches.values()) |id, watch| {
         // Only a watch that still has nodes: one already reported gone
         // keeps its id, and must not be reported twice.
         if (!p.hasNodes(id)) continue;
-        const stands = if (Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false })) |named|
-            try p.tree.rootStands(io, id, named)
-        else |err| switch (err) {
-            error.FileNotFound, error.NotDir => false,
-            else => |e| {
-                try hold(&refused, e);
-                continue;
-            },
+        const kind: lookout.Kind = if (Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false })) |named| kind: {
+            if (try p.tree.rootStands(io, id, named)) continue;
+            break :kind .removed;
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => .removed,
+            error.Canceled => return error.Canceled,
+            else => .unwatched,
         };
-        if (stands) continue;
         const owned = try p.gpa.dupe(u8, watch.root);
         errdefer p.gpa.free(owned);
         try gone.append(p.gpa, .{
             .id = id,
             .path = owned,
+            .kind = kind,
             .target = watch.target,
         });
     }
 
     for (gone.items) |item| {
-        try batch.push(p.gpa, io, item.id, item.path, .removed, item.target);
+        try batch.push(p.gpa, io, item.id, item.path, item.kind, item.target);
         p.tree.removeSubtree(io, item.id, item.path);
     }
-    if (refused) |err| return err;
 }
 
 /// Whether any node of `id` is still registered: its root's, without
