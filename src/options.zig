@@ -275,8 +275,8 @@ pub const AddOptions = struct {
     /// register. One it refuses -- a folder that cannot be listed, a full
     /// watch table -- fails the `add` with that error, as a watch taken
     /// on a path that was there would. Refused later, when the watch
-    /// steps down to a folder that has appeared, the watch stops waiting
-    /// and says `Kind.unwatched` against its path.
+    /// steps down to a folder that has appeared or takes the path itself,
+    /// the watch stops waiting and says `Kind.unwatched` against its path.
     pending: bool = false,
 };
 

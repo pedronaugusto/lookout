@@ -969,9 +969,10 @@ pub const Watcher = struct {
     }
 
     /// Swaps the ancestor watch for the real one and reports the path
-    /// appearing. `false` when the path could not be watched after all,
-    /// which parks it again -- unless the way down cannot be watched
-    /// either, which ends the wait with `Kind.unwatched` and is `true`.
+    /// appearing. `false` when the path was gone again before it could be
+    /// registered, which parks it again. A path that is there and refused,
+    /// or a way down that cannot be watched, ends the wait with
+    /// `Kind.unwatched` and is `true`.
     ///
     /// A path that is, once it is there, one another watch already has
     /// -- reached through a symbolic link that appeared on the way -- is
@@ -991,10 +992,7 @@ pub const Watcher = struct {
         const canonical = identity.canonical(w.gpa, io, p.target) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
-            else => {
-                _ = try w.reanchorPending(io, p);
-                return false;
-            },
+            else => |refused| return w.promotionRefused(io, p, refused),
         };
         defer w.gpa.free(canonical);
         const policy = identity.read(io, canonical).policy(p.identity_override);
@@ -1039,10 +1037,7 @@ pub const Watcher = struct {
             else => |refused| {
                 p.filter.policy = policy_before;
                 if (refused == error.InvalidCheckpoint) try w.resetCheckpoint(io, p);
-                if (try w.reanchorPending(io, p)) return false;
-                w.dropAnchor(io, p);
-                w.destroyPending(p);
-                return true;
+                return w.promotionRefused(io, p, refused);
             },
         };
         errdefer {
@@ -1073,6 +1068,24 @@ pub const Watcher = struct {
         held.registered = mirror;
         owns_mirror = false;
         held.target = target;
+        w.destroyPending(p);
+        return true;
+    }
+
+    /// Settles a pending watch whose path appeared and was refused, and
+    /// answers as `promotePending`. A path gone again, and one whose
+    /// checkpoint was refused and is now reset, parks again and `false`:
+    /// the next look registers it. A path still there cannot be watched:
+    /// nothing below the ancestor would say so later, so the wait ends
+    /// with `Kind.unwatched` against it, and `true`.
+    fn promotionRefused(w: *Watcher, io: Io, p: *Pending, refused: AddError) PollError!bool {
+        const standing = switch (refused) {
+            error.FileNotFound, error.NotDir, error.InvalidCheckpoint => false,
+            else => try exists(io, p.target),
+        };
+        const parked = if (standing) try w.abandonPending(io, p) else try w.reanchorPending(io, p);
+        if (parked) return false;
+        w.dropAnchor(io, p);
         w.destroyPending(p);
         return true;
     }
@@ -2006,6 +2019,42 @@ test "a pending watch whose way down cannot be watched says so" {
     try expect.equal(id, events[0].id);
     try testing.expectEqualStrings(target, events[0].path);
     try expect.equal(@as(usize, 0), watcher.pending.items.len);
+}
+
+test "a pending path that appears and cannot be watched says so" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const target = try std.Io.Dir.path.join(gpa, &.{ root, "later" });
+    defer gpa.free(target);
+
+    var watcher = try Watcher.init(gpa, std.testing.io, .{ .backend = .poll });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, target, .{ .pending = true });
+    // There, and not readable: the folder cannot be listed. A user the
+    // permissions do not stop has nothing to show.
+    try tmp.dir.createDirPath(io, "later");
+    try tmp.dir.setFilePermissions(io, "later", .fromMode(0o300), .{});
+    defer tmp.dir.setFilePermissions(io, "later", .fromMode(0o755), .{}) catch {};
+    if (tmp.dir.openDir(io, "later", .{ .iterate = true })) |opened| {
+        opened.close(io);
+        return error.SkipZigTest;
+    } else |_| {}
+
+    const events = try watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } });
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(Kind.unwatched, events[0].kind);
+    try expect.equal(id, events[0].id);
+    try testing.expectEqualStrings(target, events[0].path);
+    // Said once: nothing is left waiting, and nothing is registered.
+    try expect.equal(@as(usize, 0), watcher.pending.items.len);
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, .{ .duration = .{ .raw = .zero, .clock = .awake } })).len);
 }
 
 test "auto chooses polling per network or FUSE watch and explicit backends retain their choice" {
