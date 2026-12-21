@@ -174,16 +174,22 @@ pub const Alias = struct {
         return spelled;
     }
 
-    fn keeps(alias: *const Alias, io: Io, subject: []const u8, kind: Kind) CompiledFilter.QueryError!bool {
+    fn keeps(alias: *const Alias, io: Io, subject: []const u8, kind: Kind, target: Target) CompiledFilter.QueryError!bool {
         if (alias.filter.isEmpty()) return true;
         const parent = std.Io.Dir.path.dirname(subject) orelse alias.root;
         const policy = alias.identity_override orelse identity.read(io, parent).policy(null);
-        // What is no longer watched may be on the way to what is wanted
-        // and not wanted itself. Its loss is no less a hole in the watch.
-        if (kind == .unwatched) return !try alias.filter.prunesPolicy(io, policy, alias.root, subject);
+        if (losesBelow(kind, target)) return !try alias.filter.prunesPolicy(io, policy, alias.root, subject);
         return !try alias.filter.excludesPolicy(io, policy, alias.root, subject);
     }
 };
+
+/// Whether a change is the loss of what may be on the way to something a
+/// filter wants without being wanted itself: a directory, whose loss is a
+/// hole in the watch wherever the filter would have had it walked. A file
+/// leads to nothing, and is judged like any other change to it.
+fn losesBelow(kind: Kind, target: Target) bool {
+    return kind == .unwatched and target != .file;
+}
 
 /// A change to a name under a watch that follows links. See `noting`.
 pub const Note = struct {
@@ -379,9 +385,9 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     // An ignore file changed is a change to the rules, kept or not.
     alias.filter.noticeEvent(alias.root, here);
     if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled);
-    const keeps = try alias.keeps(io, here, kind);
+    const keeps = try alias.keeps(io, here, kind, target);
     if (kind == .renamed and there != null) {
-        const keeps_from = try alias.keeps(io, there.?, kind);
+        const keeps_from = try alias.keeps(io, there.?, kind, target);
         if (keeps and keeps_from) return b.pushDetail(gpa, io, alias.owner, here, .renamed, there, target);
         if (keeps) return b.pushDetail(gpa, io, alias.owner, here, .created, null, target);
         if (keeps_from) return b.pushDetail(gpa, io, alias.owner, there.?, .removed, null, target);
@@ -799,9 +805,9 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
         defer gpa.free(here);
         const there = if (from) |source| try alias.spellAlloc(gpa, source) else null;
         defer if (there) |spelled| gpa.free(spelled);
-        const keeps = try alias.keeps(io, here, kind);
+        const keeps = try alias.keeps(io, here, kind, target);
         if (there) |spelled| {
-            const keeps_from = try alias.keeps(io, spelled, kind);
+            const keeps_from = try alias.keeps(io, spelled, kind, target);
             if (keeps and keeps_from) return b.deferChange(gpa, io, alias.owner, here, .renamed, spelled, target);
             if (keeps) return b.deferChange(gpa, io, alias.owner, here, .created, null, target);
             if (keeps_from) return b.deferChange(gpa, io, alias.owner, spelled, .removed, null, target);
@@ -1999,7 +2005,7 @@ test "the loss of a followed link's directory is told where the filter wants onl
     var b = Batch.init(.{});
     defer b.deinit(gpa);
     const sep = std.Io.Dir.path.sep_str;
-    var filter: CompiledFilter = try .compilePolicy(gpa, .{ .only = &.{"link/made"}, .ignore = &.{"skip"} }, .{});
+    var filter: CompiledFilter = try .compilePolicy(gpa, .{ .only = &.{"link/made/deep"}, .ignore = &.{"skip"} }, .{});
     defer filter.deinit();
     const alias: Alias = .{
         .owner = .fromRaw(0),
@@ -2011,8 +2017,10 @@ test "the loss of a followed link's directory is told where the filter wants onl
     };
     const registration: WatchId = .fromRaw(9);
     try b.aliases.put(gpa, registration, &alias);
-    // The link's own name is not wanted, and neither is what is ignored.
-    try b.push(gpa, io, registration, sep ++ "elsewhere", .metadata, .directory);
+    // The link's own name is not wanted, and neither is what is ignored. A
+    // file leads to nothing, so the loss of one not wanted is no hole.
+    try b.push(gpa, io, registration, sep ++ "elsewhere", .attributes, .directory);
+    try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .unwatched, .file);
     try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "skip", .unwatched, .directory);
     try expect.equal(@as(usize, 0), b.events.items.len);
 
