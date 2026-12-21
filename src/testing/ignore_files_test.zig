@@ -210,3 +210,45 @@ test "an add whose filter is refused, or runs out of memory, gives back its read
     }
     try testing.expect(fail_index > 0);
 }
+
+test "a refilter to ignore files whose filter is refused, or runs out of memory, leaves the watch working" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    for (wait.backends) |backend| {
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+        try expect.failure(error.InvalidPattern, watcher.refilter(io, id, .{ .ignore = &.{"[abc"}, .ignore_files = .{} }));
+        // The watch goes on under the filter it had, and reads no files.
+        try expect.equal(@as(usize, 0), watcher.unreadIgnoreFiles(id).len);
+        const name = try std.mem.concat(gpa, u8, &.{ "kept-", @tagName(backend) });
+        defer gpa.free(name);
+        try expectWrite(&watcher, io, tmp.dir, root, "refused", name, true);
+        watcher.remove(io, id);
+        try expect.equal(@as(usize, 0), watcher.stats().watches);
+    }
+    // Every allocation of the refilter fails in turn; the watch is polled
+    // and removed after each.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(gpa, .{});
+        {
+            var watcher: Watcher = try .init(failing.allocator(), io, .{ .backend = .poll });
+            defer watcher.deinit(io);
+            const id = try watcher.add(io, root, .{ .recursive = true });
+            failing.fail_index = failing.alloc_index + fail_index;
+            const answer = watcher.refilter(io, id, .{ .ignore = &.{"*.tmp"}, .ignore_files = .{} });
+            failing.fail_index = std.math.maxInt(usize);
+            if (answer) |_| {} else |err| try expect.equal(error.OutOfMemory, err);
+            _ = try watcher.poll(io, ms(0));
+            watcher.remove(io, id);
+        }
+        try expect.equal(failing.allocated_bytes, failing.freed_bytes);
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(fail_index > 0);
+}

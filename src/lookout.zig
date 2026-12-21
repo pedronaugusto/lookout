@@ -1182,7 +1182,10 @@ pub const Watcher = struct {
                 const state = try IgnoreState.create(w.gpa);
                 errdefer state.destroy(io);
                 filter.ignore_files = .{ .names = files.names, .state = state };
-                held.ignore = .{ .state = state, .spec = try .compile(w.gpa, filter) };
+                // Compiled aside, as in `addResolved`: the watch has a
+                // reading only once there is a filter beside it.
+                const taken: CompiledFilter = try .compile(w.gpa, filter);
+                held.ignore = .{ .state = state, .spec = taken };
             }
             filter.ignore_files = .{ .names = files.names, .state = held.ignore.?.state };
         }
