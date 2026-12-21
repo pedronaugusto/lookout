@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ## [0.8.3] - 2026-12-20
+### Fixed
+
+- On inotify, a recursive watch whose root is moved or removed stops whole, as `Kind.renamed` says: every kernel watch below the root is released with the root's, and no event names a path under the old root afterwards. A `refilter` does not start it again.
 
 ### Changed
 

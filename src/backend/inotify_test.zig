@@ -176,3 +176,85 @@ test "a watch on a file keeps no count keyed by the file" {
     try wait.seen(&watcher, modified);
     try testing.expect(watcher.impl.inotify.budget.count(file) == null);
 }
+
+/// `root` and the names below it, joined. The caller owns the result.
+fn below(root: []const u8, sub_path: []const u8) ![]u8 {
+    return std.Io.Dir.path.join(std.testing.allocator, &.{ root, sub_path });
+}
+
+/// One event a test waits for.
+const Wanted = struct {
+    id: lookout.WatchId,
+    kind: lookout.Kind,
+    path: []const u8,
+    from: ?[]const u8 = null,
+    seen: bool = false,
+
+    fn matches(w: *const Wanted, event: lookout.Event) bool {
+        if (event.id != w.id or event.kind != w.kind or !std.mem.eql(u8, event.path, w.path)) return false;
+        const from = w.from orelse return event.from == null;
+        return std.mem.eql(u8, from, event.from orelse return false);
+    }
+};
+
+/// Polls until every one of `wanted` was reported and the watcher is past
+/// it, and fails on an event that is none of them and does not name one of
+/// `beside`.
+fn expectOnly(watcher: *lookout.Watcher, wanted: []Wanted, beside: []const []const u8) !void {
+    const io = std.testing.io;
+    var pace: wait.Pace = try .start(watcher);
+    defer pace.end();
+    while (try pace.past(allSeen(wanted))) {
+        next: for (try pace.poll(io, ms(20))) |event| {
+            for (wanted) |*want| {
+                if (!want.matches(event)) continue;
+                want.seen = true;
+                continue :next;
+            }
+            for (beside) |path| if (std.mem.eql(u8, event.path, path)) continue :next;
+            std.debug.print("unexpected: {t} {s} (from {s})\n", .{ event.kind, event.path, event.from orelse "nothing" });
+            return error.UnexpectedEvent;
+        }
+    }
+    try wait.seen(watcher, allSeen(wanted));
+}
+
+fn allSeen(wanted: []const Wanted) bool {
+    for (wanted) |want| if (!want.seen) return false;
+    return true;
+}
+
+test "a recursive watch whose root is moved stops whole" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "w/sub/deeper");
+    const watched = try below(root, "w");
+    defer gpa.free(watched);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, watched, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    try expect.equal(@as(usize, 3), watcher.stats().registrations);
+
+    try tmp.dir.rename("w", tmp.dir, "x", io);
+    var moved = [_]Wanted{.{ .id = id, .kind = .renamed, .path = watched }};
+    try expectOnly(&watcher, &moved, &.{});
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+
+    // What is below it now is somebody else's, and so is a new directory
+    // under the old name, whatever filter the watch is given.
+    try tmp.dir.writeFile(io, .{ .sub_path = "x/sub/deeper/a.txt", .data = "one" });
+    try tmp.dir.createDirPath(io, "w/new");
+    try watcher.refilter(io, id, .{});
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+    try tmp.dir.writeFile(io, .{ .sub_path = "w/new/a.txt", .data = "one" });
+    var nothing = [_]Wanted{};
+    try expectOnly(&watcher, &nothing, &.{});
+}

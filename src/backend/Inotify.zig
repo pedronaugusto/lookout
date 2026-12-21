@@ -299,7 +299,9 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
         n.budget.release(*const Inotify, stillCounted, watch.root, n);
     }
 
-    if (watch.recursive and watch.target == .directory) {
+    // A watch that has stopped holds nothing, its root included, and a new
+    // filter does not start it again.
+    if (watch.recursive and watch.target == .directory and n.ownsPath(id, watch.root)) {
         const Registering = struct {
             n: *Inotify,
             io: Io,
@@ -542,6 +544,9 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
             try batch.push(n.gpa, io, watch, base, .removed, n.targetOfWatchPath(watch, base));
         }
         n.drop(event.wd);
+        for (owners) |watch| {
+            if (n.isRoot(watch, base)) n.retire(watch);
+        }
         return;
     }
     if (event.mask & linux.IN.MOVE_SELF != 0) {
@@ -549,6 +554,9 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
             try batch.push(n.gpa, io, watch, base, .renamed, n.targetOfWatchPath(watch, base));
         }
         n.forget(event.wd);
+        for (owners) |watch| {
+            if (n.isRoot(watch, base)) n.retire(watch);
+        }
         return;
     }
 
@@ -729,6 +737,21 @@ fn recursive(n: *const Inotify, id: WatchId) bool {
 fn targetOfWatchPath(n: *const Inotify, id: WatchId, subject: []const u8) Target {
     const watch = n.watches.get(id) orelse return .unknown;
     return if (path_cmp.eql(watch.root, subject)) watch.target else .directory;
+}
+
+fn isRoot(n: *const Inotify, id: WatchId, subject: []const u8) bool {
+    const watch = n.watches.get(id) orelse return false;
+    return path_cmp.eql(watch.root, subject);
+}
+
+/// Releases every kernel watch of a watch whose root is no longer at its
+/// name. The watch has stopped: what is still below the root goes on
+/// changing under names that are not the watch's any more. The id stays
+/// until `remove`.
+fn retire(n: *Inotify, id: WatchId) void {
+    const watch = n.watches.get(id) orelse return;
+    n.removeWatchDescriptors(id);
+    n.budget.release(*const Inotify, stillCounted, watch.root, n);
 }
 
 /// Reports every held `IN_MOVED_FROM` whose other half never came as a
