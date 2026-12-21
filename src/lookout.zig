@@ -1379,8 +1379,9 @@ pub const Watcher = struct {
         try w.batch.flush(w.gpa, io);
         // A failed poll's wait may have read what its collect never saw:
         // a parked watch's ancestor changing, a link to follow. It is
-        // collected now, as the failed poll would have.
-        if (w.uncollected) try w.collect(io);
+        // collected now, as the failed poll would have. So is a loss told
+        // outside a wait, which has the ignore files read again.
+        if (w.uncollected or w.batch.changes_lost) try w.collect(io);
         const immediate = timing.expired(io, until);
         if (w.woken.swap(.quiet, .acquire) == .woken) return w.batch.events.items;
 
