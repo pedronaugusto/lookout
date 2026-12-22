@@ -3365,6 +3365,50 @@ test "a watcher there is no memory for gives back all it had taken, its history 
     };
 }
 
+test "a watch removed after a poll that failed has no event in the next" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var f = try Fixture.init(.poll);
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "gone");
+    try f.tmp.dir.createDirPath(io, "kept");
+    const gone_root = try f.path("gone");
+    defer gpa.free(gone_root);
+    const kept_root = try f.path("kept");
+    defer gpa.free(kept_root);
+    const gone = try f.watcher.add(io, gone_root, .{});
+    const kept = try f.watcher.add(io, kept_root, .{});
+
+    // Returned, and so the caller's until the next `poll`.
+    try f.watcher.batch.push(gpa, io, gone, gone_root, .attributes, .directory);
+    const held = try f.watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), held.len);
+
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .checkCancel, .n = 1 } },
+        .fault = .cancel,
+        .times = 0,
+    }} });
+    defer fio.deinit();
+    try expect.failure(error.Canceled, f.watcher.poll(fio.io(), ms(0)));
+    // What such a `poll` has gathered by then: a change of each, and one
+    // `debounce` holds back.
+    try f.watcher.batch.push(gpa, io, gone, gone_root, .attributes, .directory);
+    try f.watcher.batch.push(gpa, io, kept, kept_root, .attributes, .directory);
+    try f.watcher.batch.deferChange(gpa, io, gone, gone_root, .overflow, null, .directory);
+    f.watcher.remove(io, gone);
+
+    const events = try f.watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(kept, events[0].id);
+    try expect.equalSlices(u8, kept_root, events[0].path);
+
+    // One that was returned outlives its watch, until the next `poll`.
+    f.watcher.remove(io, kept);
+    try expect.equalSlices(u8, kept_root, events[0].path);
+    try expect.equal(@as(usize, 0), (try f.watcher.poll(io, ms(0))).len);
+}
+
 test "a watch can be removed from inside a poll loop" {
     const io = std.testing.io;
     for (backends) |backend| {

@@ -1232,9 +1232,10 @@ pub const Watcher = struct {
         }
     }
 
-    /// Stops watching `id`, releasing its descriptors. Events already
-    /// collected for it by the last `poll` stay valid until the next one;
-    /// no further events are produced for it.
+    /// Stops watching `id`, releasing its descriptors. Events the last
+    /// `poll` returned stay valid until the next one; no `poll` after this
+    /// returns another for it, what a `poll` that failed had gathered
+    /// included.
     ///
     /// Removing an id that is not currently watched — one already
     /// removed — does nothing.
@@ -1255,7 +1256,9 @@ pub const Watcher = struct {
         // Last: the pending watch's filter shares the watch's reading of
         // its ignore files.
         if (removed) |*entry| w.release(io, &entry.value);
-        w.batch.discardFuture(w.gpa, id);
+        // What the caller holds is left alone; what no `poll` has returned
+        // goes with the watch.
+        if (w.handed_out) w.batch.discardFuture(w.gpa, id) else w.batch.discard(w.gpa, id);
         assert(!w.table.contains(id), "!w.table.contains(id)");
         assert(!w.waiting(id), "!w.waiting(id)");
         assert(w.followingOf(id) == null, "w.followingOf(id) == null");
