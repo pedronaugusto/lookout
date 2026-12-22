@@ -39,7 +39,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  records            Snapshot (a directory's listing), checkpoint records, FSEvents records
  event contracts    Kind, Event, WatchId, Backend and the predicates
  path policy        Budget (entries per directory), CompiledFilter
- primitives         timing, path, walk, buffer sizing, filesystem facts, name identity, Filter, trace
+ primitives         timing, path, path tree, walk, buffer sizing, filesystem facts, name identity, Filter, trace
 ```
 
 Each layer imports only the ones below it. The rule is not a convention:

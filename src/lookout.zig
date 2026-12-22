@@ -2045,6 +2045,7 @@ test {
     _ = @import("Budget.zig");
     _ = @import("buffer.zig");
     _ = @import("path.zig");
+    _ = @import("path_tree.zig");
     _ = @import("refusal.zig");
     _ = @import("walk.zig");
     _ = backends;

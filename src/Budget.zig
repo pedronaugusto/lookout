@@ -20,6 +20,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const path = @import("path.zig");
+const PathTree = @import("path_tree.zig").PathTree;
 
 const Budget = @This();
 
@@ -30,11 +31,12 @@ gpa: Allocator,
 limit: aegis.bounded.Limit(usize),
 /// The entries of each directory the backend has been told about, by
 /// name: a set, so that a creation reported twice, or a removal of a
-/// name never counted, moves nothing. Keys and names owned here, compared
-/// as the file system compares them.
-counts: path.Set(Remembered),
+/// name never counted, moves nothing. Names owned here, compared as the file
+/// system compares them. By directory, so that one that has gone takes what
+/// was below it along and no other directory is looked at.
+counts: PathTree(Remembered),
 /// The directories the walk under way started counting, and so the only
-/// ones whose entries it adds. Keys borrowed from `counts`. See `begin`.
+/// ones whose entries it adds. Keys are the paths `counts` holds. See `begin`.
 walking: path.Set(void),
 
 /// One directory's entries, by name.
@@ -53,10 +55,8 @@ pub fn init(gpa: Allocator, max: usize) Budget {
 }
 
 pub fn deinit(b: *Budget) void {
-    for (b.counts.keys(), b.counts.values()) |key, *remembered| {
-        freeNames(b.gpa, &remembered.names);
-        b.gpa.free(key);
-    }
+    var all = b.counts.all();
+    while (all.next()) |counted| freeNames(b.gpa, &counted.value.?.names);
     b.counts.deinit(b.gpa);
     b.walking.deinit(b.gpa);
     b.* = undefined;
@@ -83,9 +83,7 @@ pub fn seed(b: *Budget, io: Io, dir: []const u8) Allocator.Error!void {
                 remembered.complete = false;
                 return;
             }
-            const owned = try b.gpa.dupe(u8, dir);
-            errdefer b.gpa.free(owned);
-            try b.counts.put(b.gpa, owned, .{ .complete = false });
+            _ = try b.counts.put(b.gpa, dir, .{ .complete = false });
             return;
         },
     };
@@ -95,9 +93,7 @@ pub fn seed(b: *Budget, io: Io, dir: []const u8) Allocator.Error!void {
         remembered.* = .{ .names = names };
         return;
     }
-    const owned = try b.gpa.dupe(u8, dir);
-    errdefer b.gpa.free(owned);
-    try b.counts.put(b.gpa, owned, .{ .names = names });
+    _ = try b.counts.put(b.gpa, dir, .{ .names = names });
 }
 
 /// Starts accounting for a directory a tree walk is about to list.
@@ -111,17 +107,16 @@ pub fn seed(b: *Budget, io: Io, dir: []const u8) Allocator.Error!void {
 /// change there go by, and the count it left is only what it heard.
 pub fn begin(b: *Budget, dir: []const u8) Allocator.Error!void {
     try b.walking.ensureUnusedCapacity(b.gpa, 1);
-    if (b.counts.getEntry(dir)) |counted| {
-        for (counted.value_ptr.names.keys()) |name| b.gpa.free(name);
-        counted.value_ptr.names.clearRetainingCapacity();
-        counted.value_ptr.complete = true;
-        b.walking.putAssumeCapacity(counted.key_ptr.*, {});
+    if (b.counts.get(dir)) |counted| {
+        const remembered = &counted.value.?;
+        for (remembered.names.keys()) |name| b.gpa.free(name);
+        remembered.names.clearRetainingCapacity();
+        remembered.complete = true;
+        b.walking.putAssumeCapacity(counted.path, {});
         return;
     }
-    const owned = try b.gpa.dupe(u8, dir);
-    errdefer b.gpa.free(owned);
-    try b.counts.put(b.gpa, owned, .{});
-    b.walking.putAssumeCapacity(owned, {});
+    const counted = try b.counts.put(b.gpa, dir, .{});
+    b.walking.putAssumeCapacity(counted.path, {});
 }
 
 /// Accounts for one entry, `name`, an existing tree walk found in `dir`.
@@ -168,16 +163,14 @@ pub fn note(b: *Budget, io: Io, dir: []const u8, name: []const u8, move: Move) A
         return b.past(names.count());
     }
 
-    // Publish only a complete listing. Until the map takes it, this scope
-    // owns both the directory key and every entry name.
+    // Publish only a complete listing. Until the counts take it, this scope
+    // owns every entry name.
     var names = namesIn(b.gpa, io, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Incomplete => return true,
     };
     errdefer freeNames(b.gpa, &names);
-    const owned = try b.gpa.dupe(u8, dir);
-    errdefer b.gpa.free(owned);
-    try b.counts.put(b.gpa, owned, .{ .names = names });
+    _ = try b.counts.put(b.gpa, dir, .{ .names = names });
     return b.past(names.count());
 }
 
@@ -188,15 +181,10 @@ fn past(b: *const Budget, entries: usize) bool {
 }
 
 /// Drops `dir` and every directory under it, for a subtree that has gone.
+/// `dir` may be the path of what is dropped.
 pub fn forget(b: *Budget, dir: []const u8) void {
-    var i: usize = 0;
-    while (i < b.counts.count()) {
-        if (path.within(dir, b.counts.keys()[i])) {
-            b.dropAt(i);
-        } else {
-            i += 1;
-        }
-    }
+    var below = b.counts.below(dir);
+    while (below.next()) |gone| b.drop(gone);
 }
 
 /// Drops the counts of `dir` and every directory under it that no watch
@@ -214,23 +202,16 @@ pub fn release(
     dir: []const u8,
     context: Context,
 ) void {
-    var i: usize = 0;
-    while (i < b.counts.count()) {
-        const key = b.counts.keys()[i];
-        if (path.within(dir, key) and !counted(context, key)) {
-            b.dropAt(i);
-        } else {
-            i += 1;
-        }
+    var below = b.counts.below(dir);
+    while (below.next()) |held| {
+        if (!counted(context, held.path)) b.drop(held);
     }
 }
 
-fn dropAt(b: *Budget, i: usize) void {
-    const key = b.counts.keys()[i];
-    _ = b.walking.swapRemove(key);
-    freeNames(b.gpa, &b.counts.values()[i].names);
-    b.gpa.free(key);
-    b.counts.swapRemoveAt(i);
+fn drop(b: *Budget, gone: *PathTree(Remembered).Node) void {
+    _ = b.walking.swapRemove(gone.path);
+    freeNames(b.gpa, &gone.value.?.names);
+    b.counts.remove(b.gpa, gone);
 }
 
 /// For a test: the count of `dir` as a lost read would leave it, `real`
@@ -276,9 +257,11 @@ pub fn reread(
     io: Io,
     context: Context,
 ) void {
-    for (b.counts.keys(), b.counts.values()) |dir, *remembered| {
-        if (!stale(context, dir)) continue;
-        const fresh = namesIn(b.gpa, io, dir) catch {
+    var all = b.counts.all();
+    while (all.next()) |counted| {
+        if (!stale(context, counted.path)) continue;
+        const remembered = &counted.value.?;
+        const fresh = namesIn(b.gpa, io, counted.path) catch {
             remembered.complete = false;
             continue;
         };
@@ -805,4 +788,30 @@ test "a failed budget reread keeps its names and reports uncertainty until compl
     try expect.equal(@as(usize, 2), budget.count(root).?);
     try testing.expect(try budget.note(io, root, "three", .appeared));
     try expect.equal(@as(usize, 3), budget.count(root).?);
+}
+
+test "a directory that has gone is forgotten at the cost of what was below it" {
+    const gpa = testing.allocator;
+    const Held = struct {
+        fn never(_: void, _: []const u8) bool {
+            return false;
+        }
+    };
+    var costs: [2][2]usize = undefined;
+    for (&costs, [_]usize{ 16, 256 }) |*cost, beside| {
+        var b: Budget = .init(gpa, 8);
+        defer b.deinit();
+        var buf: [64]u8 = undefined;
+        for (0..beside) |i| try b.begin(try std.mem.print(&buf, "/w/beside/{d}", .{i}));
+        for ([_][]const u8{ "/w/gone", "/w/gone/a", "/w/gone/a/b", "/w/let", "/w/let/go" }) |dir| try b.begin(dir);
+        b.end();
+
+        const before = path.test_access.looks;
+        b.forget("/w/gone");
+        const between = path.test_access.looks;
+        b.release(void, Held.never, "/w/let", {});
+        cost.* = .{ between - before, path.test_access.looks - between };
+        try expect.equal(beside, b.counts.count());
+    }
+    try expect.equalSlices(usize, &costs[0], &costs[1]);
 }

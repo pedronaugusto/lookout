@@ -7,12 +7,25 @@ const builtin = @import("builtin");
 /// everywhere else a backslash is an ordinary character in a name.
 pub const separators: []const u8 = if (builtin.target.os.tag == .windows) "\\/" else "/";
 
+/// How many paths this thread's tests have had read: one for each comparison
+/// and each hash here, and for each node a `PathTree` walk looks at. A test
+/// of what something costs counts these, since a clock would not repeat.
+pub const test_access = if (builtin.is_test) struct {
+    pub threadlocal var looks: usize = 0;
+} else struct {};
+
+/// Counts one path looked at, in a test, and is nothing anywhere else.
+pub fn look() void {
+    if (builtin.is_test) test_access.looks += 1;
+}
+
 pub fn isSep(c: u8) bool {
     return std.mem.findScalar(u8, separators, c) != null;
 }
 
 /// Whether two paths name the same thing.
 pub fn eql(a: []const u8, b: []const u8) bool {
+    look();
     return std.mem.eql(u8, a, b);
 }
 
@@ -21,6 +34,7 @@ pub fn eql(a: []const u8, b: []const u8) bool {
 ///
 /// Both arguments have canonical kernel spelling; the suffix borrows `path`.
 pub fn relative(root: []const u8, path: []const u8) ?[]const u8 {
+    look();
     if (!std.mem.startsWith(u8, path, root)) return null;
     var rest = path[root.len..];
     if (rest.len == 0) return rest;
@@ -34,9 +48,20 @@ pub fn within(root: []const u8, path: []const u8) bool {
     return relative(root, path) != null;
 }
 
+/// The directory `path` is in, or null when nothing is above it. Every
+/// directory `within` has `path` under is reached by asking again of the
+/// answer: a root spelled with its separator (`C:\`, `\\server\share\`) is
+/// under the same root spelled without.
+pub fn above(path: []const u8) ?[]const u8 {
+    if (std.Io.Dir.path.dirname(path)) |dir| return dir;
+    const bare = std.mem.trimEnd(u8, path, separators);
+    return if (bare.len == 0 or bare.len == path.len) null else bare;
+}
+
 /// A hash of the canonical kernel spelling, so that two paths `eql` calls equal
 /// land in one bucket.
 pub fn hash(p: []const u8) u64 {
+    look();
     return std.hash.Wyhash.hash(0, p);
 }
 
@@ -92,4 +117,23 @@ test "canonical kernel paths retain case composition invalid bytes and boundarie
     if (builtin.target.os.tag == .windows) {
         try testing.expectEqualStrings("tmp\\a", relative("C:\\", "C:\\tmp\\a").?);
     }
+}
+
+test "the directories above a path are the ones it is within" {
+    const testing = std.testing;
+    const paths: []const []const u8 = if (builtin.target.os.tag == .windows)
+        &.{ "C:\\", "C:\\a", "C:\\a\\b", "C:\\ab", "\\\\h\\s", "\\\\h\\s\\", "\\\\h\\s\\a", "\\\\h\\s\\a\\b", "\\\\h\\so\\a" }
+    else
+        &.{ "/", "/a", "/ab", "/a/b", "/a/b/c", "/a/bc", "/\xff", "/\xff/x" };
+    for (paths) |path| {
+        for (paths) |root| {
+            var at: ?[]const u8 = path;
+            const reached = while (at) |dir| : (at = above(dir)) {
+                if (eql(dir, root)) break true;
+            } else false;
+            try testing.expect(reached == within(root, path));
+        }
+    }
+    try testing.expect(above("/") == null);
+    try testing.expect(above("name") == null);
 }

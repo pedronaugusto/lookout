@@ -1002,7 +1002,9 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
     for (f.known.keys()) |key| pruned.appendAssumeCapacity(key.id == id and try stream.filter.prunes(io, stream.root, key.path));
     var reached: path_cmp.Set(void) = .empty;
     defer reached.deinit(f.gpa);
-    for (f.budget.counts.keys()) |dir| {
+    var counted = f.budget.counts.all();
+    while (counted.next()) |held| {
+        const dir = held.path;
         if (try previous.prunes(io, stream.root, dir) and !try stream.filter.prunes(io, stream.root, dir))
             try reached.put(f.gpa, dir, {});
     }
