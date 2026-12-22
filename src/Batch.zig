@@ -700,7 +700,13 @@ pub fn refilter(
         }
         h += 1;
     }
-    if (handed_out) return;
+    if (!handed_out) b.refilterEvents(gpa, id, verdicts.items[next..]);
+}
+
+/// Applies `verdicts`, one for each of the events of `id` in their order, to
+/// the events no caller holds yet: the last part of `refilter`.
+fn refilterEvents(b: *Batch, gpa: Allocator, id: WatchId, verdicts: []const Verdict) void {
+    var next: usize = 0;
     var removed = false;
     var i: usize = 0;
     while (i < b.events.items.len) {
@@ -709,7 +715,7 @@ pub fn refilter(
             i += 1;
             continue;
         }
-        const verdict = verdicts.items[next];
+        const verdict = verdicts[next];
         next += 1;
         if (verdict == .drop) {
             const gone = b.events.orderedRemove(i);
