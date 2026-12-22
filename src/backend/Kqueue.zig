@@ -617,9 +617,12 @@ test "a file there is no descriptor for is said once, with why, and watched when
     const before = try posix.getrlimit(.NOFILE);
     {
         try posix.setrlimit(.NOFILE, .{ .cur = @intCast(free + 1), .max = before.max });
+        // The hard limit that stands now, not the one before: FreeBSD holds any it is given to
+        // `kern.maxfilesperproc`, and only root raises one again.
+        const max = (try posix.getrlimit(.NOFILE)).max;
         // macOS takes no more than `OPEN_MAX` where the limit was unlimited.
-        defer posix.setrlimit(.NOFILE, before) catch
-            posix.setrlimit(.NOFILE, .{ .cur = 10_240, .max = before.max }) catch
+        defer posix.setrlimit(.NOFILE, .{ .cur = @min(before.cur, max), .max = max }) catch
+            posix.setrlimit(.NOFILE, .{ .cur = @min(10_240, max), .max = max }) catch
             std.debug.panic("the descriptor limit stays lowered", .{});
         try k.register(io, added.items, &batch);
     }
