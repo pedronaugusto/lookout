@@ -530,6 +530,65 @@ test "a rename whose halves arrive in two deliveries is one rename" {
     }
 }
 
+test "files moved in and out in one delivery are each looked at a fixed number of times" {
+    // No two of these halves are one rename, so each is held against every
+    // other: what is looked at doubles with the files, and not with every
+    // two of them.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var looks: [2]u64 = undefined;
+    for ([_]usize{ 16, 32 }, &looks) |files, *count| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var outside = testing.tmpDir(.{});
+        defer outside.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var name: [32]u8 = undefined;
+        for (0..files) |i| {
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "left-{d}", .{i}), .data = "x" });
+            try outside.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "came-{d}", .{i}), .data = "x" });
+        }
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{});
+        try seeded(&watcher, io);
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        stopDeliveries(f, stream);
+
+        for (0..files) |i| {
+            const left = try std.mem.print(&name, "left-{d}", .{i});
+            try tmp.dir.rename(left, outside.dir, left, io);
+            const out = try std.Io.Dir.path.join(gpa, &.{ root, left });
+            defer gpa.free(out);
+            const came = try std.mem.print(&name, "came-{d}", .{i});
+            try outside.dir.rename(came, tmp.dir, came, io);
+            const in = try std.Io.Dir.path.join(gpa, &.{ root, came });
+            defer gpa.free(in);
+            try synthesize(gpa, stream, &.{
+                .{ .path = out, .flags = flag.item_renamed },
+                .{ .path = in, .flags = flag.item_renamed },
+            });
+        }
+        const counting = try shakedown.FaultIo.init(gpa, io, .{});
+        defer counting.deinit();
+        try access.drain(f, counting.io(), &watcher.batch);
+        try access.resolveHeld(f, counting.io(), &watcher.batch);
+        count.* = counting.count(.dirStatFile);
+
+        try expect.equal(2 * files, watcher.batch.events.items.len);
+        for (watcher.batch.events.items) |event| {
+            const left = std.mem.startsWith(u8, std.Io.Dir.path.basename(event.path), "left-");
+            try expect.equal(if (left) lookout.Kind.removed else lookout.Kind.created, event.kind);
+        }
+    }
+    try testing.expect(looks[0] > 0);
+    try testing.expect(looks[1] <= 2 * looks[0]);
+}
+
 test "the entry budget is one directory's, with every creation delivered" {
     // The FSEvents half of the claim in src/testing/gaps_test.zig ("the entry
     // budget is one directory's, not a whole recursive watch's"): twelve
@@ -1012,7 +1071,7 @@ fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace, rejoin })
     const result = switch (transfer) {
         .resolve => access.resolveHeld(backend, io, &watcher.batch),
         .replace => access.hold(backend, io, &watcher.batch, record),
-        .rejoin => access.rejoin(backend, io, &watcher.batch, &.{}, &used),
+        .rejoin => access.rejoin(backend, io, &watcher.batch, &.{}, &used, .{ .f = backend, .io = io }),
     };
     try expect.failure(error.OutOfMemory, result);
     try testing.expect(backend.pairing.held != null);

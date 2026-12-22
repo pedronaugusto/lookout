@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- On FSEvents, a `poll` that reads many files moved into or out of a watch at once looks at each a fixed number of times. It looked at each again for every other one moved with it, thousands of times over in a large move, and answered no cancel until it was done.
+
 ### Fixed
 
 - `Watcher.init` with `Options.history` that runs out of memory for the history releases the backend it had made: its descriptor on `kqueue` and `inotify`, its buffers and pipe on FSEvents.

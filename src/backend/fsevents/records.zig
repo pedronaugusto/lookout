@@ -175,19 +175,22 @@ fn encodeHeader(out: []u8, id: WatchId, flags: u32, event: u64, length: usize) v
 /// Symmetric: every test it makes is made of both records. A cancel while
 /// asking is the caller's, not an answer.
 pub fn pairs(a: Record, b: Record, ctx: anytype) Io.Cancelable!bool {
-    return pairsKnowing(a, try ctx.exists(a.path), b, ctx);
+    if (!isHalf(a, ctx)) return false;
+    return pairsKnowing(a, try ctx.exists(a.path) orelse return false, b, ctx);
 }
 
-/// `pairs`, for a caller that already knows whether `a` is there.
-///
-/// The answer costs a `stat`, and `partnerOf` asks it of one record
-/// against many.
-fn pairsKnowing(a: Record, a_exists: ?bool, b: Record, ctx: anytype) Io.Cancelable!bool {
+/// Whether `r` can be half of a rename its watch is told of. Nothing is
+/// asked of the file system about a record that cannot.
+fn isHalf(r: Record, ctx: anytype) bool {
+    return r.renamed() and ctx.wanted(r.id, r.path);
+}
+
+/// `pairs`, for a caller that already knows `a` to be a half, and whether it
+/// is there.
+fn pairsKnowing(a: Record, there: bool, b: Record, ctx: anytype) Io.Cancelable!bool {
     if (a.id != b.id) return false;
-    if (!a.renamed() or !b.renamed()) return false;
     if (path_cmp.eql(a.path, b.path)) return false;
-    if (!ctx.wanted(a.id, a.path) or !ctx.wanted(b.id, b.path)) return false;
-    const there = a_exists orelse return false;
+    if (!isHalf(b, ctx)) return false;
     const other: ?bool = try ctx.exists(b.path);
     if ((other orelse return false) == there) return false;
     return if (there) ctx.same(a.id, b.path, a.path) else ctx.same(a.id, a.path, b.path);
@@ -198,6 +201,10 @@ fn pairsKnowing(a: Record, a_exists: ?bool, b: Record, ctx: anytype) Io.Cancelab
 ///
 /// Anywhere in the delivery and not only next door: FSEvents can name
 /// the directory the two names are in between them.
+///
+/// A half with no partner is held against every one after it, so asked of
+/// each half of a delivery this asks `ctx` about a path once for each half
+/// before it: a `ctx` whose answer costs a `stat` keeps it.
 pub fn partnerOf(
     subject: Record,
     records: []const Record,
@@ -207,10 +214,11 @@ pub fn partnerOf(
 ) Io.Cancelable!?usize {
     assert(used.len == records.len, "used.len == records.len");
     assert(from <= records.len, "from <= records.len");
-    const subject_exists = try ctx.exists(subject.path);
+    if (!isHalf(subject, ctx)) return null;
+    const there = try ctx.exists(subject.path) orelse return null;
     for (records[from..], from..) |record, at| {
         if (used[at]) continue;
-        if (try pairsKnowing(subject, subject_exists, record, ctx)) return at;
+        if (try pairsKnowing(subject, there, record, ctx)) return at;
     }
     return null;
 }
@@ -286,6 +294,8 @@ const Fake = struct {
     elsewhere: []const []const u8 = &.{},
     /// Whether every question is canceled.
     canceled: bool = false,
+    /// Counts what `exists` was asked.
+    looks: ?*usize = null,
 
     fn wanted(_: Fake, _: WatchId, subject: []const u8) bool {
         return !std.mem.startsWith(u8, subject, "!");
@@ -293,6 +303,7 @@ const Fake = struct {
 
     fn exists(f: Fake, subject: []const u8) Io.Cancelable!?bool {
         if (f.canceled) return error.Canceled;
+        if (f.looks) |looks| looks.* += 1;
         for (f.present) |p| if (std.mem.eql(u8, p, subject)) return true;
         return false;
     }
@@ -359,6 +370,24 @@ test "the halves of a rename are the two that disagree about existing" {
     try testing.expect(!try pairs(made(2, flag.item_renamed, "/a/new"), old, fake));
     // Neither is a record that is not a rename at all.
     try testing.expect(!try pairs(made(1, flag.item_created, "/a/new"), old, fake));
+}
+
+test "the file system is asked only about halves of renames in scope" {
+    var looks: usize = 0;
+    const fake: Fake = .{ .present = &.{"/a/new"}, .looks = &looks };
+    const new = made(1, flag.item_renamed, "/a/new");
+    const written = made(1, flag.item_modified, "/a/written");
+    const outside = made(1, flag.item_renamed, "!/outside");
+    const delivered = [_]Record{ written, outside, new };
+    const used = [_]bool{ false, false, false };
+    for ([_]Record{ written, outside }) |record| {
+        try expect.equal(@as(?usize, null), try partnerOf(record, &delivered, &used, 0, fake));
+        try testing.expect(!try pairs(record, new, fake));
+    }
+    try expect.equal(@as(usize, 0), looks);
+    // The half itself, and neither of the two it is held against.
+    try expect.equal(@as(?usize, null), try partnerOf(new, &delivered, &used, 0, fake));
+    try expect.equal(@as(usize, 1), looks);
 }
 
 test "a half waits for the delivery that brings its partner" {

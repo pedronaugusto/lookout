@@ -1236,6 +1236,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 
     var delivered: std.ArrayList(Record) = .empty;
     defer delivered.deinit(f.gpa);
+    var halves: usize = 0;
     var it = records.iterate(f.staging.items);
     // The delivery thread writes a whole record under the lock and the
     // drain copies under the same lock, so a tail this cannot decode is not
@@ -1248,6 +1249,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
             record.id.raw(), record.event, record.flags, record.path,
         });
         try delivered.append(f.gpa, record);
+        if (record.renamed()) halves += 1;
     }
 
     // Which records a pairing has already spoken for. FSEvents puts
@@ -1259,8 +1261,16 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     defer f.gpa.free(used);
     @memset(used, false);
 
+    // What pairing finds at each path, for this delivery and no longer. The
+    // paths it asks about are those of renamed records and of the half held
+    // from the last drain.
+    var looked: Looked = .empty;
+    defer looked.deinit(f.gpa);
+    try looked.ensureTotalCapacity(f.gpa, halves + @intFromBool(f.pairing.held != null));
+    const asking: Asking = .{ .f = f, .io = io, .looked = &looked };
+
     // The half held from the last drain looks for its partner here.
-    try f.rejoin(io, batch, delivered.items, used);
+    try f.rejoin(io, batch, delivered.items, used, asking);
 
     // Where the system said it lost track, and of which watch. The paths
     // are slices of `staging`, which lives until the next drain.
@@ -1269,7 +1279,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 
     for (delivered.items, 0..) |_, i| {
         if (used[i]) continue;
-        try f.report(io, batch, delivered.items, used, i, &losses);
+        try f.report(io, batch, delivered.items, used, i, &losses, asking);
     }
     for (delivered.items) |record| {
         if (f.streams.get(record.id)) |stream| stream.cursor = @max(stream.cursor, record.event);
@@ -1329,23 +1339,24 @@ fn everyDirectory(_: void, _: []const u8) bool {
 
 /// Joins the half held from the last drain to its partner in this one,
 /// or gives up on it.
-fn rejoin(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, used: []bool) contract.PollError!void {
-    const taken = (try f.pairing.take(delivered, used, Asking{ .f = f, .io = io })) orelse return;
+fn rejoin(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, used: []bool, asking: Asking) contract.PollError!void {
+    const taken = (try f.pairing.take(delivered, used, asking)) orelse return;
     errdefer {
         f.pairing.held = taken.half;
         if (taken.partner) |at| used[at] = false;
     }
-    try f.reportTaken(io, batch, delivered, taken);
+    try f.reportTaken(io, batch, delivered, taken, asking);
+    asking.drop(taken.half.path);
     f.gpa.free(taken.half.path);
 }
 
 /// The pairing owns the half until reporting it and its partner succeeds.
-fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, taken: records.Pairing.Taken) contract.PollError!void {
+fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, taken: records.Pairing.Taken, asking: Asking) contract.PollError!void {
     const at = taken.partner orelse return f.reportHalf(io, batch, taken.half);
     const stream = f.streams.get(taken.half.id) orelse return f.reportHalf(io, batch, taken.half);
 
     const partner = delivered[at];
-    const there = (try pathExists(io, partner.path)) orelse return f.incomplete(io, batch, stream);
+    const there = (try asking.exists(partner.path)) orelse return f.incomplete(io, batch, stream);
     if (there) {
         try f.joined(io, batch, stream, partner.path, taken.half.path, partner.target());
     } else {
@@ -1368,6 +1379,10 @@ pub const Asking = struct {
     f: *FsEvents,
     /// What the questions of this one delivery go through.
     io: Io,
+    /// What they have found so far, so that a path is looked at once however
+    /// many halves it is held against. Has room for every path they name:
+    /// a question allocates nothing. Null to look each time.
+    looked: ?*Looked = null,
 
     pub fn wanted(a: Asking, id: WatchId, subject: []const u8) bool {
         const stream = a.f.streams.get(id) orelse return false;
@@ -1375,7 +1390,21 @@ pub const Asking = struct {
     }
 
     pub fn exists(a: Asking, subject: []const u8) Io.Cancelable!?bool {
-        return pathExists(a.io, subject);
+        return (try a.find(subject)).exists();
+    }
+
+    fn find(a: Asking, subject: []const u8) Io.Cancelable!Found {
+        const looked = a.looked orelse return look(a.io, subject);
+        if (looked.get(subject)) |found| return found;
+        const found = try look(a.io, subject);
+        looked.putAssumeCapacity(subject, found);
+        return found;
+    }
+
+    /// Lets go of what was found at `subject`, whose bytes are about to be
+    /// freed.
+    fn drop(a: Asking, subject: []const u8) void {
+        if (a.looked) |looked| _ = looked.swapRemove(subject);
     }
 
     /// Whether what is at `there` may be what was last seen at `gone`. A
@@ -1384,7 +1413,7 @@ pub const Asking = struct {
     pub fn same(a: Asking, id: WatchId, gone: []const u8, there: []const u8) Io.Cancelable!bool {
         const known = a.f.known.get(.{ .id = id, .path = gone }) orelse return true;
         const was = known.inode orelse return true;
-        const now = (try inodeAt(a.io, there)) orelse return true;
+        const now = (try a.find(there)).inode() orelse return true;
         return was == now;
     }
 };
@@ -1399,6 +1428,7 @@ fn report(
     used: []bool,
     at: usize,
     losses: *std.ArrayList(Loss),
+    asking: Asking,
 ) contract.PollError!void {
     const record = delivered[at];
     const stream = f.streams.get(record.id) orelse {
@@ -1455,10 +1485,10 @@ fn report(
     // A rename is paired before the filter is asked, because the filter
     // is about the two names and the pair is one change: see `joined`.
     if (record.renamed()) {
-        if (try records.partnerOf(record, delivered, used, at + 1, Asking{ .f = f, .io = io })) |partner_at| {
+        if (try records.partnerOf(record, delivered, used, at + 1, asking)) |partner_at| {
             used[partner_at] = true;
             const partner = delivered[partner_at];
-            const there = (try pathExists(io, partner.path)) orelse return f.incomplete(io, batch, stream);
+            const there = (try asking.exists(partner.path)) orelse return f.incomplete(io, batch, stream);
             if (there) {
                 try f.joined(io, batch, stream, partner.path, record.path, partner.target());
             } else {
@@ -2188,24 +2218,52 @@ fn realNow() stamp.Stamp {
     return stampOf(now);
 }
 
-/// Unknown is distinct from absent: it cannot decide a rename or removal. A
-/// cancel is neither: it is the caller's.
-fn pathExists(io: Io, subject: []const u8) Io.Cancelable!?bool {
-    _ = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
+/// What one look at a path found.
+const Found = union(enum) {
+    absent,
+    /// The file system would not say.
+    unknown,
+    object: Io.File.INode,
+
+    /// Unknown is distinct from absent: it cannot decide a rename or removal.
+    fn exists(found: Found) ?bool {
+        return switch (found) {
+            .absent => false,
+            .unknown => null,
+            .object => true,
+        };
+    }
+
+    fn inode(found: Found) ?Io.File.INode {
+        return switch (found) {
+            .absent, .unknown => null,
+            .object => |there| there,
+        };
+    }
+};
+
+/// What one delivery's questions found, by path. Keys are borrowed.
+const Looked = path_cmp.Set(Found);
+
+/// Looks at what `subject` names now. A cancel is no answer about it: it is
+/// the caller's.
+fn look(io: Io, subject: []const u8) Io.Cancelable!Found {
+    const stat = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .absent,
         error.Canceled => return error.Canceled,
-        else => return null,
+        else => return .unknown,
     };
-    return true;
+    return .{ .object = stat.inode };
+}
+
+/// Whether `subject` is there now, or null when the file system would not say.
+fn pathExists(io: Io, subject: []const u8) Io.Cancelable!?bool {
+    return (try look(io, subject)).exists();
 }
 
 /// Which object `subject` names now, or null when it cannot be read.
 fn inodeAt(io: Io, subject: []const u8) Io.Cancelable!?Io.File.INode {
-    const stat = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return null,
-    };
-    return stat.inode;
+    return (try look(io, subject)).inode();
 }
 
 fn incomplete(f: *FsEvents, io: Io, batch: *Batch, stream: *const Stream) Batch.PushError!void {
