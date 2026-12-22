@@ -497,8 +497,11 @@ pub const Watcher = struct {
             .auto => default_backend,
             else => |b| b,
         };
+        const history: ?*ChangeLog = if (options.history) |limit| try ChangeLog.create(gpa, io, limit) else null;
+        errdefer if (history) |h| h.destroy();
         var wakeup: reactor.Wake = try .init(io);
         errdefer wakeup.deinit(io);
+        // Last of what can fail: nothing below it does.
         const impl: Impl = switch (resolved) {
             .auto => unreachable,
             inline else => |tag| impl: {
@@ -509,7 +512,6 @@ pub const Watcher = struct {
         };
         var kept_options = options;
         kept_options.checkpoint = null; // Only the resuming backend owns the copy.
-        const history: ?*ChangeLog = if (options.history) |limit| try ChangeLog.create(gpa, io, limit) else null;
         return .{
             .gpa = gpa,
             .options = kept_options,

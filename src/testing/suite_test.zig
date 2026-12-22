@@ -3329,6 +3329,42 @@ test "two watchers in one process do not disturb each other" {
     }
 }
 
+/// The number the next descriptor opened would have, on a system that gives
+/// out the lowest free one. Zero on Windows, whose handles say nothing.
+fn nextDescriptor(io: std.Io) !usize {
+    if (builtin.os.tag == .windows) return 0;
+    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer dir.close(io);
+    return @intCast(dir.handle);
+}
+
+test "a watcher there is no memory for gives back all it had taken, its history asked for or not" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // Enough that a descriptor kept by each is not taken for one that
+    // something else in this process opened meanwhile.
+    const rounds = 64;
+    for (backends) |backend| for ([_]?usize{ null, 8 }) |history| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            const before = try nextDescriptor(io);
+            var made = false;
+            for (0..rounds) |_| {
+                var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+                if (Watcher.init(failing.allocator(), io, .{ .backend = backend, .history = history })) |value| {
+                    var watcher = value;
+                    watcher.deinit(io);
+                    made = true;
+                } else |err| try expect.equal(error.OutOfMemory, err);
+                try expect.equal(failing.allocated_bytes, failing.freed_bytes);
+            }
+            try std.testing.expect(try nextDescriptor(io) < before + rounds);
+            if (made) break;
+        }
+        if (history != null) try std.testing.expect(fail_index > 0);
+    };
+}
+
 test "a watch can be removed from inside a poll loop" {
     const io = std.testing.io;
     for (backends) |backend| {

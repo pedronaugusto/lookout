@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Watcher.init` with `Options.history` that runs out of memory for the history releases the backend it had made: its descriptor on `kqueue` and `inotify`, its buffers and pipe on FSEvents.
+
 ## [0.9.0] - 2026-12-22
 
 ### Breaking
