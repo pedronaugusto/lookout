@@ -13,8 +13,8 @@
     },
     .dependencies = .{
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.2#8d752e311f69d4284e0fd05b4c97cc8604910a66",
-            .hash = "airlock-0.8.2-rfvu6JV4CQDWNbatvWMFVQ_G3llS7a5u0DiR4l_oqLji",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.3#9fc2f78632fb7374a4034e292daf77fdf2b23d36",
+            .hash = "airlock-0.8.3-rfvu6I63CQAyylCrDn9Opi31YVYujQNa6VEod2_eoiSQ",
         },
 
         .sweep = .{
@@ -28,13 +28,13 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.3#8abd6cf39299bf3c476a1e4f6f037020cf3d1a36",
-            .hash = "reactor-0.10.3-MjQ-WOFYGQBzkwj1xrP58Bu8OdEcsWr6mnIZxsEsD_Rb",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.4#adf08ab6187cdf085d0649122b99f6e178316e5e",
+            .hash = "reactor-0.10.4-MjQ-WAPpGgDPBR5NUTsbZzEwlPr_jEqvgOvvrIw_Cjg_",
         },
 
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.1#77aa2a51792e651fe74135257894cc9b9f64f65c",
-            .hash = "strand-0.16.1-8LNWVm5zJwD60l37Fxj7RuKwnpMSOsjaAVuI_fLEzUos",
+            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.2#9d79523260da3c3ceac2eb670c17651ef39d316e",
+            .hash = "strand-0.16.2-8LNWVgnXJwCVOB1XcowXouHSNxRlq8E1YbWf2ge4nXaS",
         },
     },
     .dev_dependencies = .{
