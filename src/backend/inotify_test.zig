@@ -780,6 +780,39 @@ test "a new directory that cannot be listed is a hole, and the records behind it
     try expectOnly(&watcher, &holes, &.{});
 }
 
+test "a directory past the user's watch limit is a hole whose reason is the limit" {
+    // The limit is the machine's, and lowering it takes an administrator:
+    // the refusal is the one `inotify_add_watch` comes back with.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "limited");
+    try tmp.dir.createDirPath(io, "denied");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    for ([_][]const u8{ "limited", "denied" }, [_]anyerror{ error.WatchLimitReached, error.AccessDenied }) |name, err| {
+        const subject = try below(root, name);
+        defer gpa.free(subject);
+        try Inotify.test_access.forgo(&watcher.impl.inotify, io, id, subject, err, &watcher.batch);
+    }
+    const events = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 2), events.len);
+    for (events) |event| {
+        const limited = std.mem.endsWith(u8, event.path, "limited");
+        try expect.equal(lookout.Kind.unwatched, event.kind);
+        try expect.equal(@as(?lookout.Refusal, if (limited) .watch_limit else .access_denied), event.refusal);
+    }
+    // The root is still watched.
+    try expect.equal(@as(usize, 1), watcher.stats().registrations);
+}
+
 test "a directory refused for the moment keeps its watch, said once, and is walked again" {
     const testing = std.testing;
     const gpa = testing.allocator;

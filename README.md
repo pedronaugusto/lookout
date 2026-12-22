@@ -106,7 +106,8 @@ unwatched notices bypass these waits.
 
 A path the system will not have read does not fail `poll`, and every other watch goes
 on. One that is gone, or not the process's to read, is reported `unwatched` once,
-against its own watch. At a watch's root that is the end of the watch, and it does not
+against its own watch, and `Event.refusal` says why: a path that is gone, one that
+may not be read, or the user's watch limit on Linux, among others. At a watch's root that is the end of the watch, and it does not
 start again when the path is readable: `remove` it, then `add` the path. A refusal that
 passes (no descriptor left, no memory, a read that failed) ends nothing: it is an
 `overflow` of its watch, and a later `poll` looks again.

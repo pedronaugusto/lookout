@@ -26,6 +26,7 @@ const stamp = @import("stamp.zig");
 const path_cmp = @import("path.zig");
 const refusal = @import("refusal.zig");
 const AddOptions = @import("options.zig").AddOptions;
+const Refusal = lookout.Refusal;
 const Target = lookout.Target;
 const WatchId = lookout.WatchId;
 
@@ -295,7 +296,7 @@ fn descend(t: *Tree, io: Io, parent_id: NodeId, added: *std.ArrayList(NodeId), b
             // is the difference between a quiet subtree and a silent one.
             error.FileNotFound, error.AccessDenied, error.PermissionDenied, error.NotDir => {
                 if (err != error.FileNotFound) {
-                    try batch.trouble(t.gpa, io, watch, child_path, .directory);
+                    try batch.trouble(t.gpa, io, watch, child_path, .of(err), .directory);
                 }
                 t.gpa.free(child_path);
                 continue;
@@ -607,15 +608,15 @@ pub fn removeSubtree(t: *Tree, io: Io, watch: WatchId, root: []const u8) void {
 }
 
 /// Reports the node `id`, which can no longer be looked at, as
-/// `lookout.Kind.unwatched`, and drops it with every node below it: a hole
-/// in the watch, or the end of it where the node is the watch's root.
+/// `lookout.Kind.unwatched` for `why`, and drops it with every node below
+/// it: a hole in the watch, or the end of it where the node is the root.
 ///
 /// Told of the path and not returned: an error would be every watch's, and
 /// a path that stays refused would fail each scan for all of them. A failed
 /// report leaves the node for the next try.
-pub fn lose(t: *Tree, io: Io, id: NodeId, batch: *Batch) Batch.PushError!void {
+fn lose(t: *Tree, io: Io, id: NodeId, why: Refusal, batch: *Batch) Batch.PushError!void {
     const node = t.nodes.get(id) orelse return;
-    try batch.push(t.gpa, io, node.watch, node.path, .unwatched, switch (node.role) {
+    try batch.unwatched(t.gpa, io, node.watch, node.path, why, switch (node.role) {
         .directory => .directory,
         .file => .file,
     });
@@ -638,7 +639,7 @@ pub fn postpone(t: *Tree, io: Io, id: NodeId, batch: *Batch) Batch.PushError!voi
 /// What becomes of the node `id`, a look at which failed with `err`: see
 /// `@import("refusal.zig")`.
 pub fn refused(t: *Tree, io: Io, id: NodeId, err: anyerror, batch: *Batch) Batch.PushError!void {
-    return if (refusal.lasts(err)) t.lose(io, id, batch) else t.postpone(io, id, batch);
+    return if (refusal.lasts(err)) t.lose(io, id, .of(err), batch) else t.postpone(io, id, batch);
 }
 
 /// The node a watch's root is, or null when the watch has ended.
@@ -920,7 +921,7 @@ fn adopt(
                         try t.postpone(io, above.?, batch);
                         t.nodes.get(above.?).?.snapshot.forget(t.gpa, std.Io.Dir.path.basename(owned));
                     } else if (err != error.FileNotFound) {
-                        try batch.trouble(t.gpa, io, watch, owned, .directory);
+                        try batch.trouble(t.gpa, io, watch, owned, .of(err), .directory);
                     }
                     t.gpa.free(owned);
                     break :registering null;
@@ -1070,6 +1071,7 @@ test "a path refused for good is lost to its own watch and one refused for the m
         for (batch.events.items, [_][]const u8{ root, file }, 0..) |event, path, watch| {
             try expect.equal(WatchId.fromRaw(@intCast(watch)), event.id);
             try expect.equal(lookout.Kind.unwatched, event.kind);
+            try expect.equal(@as(?Refusal, .access_denied), event.refusal);
             try testing.expectEqualStrings(path, event.path);
         }
         // Readable again: the watches are over, and say nothing more.

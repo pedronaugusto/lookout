@@ -39,6 +39,7 @@ const timing = @import("../timing.zig");
 const Options = @import("../options.zig").Options;
 const contract = @import("../watch_contract.zig");
 const AddOptions = @import("../options.zig").AddOptions;
+const Refusal = lookout.Refusal;
 const WatchId = lookout.WatchId;
 
 const Kqueue = @This();
@@ -376,10 +377,12 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
                     // to sit inside a watched directory is not: the
                     // directory still reports it appearing, disappearing
                     // and being renamed, and this is the path a process
-                    // near its descriptor limit takes.
+                    // near its descriptor limit takes. It is told of the
+                    // file, once, and the file is tried again when a scan
+                    // of the directory finds it changed.
                     if (std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch)))
                         return translateOpen(err);
-                    try batch.trouble(k.gpa, io, node.watch, node.path, .file);
+                    try batch.trouble(k.gpa, io, node.watch, node.path, .of(err), .file);
                     k.tree.removeSubtree(io, node.watch, node.path);
                     continue;
                 };
@@ -407,7 +410,8 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
             if (refused == .NOENT or refused == .BADF) continue;
             if (std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch)))
                 return if (refused == .NOMEM) error.WatchLimitReached else error.Unexpected;
-            try batch.trouble(k.gpa, io, node.watch, node.path, if (role == .directory) .directory else .file);
+            const why: Refusal = if (refused == .NOMEM) .resources else .{ .system = @backingInt(refused) };
+            try batch.trouble(k.gpa, io, node.watch, node.path, why, if (role == .directory) .directory else .file);
             k.tree.removeSubtree(io, node.watch, node.path);
             continue;
         }
@@ -583,4 +587,62 @@ test "a failed kqueue registration is retried before waiting again" {
         if (event.kind == .modified) modified += 1;
     }
     try expect.equal(@as(usize, 40), modified);
+}
+
+test "a file there is no descriptor for is said once, with why, and watched when a scan finds it changed" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var k = try Kqueue.init(gpa, io, .{});
+    defer k.deinit(io);
+    var wakeup: reactor.Wake = try .init(io);
+    defer wakeup.deinit(io);
+    var batch = Batch.init(.{});
+    defer batch.deinit(gpa);
+    try k.add(io, .fromRaw(0), root, .{}, &batch);
+    for ([_][]const u8{ "one", "two" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    var added: std.ArrayList(Tree.NodeId) = .empty;
+    defer added.deinit(gpa);
+    try k.tree.rescanDirectory(io, k.tree.nodes.keys()[0], &batch, &added);
+    try expect.equal(@as(usize, 2), added.items.len);
+
+    // Room for one descriptor more, and two files to open.
+    const free = std.c.dup(k.kq);
+    try testing.expect(free >= 0);
+    _ = std.c.close(free);
+    const before = try posix.getrlimit(.NOFILE);
+    {
+        try posix.setrlimit(.NOFILE, .{ .cur = @intCast(free + 1), .max = before.max });
+        // macOS takes no more than `OPEN_MAX` where the limit was unlimited.
+        defer posix.setrlimit(.NOFILE, before) catch
+            posix.setrlimit(.NOFILE, .{ .cur = 10_240, .max = before.max }) catch
+            std.debug.panic("the descriptor limit stays lowered", .{});
+        try k.register(io, added.items, &batch);
+    }
+    batch.reset(gpa);
+    try batch.flush(gpa, io);
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(lookout.Kind.unwatched, batch.events.items[0].kind);
+    try expect.equal(lookout.Target.file, batch.events.items[0].target);
+    try expect.equal(@as(?Refusal, .resources), batch.events.items[0].refusal);
+    const lost = try gpa.dupe(u8, std.Io.Dir.path.basename(batch.events.items[0].path));
+    defer gpa.free(lost);
+    // The directory and the other file.
+    try expect.equal(@as(usize, 2), k.registrationCount());
+
+    // Not said by each wait after it.
+    for (0..2) |_| {
+        batch.reset(gpa);
+        try k.wait(io, &batch, &wakeup, timing.within(0));
+        for (batch.events.items) |event| try testing.expect(event.kind != .unwatched);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = lost, .data = "longer" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "three", .data = "x" });
+    batch.reset(gpa);
+    try k.wait(io, &batch, &wakeup, timing.within(0));
+    try expect.equal(@as(usize, 4), k.registrationCount());
 }

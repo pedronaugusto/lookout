@@ -118,7 +118,12 @@ that the loop absorbs.
   line for every backend, for followed links, pending watches and ignore files.
   An error nobody has a name for passes, but for the next read of a Windows
   watch: one never posted is a watch that never speaks again. The per-user
-  watch limit on Linux lasts, being an administrator's to raise.
+  watch limit on Linux lasts, being an administrator's to raise. `Event.refusal`
+  carries the reason, so that limit does not read as a path refused, and the
+  system's own code where lookout has no name for it. A file below a root that
+  `kqueue` has no descriptor for is `unwatched` as well, once and for that file
+  alone: its directory still reports, and an `overflow` would have a tree larger
+  than the descriptor limit walked over and over.
 - **Every change within a watch's scope and filters made after `add` returns is
   reported**, subject to coalescing: one event per watch and path per window,
   keeping the most significant kind (`attributes` < `modified` < `closed` <

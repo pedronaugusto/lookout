@@ -404,7 +404,9 @@ test "a link past the most a watch follows is reported unwatched" {
         defer if (unwatched) |p| gpa.free(p);
         while (try pace.until(unwatched != null)) {
             for (try pace.poll(f.io, ms(100))) |event| {
-                if (event.kind == .unwatched) unwatched = try gpa.dupe(u8, event.path);
+                if (event.kind != .unwatched) continue;
+                try testing.expectEqual(@as(?lookout.Refusal, .link_limit), event.refusal);
+                if (unwatched == null) unwatched = try gpa.dupe(u8, event.path);
             }
         }
         const hole = unwatched orelse return wait.missed(&f.watcher);

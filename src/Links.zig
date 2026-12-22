@@ -56,7 +56,8 @@ pub const Host = struct {
     }
 
     /// `Ended` is a hole in the watch, and the link is reported
-    /// `Kind.unwatched`. `Refused` passes: the link is looked at again.
+    /// `Kind.unwatched` for `Link.refusal`, which `register_fn` sets first.
+    /// `Refused` passes: the link is looked at again.
     pub const RegisterError = Allocator.Error || Io.Cancelable || error{ Ended, Refused };
 
     fn register(h: *Host, io: Io, link: *Link) RegisterError!void {
@@ -109,6 +110,8 @@ pub const Link = struct {
     /// What it leads to, when it was followed.
     identity: Identity,
     alias: Batch.Alias,
+    /// Why its target could not be registered. See `Host.RegisterError`.
+    refusal: ?refusal.Refusal = null,
     /// The predicate `filter` hands the registration, answered by `admits`.
     allowing: Filter.Allow = .{ .allowFn = admits },
 
@@ -395,23 +398,24 @@ pub fn follow(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8
             return null;
         },
         .full => {
-            try batch.trouble(l.gpa, io, l.owner, subject, .directory);
+            try batch.trouble(l.gpa, io, l.owner, subject, .link_limit, .directory);
             return null;
         },
         .follow => |found| {
             const id = host.issue() catch {
                 l.gpa.free(found.target);
-                try batch.trouble(l.gpa, io, l.owner, subject, .directory);
+                try batch.trouble(l.gpa, io, l.owner, subject, .ids_exhausted, .directory);
                 return null;
             };
             const link = try l.adopt(subject, found.target, found.identity, id);
             host.register(io, link) catch |err| {
+                const why = link.refusal;
                 l.forget(link);
                 switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Canceled => return error.Canceled,
                     error.Refused => try l.postpone(io, batch),
-                    error.Ended => try batch.trouble(l.gpa, io, l.owner, subject, .directory),
+                    error.Ended => try batch.trouble(l.gpa, io, l.owner, subject, why orelse .{ .system = null }, .directory),
                 }
                 return null;
             };

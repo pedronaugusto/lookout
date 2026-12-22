@@ -14,6 +14,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Only a refusal that lasts ends a watch. A path that is gone, is not a directory or is not this process's to read is `unwatched`. One refused for the moment (no descriptor left, no memory, a read that failed) is an `overflow` of its watch, said once: the watch stays, no other watch waits for it, and a later `poll` looks again, one with no timeout included. It holds on every backend, at a root and below one, for a followed link, for a pending watch and for a tree that changed ignore files admit. Where nothing was watched meanwhile, `overflow` is said again when the look succeeds.
 - `Watcher.refilter` of a watch whose root may no longer be read returns `error.AccessDenied` on `inotify`, where it returned `error.Unexpected`, and any other refusal by its own name. So does `Watcher.add`.
+- On Windows, a watch whose next read the system will not start is `Kind.unwatched` when the code is one lookout has no name for, with the code in `Event.refusal`: nothing would be reported of it again. Only a system out of memory or resources is asked again, and is an `overflow`.
+
+### Added
+
+- `Event.refusal` says why a path is `unwatched`: `Refusal` tells the user's watch limit on Linux (`watch_limit`), which an administrator raises, from a path that is not this process's to read (`access_denied`), one that is gone, one there was no descriptor or memory for, a link past `max_followed_links`, a path already watched, and a code of the system's that lookout has no name for (`system`).
 
 ### Fixed
 

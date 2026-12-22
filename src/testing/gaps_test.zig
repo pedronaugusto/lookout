@@ -698,7 +698,10 @@ test "a polled subdirectory that becomes unreadable is a hole, and the rest is s
     var hole = false;
     var created = false;
     for (try watcher.poll(io, ms(0))) |event| {
-        if (std.mem.eql(u8, event.path, closed) and event.kind == .unwatched) hole = true;
+        if (std.mem.eql(u8, event.path, closed) and event.kind == .unwatched) {
+            try expect.equal(@as(?lookout.Refusal, .access_denied), event.refusal);
+            hole = true;
+        }
         if (std.mem.eql(u8, event.path, made) and event.kind == .created) created = true;
     }
     try std.testing.expect(hole);
@@ -747,6 +750,7 @@ test "a root that cannot be read any more ends its own watch, said once, and hol
                 for (try pace.poll(io, ms(50))) |event| {
                     if (event.id == lost) {
                         try expect.equal(Kind.unwatched, event.kind);
+                        try expect.equal(@as(?lookout.Refusal, .access_denied), event.refusal);
                         try std.testing.expectEqualStrings(closed, event.path);
                         ends += 1;
                     } else {

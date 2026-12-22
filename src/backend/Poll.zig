@@ -346,7 +346,7 @@ pub fn scan(p: *Poll, io: Io, batch: *Batch) Tree.ScanError!void {
 /// cannot be for the moment goes into `unasked`, for this scan to leave the
 /// root as it is until the next asks again.
 fn checkRoots(p: *Poll, io: Io, batch: *Batch, unasked: *std.array_hash_map.Auto(Tree.NodeId, void)) Tree.ScanError!void {
-    const Gone = struct { id: WatchId, path: []u8, kind: lookout.Kind, target: Target };
+    const Gone = struct { id: WatchId, path: []u8, kind: lookout.Kind, target: Target, refusal: ?lookout.Refusal = null };
     var gone: std.ArrayList(Gone) = .empty;
     defer {
         for (gone.items) |item| p.gpa.free(item.path);
@@ -357,6 +357,7 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch, unasked: *std.array_hash_map.Auto
         // Only a watch that still has nodes: one already reported gone
         // keeps its id, and must not be reported twice.
         const node = p.tree.rootNode(id) orelse continue;
+        var why: ?lookout.Refusal = null;
         const kind: lookout.Kind = if (Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false })) |named| kind: {
             if (try p.tree.rootStands(io, id, named)) continue;
             break :kind .removed;
@@ -364,7 +365,10 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch, unasked: *std.array_hash_map.Auto
             error.FileNotFound, error.NotDir => .removed,
             error.Canceled => return error.Canceled,
             else => kind: {
-                if (refusal.lasts(err)) break :kind .unwatched;
+                if (refusal.lasts(err)) {
+                    why = .of(err);
+                    break :kind .unwatched;
+                }
                 try p.tree.postpone(io, node, batch);
                 try unasked.put(p.gpa, node, {});
                 continue;
@@ -377,11 +381,15 @@ fn checkRoots(p: *Poll, io: Io, batch: *Batch, unasked: *std.array_hash_map.Auto
             .path = owned,
             .kind = kind,
             .target = watch.target,
+            .refusal = why,
         });
     }
 
     for (gone.items) |item| {
-        try batch.push(p.gpa, io, item.id, item.path, item.kind, item.target);
+        if (item.refusal) |refused|
+            try batch.unwatched(p.gpa, io, item.id, item.path, refused, item.target)
+        else
+            try batch.push(p.gpa, io, item.id, item.path, item.kind, item.target);
         p.tree.removeSubtree(io, item.id, item.path);
     }
 }

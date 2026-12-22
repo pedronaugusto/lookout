@@ -241,6 +241,9 @@ pub const Kind = @import("types.zig").Kind;
 /// What an event's path is, where the backend knows.
 pub const Target = @import("types.zig").Target;
 
+/// Why a path is not watched, as `Event.refusal` says.
+pub const Refusal = @import("types.zig").Refusal;
+
 /// One thing that happened to one path during one `Watcher.poll` window.
 pub const Event = @import("types.zig").Event;
 
@@ -923,7 +926,7 @@ pub const Watcher = struct {
     /// What becomes of a watch whose way down was `refused`: as
     /// `reanchorPending` answers.
     fn wayRefused(w: *Watcher, io: Io, p: *Pending, refused: AddError) Batch.PushError!bool {
-        if (!passes(refused)) return w.abandonPending(io, p);
+        if (!passes(refused)) return w.abandonPending(io, p, .of(refused));
         try w.putOff(io, p);
         return true;
     }
@@ -949,9 +952,10 @@ pub const Watcher = struct {
         };
     }
 
-    /// Stops waiting for a path whose way down could not be watched.
-    fn abandonPending(w: *Watcher, io: Io, p: *Pending) Batch.PushError!bool {
-        try w.batch.pushDetail(w.gpa, io, p.id, p.target, .unwatched, null, .unknown);
+    /// Stops waiting for a path that, or the way down to which, could not be
+    /// watched.
+    fn abandonPending(w: *Watcher, io: Io, p: *Pending, why: Refusal) Batch.PushError!bool {
+        try w.batch.unwatched(w.gpa, io, p.id, p.target, why, .unknown);
         return false;
     }
 
@@ -1085,7 +1089,7 @@ pub const Watcher = struct {
             // The watch ends here, spelled as the path it found.
             const spelled = try w.gpa.dupe(u8, canonical);
             errdefer w.gpa.free(spelled);
-            try w.batch.pushDetail(w.gpa, io, p.id, canonical, .unwatched, null, .unknown);
+            try w.batch.unwatched(w.gpa, io, p.id, canonical, .already_watched, .unknown);
             const held = w.table.getPtr(p.id).?;
             w.gpa.free(held.path);
             held.path = spelled;
@@ -1173,7 +1177,7 @@ pub const Watcher = struct {
             error.FileNotFound, error.NotDir, error.InvalidCheckpoint => false,
             else => try exists(io, p.target),
         };
-        const parked = if (standing) try w.abandonPending(io, p) else try w.reanchorPending(io, p);
+        const parked = if (standing) try w.abandonPending(io, p, .of(refused)) else try w.reanchorPending(io, p);
         if (parked) return false;
         w.dropAnchor(io, p);
         w.destroyPending(p);
@@ -1878,7 +1882,10 @@ pub const Watcher = struct {
             w.addBackend(io, link.id, link.target, link.target, .{ .recursive = true, .filter = link.filter() }) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Canceled => error.Canceled,
-                else => |refused| if (passes(refused)) error.Refused else error.Ended,
+                else => |refused| if (passes(refused)) error.Refused else {
+                    link.refusal = .of(refused);
+                    return error.Ended;
+                },
             };
         }
 
@@ -2204,6 +2211,7 @@ test "a pending watch whose way down cannot be watched says so" {
     try expect.equal(@as(usize, 1), events.len);
     try expect.equal(Kind.unwatched, events[0].kind);
     try expect.equal(id, events[0].id);
+    try expect.equal(@as(?Refusal, .access_denied), events[0].refusal);
     try testing.expectEqualStrings(target, events[0].path);
     try expect.equal(@as(usize, 0), watcher.pending.items.len);
 }
@@ -2286,6 +2294,7 @@ test "a pending path that appears and cannot be watched says so" {
     try expect.equal(@as(usize, 1), events.len);
     try expect.equal(Kind.unwatched, events[0].kind);
     try expect.equal(id, events[0].id);
+    try expect.equal(@as(?Refusal, .access_denied), events[0].refusal);
     try testing.expectEqualStrings(target, events[0].path);
     // Said once: nothing is left waiting, and nothing is registered.
     try expect.equal(@as(usize, 0), watcher.pending.items.len);

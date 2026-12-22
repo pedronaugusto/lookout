@@ -297,7 +297,9 @@ pub const Kind = enum {
     /// It is what a registration the operating system refused looks like
     /// from the outside: a subdirectory of a recursive watch that could
     /// not be opened or that the per-user watch limit had no room for,
-    /// or on Windows a read that could not be posted again. On `inotify`
+    /// or on Windows a read that could not be posted again. A file below a
+    /// root that `kqueue` had no descriptor left for is one as well: said
+    /// once of the file, whose directory goes on reporting. On `inotify`
     /// it is also a directory whose file system was unmounted. Against a
     /// watch's own root it is the end of the watch, as when `inotify` lost
     /// the records of what became of the root (`overflow`). Each of
@@ -322,6 +324,9 @@ pub const Kind = enum {
     /// `Watcher.refilter` or on `inotify` an overflow: it is watched from
     /// then on if it can be, and reported once more if it cannot.
     ///
+    /// `Event.refusal` says why, so that a caller can tell the user's watch
+    /// limit, which an administrator raises, from a path it may not read.
+    ///
     /// Like `overflow` it is not an error, and it outranks it: an
     /// `overflow` says look again, and this says looking again is the
     /// only way you will ever hear about this path. A caller that wants
@@ -329,6 +334,9 @@ pub const Kind = enum {
     /// that ended.
     unwatched,
 };
+
+/// Why a path is not watched, as `Event.refusal` says.
+pub const Refusal = @import("refusal.zig").Refusal;
 
 /// What an event's path is, where the backend knows.
 pub const Target = enum {
@@ -400,4 +408,7 @@ pub const Event = struct {
     /// already gone; that one is `unknown`. A watched path itself is
     /// always known, on every backend, from when the watch was added.
     target: Target = .unknown,
+    /// Why the path is not watched. Set with each `Kind.unwatched` lookout
+    /// reports, and `null` for every other kind.
+    refusal: ?Refusal = null,
 };

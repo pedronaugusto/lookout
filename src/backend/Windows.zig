@@ -158,6 +158,9 @@ pub const Watch = struct {
     /// The next read was refused in passing, and the caller was told. The
     /// completion before it is kept, for `retry` to finish.
     unarmed: bool = false,
+    /// The code the last read that would not start was refused with, when
+    /// lookout has no name for it. See `rearm`.
+    refused: ?u32 = null,
     /// Whether the root's name still leads to `handle` could not be asked
     /// for the moment, and the caller was told. `retry` asks.
     unasked: bool = false,
@@ -350,6 +353,7 @@ fn open(gpa: Allocator, path: []const u8) contract.AddError!windows.HANDLE {
 /// the kernel has to buffer. A read that ends at once is kept as the
 /// watch's completion, which the next `take` reports.
 fn arm(w: *Windows, watch: *Watch) contract.AddError!void {
+    watch.refused = null;
     // The kernel is offered at most the buffer it writes into.
     assert(watch.accepted_len <= watch.buffer.len, "watch.accepted_len <= watch.buffer.len");
     const ended = watch.request.start(notify, watch.handle, watch) orelse return;
@@ -357,17 +361,24 @@ fn arm(w: *Windows, watch: *Watch) contract.AddError!void {
         .success, .warning => watch.completion = .of(ended),
         .failure => return switch (ended.u.Status) {
             .NO_MEMORY, .INSUFFICIENT_RESOURCES => error.SystemResources,
+            .ACCESS_DENIED => error.AccessDenied,
             // A remote directory refuses a buffer over 64 KiB outright
             // rather than clamping it. Coming down to what a share takes is
             // the difference between a smaller buffer and a dead watch.
             .INVALID_PARAMETER => {
-                if (watch.accepted_len <= share_buffer_len) return error.Unexpected;
+                if (watch.accepted_len <= share_buffer_len) return unnamed(watch, ended.u.Status);
                 watch.accepted_len = share_buffer_len;
                 return w.arm(watch);
             },
-            else => error.Unexpected,
+            else => |status| unnamed(watch, status),
         },
     }
+}
+
+/// Keeps `status`, which has no error of its own, for the caller to be told.
+fn unnamed(watch: *Watch, status: windows.NTSTATUS) error{Unexpected} {
+    watch.refused = @backingInt(status);
+    return error.Unexpected;
 }
 
 /// The read `arm` posts, as reactor starts it.
@@ -651,7 +662,7 @@ pub fn retry(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
 /// and freed.
 fn rooted(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!bool {
     if (watch.only != null) return true;
-    const kind: lookout.Kind = switch (rootState(io, watch)) {
+    const why: ?lookout.Refusal = switch (rootState(io, watch)) {
         .stands => {
             watch.unasked = false;
             return true;
@@ -661,11 +672,14 @@ fn rooted(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!
             watch.unasked = true;
             return true;
         },
-        .gone => .removed,
-        .moved, .unknown => .unwatched,
+        .gone => null,
+        .lost => |refused| refused,
     };
     try w.resolveRemoval(io, watch, batch);
-    try batch.push(w.gpa, io, watch.id, watch.root, kind, .directory);
+    if (why) |refused|
+        try batch.unwatched(w.gpa, io, watch.id, watch.root, refused, .directory)
+    else
+        try batch.push(w.gpa, io, watch.id, watch.root, .removed, .directory);
     w.discard(watch.id);
     return false;
 }
@@ -693,18 +707,19 @@ fn resolveRemoval(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.Po
     w.gpa.free(gone);
 }
 
-/// `unasked` when the name was refused in passing, and the handle does not
-/// say the directory is gone.
-const RootState = enum { stands, moved, gone, unknown, unasked };
+/// `gone` when the handle says the directory is, `lost` when the name leads
+/// elsewhere or will not be looked at, and `unasked` when it was refused in
+/// passing.
+const RootState = union(enum) { stands, gone, lost: lookout.Refusal, unasked };
 
 fn rootState(io: Io, watch: *const Watch) RootState {
     const named = Io.Dir.cwd().statFile(io, watch.root, .{ .follow_symlinks = false }) catch |err| {
         const opened: Io.File = .{ .handle = watch.handle, .flags = .{ .nonblocking = true } };
-        const held = opened.stat(io) catch return if (refusal.lasts(err)) .unknown else .unasked;
+        const held = opened.stat(io) catch return if (refusal.lasts(err)) .{ .lost = .of(err) } else .unasked;
         if (held.nlink == 0) return .gone;
-        return if (refusal.lasts(err)) .moved else .unasked;
+        return if (refusal.lasts(err)) .{ .lost = .of(err) } else .unasked;
     };
-    return if (named.inode == watch.root_inode) .stands else .moved;
+    return if (named.inode == watch.root_inode) .stands else .{ .lost = .gone };
 }
 
 /// Reads again from disk the entry counts a lost read of `watch` leaves
@@ -737,7 +752,7 @@ fn lost(w: *Windows, io: Io, watch: *const Watch) void {
 ///
 /// Only a system out of resources is asked again, by `retry`. A code nobody
 /// has a name for ends the watch here, where elsewhere it passes: a read
-/// never posted is a watch that never speaks again.
+/// never posted is a watch that never speaks again. The event carries it.
 fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!bool {
     w.arm(watch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -746,11 +761,12 @@ fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!b
             watch.unarmed = true;
             return false;
         },
-        else => {
+        else => |refused| {
+            const why: lookout.Refusal = if (watch.refused) |code| .{ .system = code } else .of(refused);
             const root = try w.gpa.dupe(u8, watch.root);
             defer w.gpa.free(root);
             const id = watch.id;
-            try batch.push(w.gpa, io, id, root, .unwatched, .directory);
+            try batch.unwatched(w.gpa, io, id, root, why, .directory);
             w.discard(id);
             return false;
         },

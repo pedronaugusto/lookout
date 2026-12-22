@@ -29,6 +29,53 @@ pub fn lasts(err: anyerror) bool {
     };
 }
 
+/// Why lookout is not watching a path: `@import("types.zig").Event.refusal`.
+pub const Refusal = union(enum) {
+    /// The path is not there any more, is not a directory any more, leads to
+    /// another one than was watched, or is on a file system that was
+    /// unmounted.
+    gone,
+    /// The path is not this process's to read.
+    access_denied,
+    /// The system will not follow the path: a loop of links, a name too
+    /// long, or one it does not take.
+    bad_path,
+    /// The user has as many watches as the system allows. Only `inotify`
+    /// says this one, of `fs.inotify.max_user_watches`, which an
+    /// administrator raises: the path can be read, and nothing is wrong
+    /// with it.
+    watch_limit,
+    /// The system had no descriptor or no memory for the path, and lookout
+    /// does not ask again by itself. A file below a watch's root on
+    /// `kqueue` is the one: its directory is still watched, and says when
+    /// the file comes, goes or is renamed.
+    resources,
+    /// The path is a link past `Watcher.AddOptions.max_followed_links`.
+    link_limit,
+    /// The path turned out to be one this watcher already watches.
+    already_watched,
+    /// The watcher has no id left for the path, see `error.IdExhausted`.
+    ids_exhausted,
+    /// The system refused with a code lookout has no name for. The code is
+    /// the system's own: an `NTSTATUS` on Windows, an `errno` elsewhere.
+    /// Null where the system gave none.
+    system: ?u32,
+
+    /// What `err`, which a look at a path failed with, says of the path.
+    pub fn of(err: anyerror) Refusal {
+        return switch (err) {
+            error.FileNotFound, error.NotDir => .gone,
+            error.AccessDenied, error.PermissionDenied => .access_denied,
+            error.SymLinkLoop, error.NameTooLong, error.BadPathName => .bad_path,
+            error.WatchLimitReached => .watch_limit,
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => .resources,
+            error.PathAlreadyWatched => .already_watched,
+            error.IdExhausted => .ids_exhausted,
+            else => .{ .system = null },
+        };
+    }
+};
+
 /// How long after a look that was refused in passing it is made again, in
 /// milliseconds. Doubled by each look refused after it, up to `again_most_ms`:
 /// walking a large tree over and over is not what a machine out of
@@ -42,4 +89,13 @@ test "what is about the path lasts, and what is about the moment passes" {
         try expect.equal(true, lasts(err));
     for ([_]anyerror{ error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.InputOutput, error.Unexpected }) |err|
         try expect.equal(false, lasts(err));
+}
+
+test "the watch limit is not said as a path that may not be read" {
+    const expect = @import("shakedown").expect;
+    try expect.equal(Refusal.watch_limit, Refusal.of(error.WatchLimitReached));
+    try expect.equal(Refusal.access_denied, Refusal.of(error.AccessDenied));
+    try expect.equal(Refusal.gone, Refusal.of(error.FileNotFound));
+    try expect.equal(Refusal.resources, Refusal.of(error.ProcessFdQuotaExceeded));
+    try expect.equal(Refusal{ .system = null }, Refusal.of(error.Unexpected));
 }

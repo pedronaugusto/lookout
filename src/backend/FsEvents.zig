@@ -888,7 +888,7 @@ fn crossMount(f: *FsEvents, io: Io, id: WatchId, at: []const u8, batch: *Batch) 
             error.WatchLimitReached => {},
             else => if (refusal.lasts(err)) {
                 if (path_cmp.within(stream.root, at) and !path_cmp.eql(stream.root, at))
-                    try batch.push(f.gpa, io, id, at, .unwatched, .directory);
+                    try batch.unwatched(f.gpa, io, id, at, .of(err), .directory);
                 return false;
             },
         }

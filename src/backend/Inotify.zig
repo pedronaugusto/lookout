@@ -397,7 +397,7 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!void {
     const watch = n.watches.getPtr(id) orelse return;
     const root_wd = n.rootDescriptor(id) orelse return;
-    if (!n.leadsTo(watch.root, root_wd)) return n.end(io, id, batch);
+    if (!n.leadsTo(watch.root, root_wd)) return n.end(io, id, .gone, batch);
     if (!watch.recursive or watch.target != .directory) return;
 
     // From the last: what a release moves into a freed place has been
@@ -420,7 +420,7 @@ fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!vo
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => |refused| {
-            if (refusal.lasts(refused)) return n.end(io, id, batch);
+            if (refusal.lasts(refused)) return n.end(io, id, .of(refused), batch);
             try n.postpone(io, id, batch);
         },
     };
@@ -466,14 +466,14 @@ fn postpone(n: *Inotify, io: Io, id: WatchId, batch: *Batch) Batch.PushError!voi
 /// Goes on without the directory `subject`, which was refused with `err`:
 /// see `@import("../refusal.zig")`.
 fn forgo(n: *Inotify, io: Io, id: WatchId, subject: []const u8, err: anyerror, batch: *Batch) Batch.PushError!void {
-    return if (refusal.lasts(err)) n.lose(io, id, subject, batch) else n.postpone(io, id, batch);
+    return if (refusal.lasts(err)) n.lose(io, id, subject, .of(err), batch) else n.postpone(io, id, batch);
 }
 
-/// Ends the watch `id` and says so, as `lookout.Kind.unwatched` at its
-/// root.
-fn end(n: *Inotify, io: Io, id: WatchId, batch: *Batch) Batch.PushError!void {
+/// Ends the watch `id` and says so and why, as `lookout.Kind.unwatched` at
+/// its root.
+fn end(n: *Inotify, io: Io, id: WatchId, why: lookout.Refusal, batch: *Batch) Batch.PushError!void {
     const watch = n.watches.get(id) orelse return;
-    try batch.push(n.gpa, io, id, watch.root, .unwatched, watch.target);
+    try batch.unwatched(n.gpa, io, id, watch.root, why, watch.target);
     n.retire(id);
 }
 
@@ -683,7 +683,7 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
             if (n.rootedAt(owner)) |watch| {
                 try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
             } else if (!deleted) {
-                try batch.push(n.gpa, io, owner.watch, owner.path, .unwatched, .directory);
+                try batch.unwatched(n.gpa, io, owner.watch, owner.path, .gone, .directory);
             }
         }
         n.drop(event.wd);
@@ -1012,11 +1012,11 @@ fn cover(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) B
 }
 
 /// Reports the directory `subject`, below the root of `id`, as
-/// `lookout.Kind.unwatched`, and lets go of what the watch has on it and
-/// below it, so that what was reported is what is so. `subject` is not a
+/// `lookout.Kind.unwatched` for `why`, and lets go of what the watch has on
+/// it and below it, so that what was reported is what is so. `subject` is not a
 /// path a registration owns.
-fn lose(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) Batch.PushError!void {
-    try batch.trouble(n.gpa, io, id, subject, .directory);
+fn lose(n: *Inotify, io: Io, id: WatchId, subject: []const u8, why: lookout.Refusal, batch: *Batch) Batch.PushError!void {
+    try batch.trouble(n.gpa, io, id, subject, why, .directory);
     n.forgetSubtree(id, subject);
     n.budget.forget(subject);
 }
@@ -1136,8 +1136,10 @@ fn removeOwner(n: *Inotify, registration_index: usize, id: WatchId) bool {
 
 pub const test_access = if (builtin.is_test) struct {
     pub const handleRead = handleReadFixture;
+    pub const forgo = forgoFixture;
 } else struct {};
 const handleReadFixture = handleRead;
+const forgoFixture = forgo;
 
 test {
     _ = records;

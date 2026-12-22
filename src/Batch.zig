@@ -34,6 +34,7 @@ const milliseconds = @import("options.zig").milliseconds;
 const Event = lookout.Event;
 const Kind = lookout.Kind;
 const Target = lookout.Target;
+const Refusal = lookout.Refusal;
 const WatchId = lookout.WatchId;
 
 const Batch = @This();
@@ -132,6 +133,8 @@ const Deferred = struct {
     target: Target,
     kind: Kind,
     from: ?[]const u8,
+    /// Becomes `Event.refusal`.
+    refusal: ?Refusal = null,
 };
 
 /// A watch registered on the directory a followed link leads to.
@@ -331,6 +334,28 @@ pub fn push(
     target: Target,
 ) PushError!void {
     return b.pushDetail(gpa, io, id, subject, kind, null, target);
+}
+
+/// Records that `subject` is no longer watched, and why. The path is copied.
+/// Said again of one path in a window, the first reason stands.
+pub fn unwatched(
+    b: *Batch,
+    gpa: Allocator,
+    io: Io,
+    id: WatchId,
+    subject: []const u8,
+    why: Refusal,
+    target: Target,
+) PushError!void {
+    try b.push(gpa, io, id, subject, .unwatched, target);
+    // Under a followed link the event is the link's watch's, spelled there.
+    const alias = b.aliases.get(id);
+    const spelled = if (alias) |a| try a.spellAlloc(gpa, subject) orelse return else null;
+    defer if (spelled) |path| gpa.free(path);
+    const at = b.index.get(.{ .id = if (alias) |a| a.owner else id, .path = spelled orelse subject });
+    // None where that watch's filter left it out.
+    const event = &b.events.items[at orelse return];
+    if (event.kind == .unwatched and event.refusal == null) event.refusal = why;
 }
 
 /// Records that `from` is now `path`: one event rather than a removal and
@@ -784,16 +809,20 @@ fn rebuildIndex(b: *Batch) void {
 }
 
 /// Records that `subject` could not be watched, for the next `poll` to
-/// report as `lookout.Kind.unwatched`. The path is copied.
+/// report as `lookout.Kind.unwatched`, and why. The path is copied.
 pub fn trouble(
     b: *Batch,
     gpa: Allocator,
     io: Io,
     id: WatchId,
     subject: []const u8,
+    why: Refusal,
     target: Target,
 ) PushError!void {
+    const before = b.deferred.items.len;
     try b.deferChange(gpa, io, id, subject, .unwatched, null, target);
+    // None where the filter of a followed link's watch left it out.
+    if (b.deferred.items.len != before) b.deferred.items[before].refusal = why;
 }
 
 /// Queues a change produced while add runs. It cannot join a slice the
@@ -830,7 +859,10 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
 pub fn flush(b: *Batch, gpa: Allocator, io: Io) PushError!void {
     while (b.deferred.items.len != 0) {
         const t = b.deferred.items[0];
-        try b.pushDetail(gpa, io, t.id, t.path, t.kind, t.from, t.target);
+        if (t.refusal) |why|
+            try b.unwatched(gpa, io, t.id, t.path, why, t.target)
+        else
+            try b.pushDetail(gpa, io, t.id, t.path, t.kind, t.from, t.target);
         _ = b.deferred.orderedRemove(0);
         gpa.free(t.path);
         if (t.from) |from| gpa.free(from);
@@ -1784,7 +1816,7 @@ test "a failed batch flush leaves trouble queued for the retry" {
     const io = clock.io();
     var b = Batch.init(.{});
     defer b.deinit(gpa);
-    try b.trouble(gpa, io, .fromRaw(0), root, .directory);
+    try b.trouble(gpa, io, .fromRaw(0), root, .watch_limit, .directory);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     try expect.failure(error.OutOfMemory, b.flush(failing.allocator(), io));
     try expect.equal(@as(usize, 1), b.deferred.items.len);
@@ -1792,6 +1824,7 @@ test "a failed batch flush leaves trouble queued for the retry" {
     try expect.equal(@as(usize, 0), b.deferred.items.len);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try expect.equal(Kind.unwatched, b.events.items[0].kind);
+    try expect.equal(@as(?Refusal, .watch_limit), b.events.items[0].refusal);
     try testing.expectEqualStrings(root, b.events.items[0].path);
 }
 
@@ -2009,9 +2042,9 @@ test "a refilter keeps the loss of a directory on the way to what it wants, and 
             .{ .path = root ++ sep ++ "src" ++ sep ++ "deep", .target = .file },
         }) |lost| {
             if (walked)
-                try b.trouble(gpa, io, id, lost.path, lost.target)
+                try b.trouble(gpa, io, id, lost.path, .access_denied, lost.target)
             else
-                try b.push(gpa, io, id, lost.path, .unwatched, lost.target);
+                try b.unwatched(gpa, io, id, lost.path, .access_denied, lost.target);
         }
         try b.refilter(gpa, id, root, Query{ .filter = &filter }, false);
         try b.flush(gpa, io);
@@ -2068,17 +2101,20 @@ test "the loss of a followed link's directory is told where the filter wants onl
     // The link's own name is not wanted, and neither is what is ignored. A
     // file leads to nothing, so the loss of one not wanted is no hole.
     try b.push(gpa, io, registration, sep ++ "elsewhere", .attributes, .directory);
-    try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .unwatched, .file);
-    try b.push(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "skip", .unwatched, .directory);
+    try b.unwatched(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .access_denied, .file);
+    try b.unwatched(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "skip", .access_denied, .directory);
     try expect.equal(@as(usize, 0), b.events.items.len);
 
-    try b.push(gpa, io, registration, sep ++ "elsewhere", .unwatched, .directory);
-    try b.trouble(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .directory);
+    // The first reason said of a path in a window is the one reported.
+    try b.unwatched(gpa, io, registration, sep ++ "elsewhere", .watch_limit, .directory);
+    try b.unwatched(gpa, io, registration, sep ++ "elsewhere", .gone, .directory);
+    try b.trouble(gpa, io, registration, sep ++ "elsewhere" ++ sep ++ "made", .watch_limit, .directory);
     try b.flush(gpa, io);
     try expect.equal(@as(usize, 2), b.events.items.len);
     for (b.events.items, [_][]const u8{ sep ++ "watch" ++ sep ++ "link", sep ++ "watch" ++ sep ++ "link" ++ sep ++ "made" }) |event, subject| {
         try expect.equal(alias.owner, event.id);
         try expect.equal(Kind.unwatched, event.kind);
+        try expect.equal(@as(?Refusal, .watch_limit), event.refusal);
         try testing.expectEqualStrings(subject, event.path);
     }
 }

@@ -215,3 +215,37 @@ test "allocation failure during delivery releases a removed Windows completion" 
     watcher.remove(io, id);
     try testing.expect(watcher.impl.windows.retiring == null);
 }
+
+test "a next read refused with a code lookout has no name for ends the watch, and the code is told" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{});
+    try wait.drain(&watcher, io);
+    const w = &watcher.impl.windows;
+
+    // The read is taken back, and the next is asked of what is no
+    // directory, which no wait mends and lookout has no name for.
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+    const file = try tmp.dir.openFile(io, "file", .{});
+    try w.overflowForTest(io, id);
+    const watch = w.watches.get(id).?;
+    windows.CloseHandle(watch.handle);
+    // The watch closes it.
+    watch.handle = file.handle;
+    const events = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(id, events[0].id);
+    try expect.equal(lookout.Kind.unwatched, events[0].kind);
+    try testing.expectEqualStrings(root, events[0].path);
+    // An `NTSTATUS` whose severity is a failure.
+    try expect.equal(@as(u32, 3), events[0].refusal.?.system.? >> 30);
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
