@@ -138,13 +138,17 @@ const Fixture = struct {
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
         // Ends by returning: a wait for the registrations themselves.
-        while (try pace.until(false)) {
-            const held = f.watcher.stats().registrations;
-            if (if (above) held > wanted else held == wanted) return;
-            _ = try pace.poll(f.io, ms(100));
-        }
+        while (try pace.until(f.holds(wanted, above))) _ = try pace.poll(f.io, ms(100));
+        // The poll that ends the wait may be the one that followed the link,
+        // which reports nothing of it.
+        if (f.holds(wanted, above)) return;
         std.debug.print("{s}: {d} registrations, wanted {s}{d}\n", .{ @tagName(f.watcher.backend()), f.watcher.stats().registrations, if (above) "more than " else "", wanted });
         return wait.missed(&f.watcher);
+    }
+
+    fn holds(f: *const Fixture, wanted: usize, above: bool) bool {
+        const held = f.watcher.stats().registrations;
+        return if (above) held > wanted else held == wanted;
     }
 
     /// Writes a new file in the directory `target` before each poll, until
@@ -153,6 +157,9 @@ const Fixture = struct {
     fn reaches(f: *Fixture, target: []const u8, at: []const u8) !void {
         const below = try f.path(at);
         defer gpa.free(below);
+        // A file written before a backend that lists follows the link is in
+        // its first listing, and not reported.
+        try f.settle();
         var pace: wait.Pace = try .start(&f.watcher);
         defer pace.end();
         var written: usize = 0;

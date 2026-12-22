@@ -20,6 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a directory deleted while a new recursive watch is still walking its tree is no longer taken for a mounted volume. The watch said `overflow`, gave no checkpoint from then on, and refused one it was to resume from with `error.InvalidCheckpoint`.
 - On `kqueue` and `poll`, a directory whose own name the filter leaves out, walked for what it wants below, is not reported when it is deleted or moved, nor on `kqueue` when its metadata changes. With `only = &.{"**/*.zig"}` every directory deleted was a `removed`.
 - On `inotify`, a large tree takes time in proportion to the directories a call or a change is about, where some took it in proportion to the square of them: a `refilter` that lets directories in, a tree whose directories are deleted or moved, an `overflow`, and removing one of two watches that overlap. Forgetting how many entries a directory held is quicker the same way on every backend that counts them.
+- On `inotify`, a file or directory moved out of a watch is reported `removed`, and a link let go of, within a moment also by a `poll` with no timeout. It waited there until something else changed.
 
 ## [0.9.0] - 2026-12-22
 

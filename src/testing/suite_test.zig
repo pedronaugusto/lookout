@@ -337,6 +337,54 @@ test "a file saved by a rename and then deleted is reported gone at once, in a l
     }
 }
 
+test "a file moved out of the watch is reported gone in a wait with no deadline" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDir(std.testing.io, "watched", .default_dir);
+        try f.write("watched/a.txt", "one");
+        const root = try f.path("watched");
+        defer std.testing.allocator.free(root);
+        _ = try wait.add(&f.watcher, f.io, root, .{ .recursive = true });
+        try f.settle();
+
+        // Ends the wait of a watcher that keeps the move to itself.
+        const Waker = struct {
+            watcher: *Watcher,
+            done: std.atomic.Value(bool) = .init(false),
+            const Self = @This();
+
+            fn run(self: *Self) void {
+                for (0..100) |_| {
+                    if (self.done.load(.acquire)) return;
+                    nap(100);
+                }
+                self.watcher.wake();
+            }
+        };
+        var waker: Waker = .{ .watcher = &f.watcher };
+        const thread = try std.Thread.spawn(.{}, Waker.run, .{&waker});
+        defer {
+            waker.done.store(true, .release);
+            thread.join();
+        }
+
+        try f.tmp.dir.rename("watched/a.txt", f.tmp.dir, "b.txt", std.testing.io);
+        const gone = try f.path("watched/a.txt");
+        defer std.testing.allocator.free(gone);
+        var seen = false;
+        // The first wait may end with the directory's own change alone.
+        while (!seen) {
+            const events = try f.watcher.poll(f.io, .none);
+            if (events.len == 0) break;
+            for (events) |event| {
+                if (std.mem.eql(u8, event.path, gone) and (event.kind == .removed or event.kind == .renamed)) seen = true;
+            }
+        }
+        try wait.seen(&f.watcher, seen);
+    }
+}
+
 /// Include lists naming one file, as a program watching its settings
 /// writes them. The second is the same list spelled so that a name it
 /// excludes is still walked into, which is the shape that reaches a

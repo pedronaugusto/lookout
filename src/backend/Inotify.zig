@@ -552,27 +552,45 @@ fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
     const before = batch.revision;
 
     while (true) {
-        if (n.read_len != 0) {
+        // A half still held is of a wait that was canceled.
+        if (n.read_len != 0 or n.pending_renames.count() != 0) {
             _ = try n.read(io, batch);
-            while (n.pending_renames.count() != 0) {
-                if (!try n.read(io, batch)) break;
-            }
-            if (batch.revision != before) return;
+            const woken = try n.awaitPartners(io, batch, wakeup);
+            if (woken or batch.revision != before or n.pending_renames.count() != 0) return;
         }
         // A timeout already run out still gets one look.
         const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, until) orelse return;
         const woken = member == 1;
         if (!woken and !try n.read(io, batch)) continue;
-        if (!woken and batch.revision == before) continue;
-        // A half with no partner yet is worth one more look: the other
-        // half is in the queue if the burst was simply longer than one
-        // read, and flushing here would turn a rename into a removal and
-        // a creation on a backend that says it pairs them.
-        while (n.pending_renames.count() != 0) {
-            if (!try n.read(io, batch)) break;
-        }
+        // A half alone is something to report: the entry moved out of the
+        // watch, and a wait with no deadline would keep that to itself.
+        if (!woken and batch.revision == before and n.pending_renames.count() == 0) continue;
+        _ = try n.awaitPartners(io, batch, wakeup);
         return;
     }
+}
+
+/// How long a rename's first half is held for its second, and how many
+/// times in a row. The kernel queues the two one after the other, so what is
+/// missing is there within microseconds: the grace is for the renaming
+/// thread to be scheduled. Paid only for a half that is alone.
+const grace_ms = 25;
+const grace_rounds = 4;
+
+/// Reads on while a rename has only its first half: deciding at once would
+/// turn a rename into a removal and a creation on a backend that says it
+/// pairs them. True when `wakeup` ended it, which the wait that saw it has
+/// consumed.
+fn awaitPartners(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake) contract.PollError!bool {
+    var round: usize = 0;
+    while (n.pending_renames.count() != 0) {
+        if (try n.read(io, batch)) continue;
+        if (round == grace_rounds) break;
+        round += 1;
+        const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, timing.within(grace_ms)) orelse break;
+        if (member == 1) return true;
+    }
+    return false;
 }
 
 /// Reads one buffer of kernel events and turns them into lookout events.
