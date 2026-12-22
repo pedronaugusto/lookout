@@ -720,7 +720,7 @@ pub fn noticeEvent(t: *const Tree, id: WatchId, subject: []const u8) void {
 
 /// Whether `subject` is outside what the watch `id` is about, so no
 /// event for it is reported. See `@import("options.zig").AddOptions.filter`.
-fn excluded(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
+pub fn excluded(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
     const watch = t.watches.get(id) orelse return false;
     return watch.filter.excludesPolicy(io, t.parentPolicy(id, subject), watch.root, subject);
 }
@@ -768,7 +768,9 @@ pub fn rescanDirectory(
         error.FileNotFound, error.NotDir => {
             const gone = try t.gpa.dupe(u8, node.path);
             defer t.gpa.free(gone);
-            try batch.push(t.gpa, io, watch, gone, .removed, .directory);
+            if (try t.excluded(io, watch, gone)) {
+                try batch.leaveOut(t.gpa, io, watch, gone, .removed);
+            } else try batch.push(t.gpa, io, watch, gone, .removed, .directory);
             t.removeSubtree(io, watch, gone);
             return;
         },
@@ -815,6 +817,8 @@ pub fn rescanDirectory(
                 if (!out) try batch.push(t.gpa, io, watch, child, .removed, .directory);
                 t.removeSubtree(io, watch, child);
             }
+            // The one note stands for both: what is there now is looked at.
+            if (out) try batch.leaveOut(t.gpa, io, watch, child, .created);
             // Left out of the listing, it is found new by the next scan.
             if (!try t.adopt(io, watch, id, child, !out, batch, added)) {
                 next.forget(t.gpa, change.name);
@@ -822,7 +826,13 @@ pub fn rescanDirectory(
             }
             continue;
         }
-        if (!out) try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+        if (!out) {
+            try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+        } else if (change.file_kind != .file or change.kind == .created or change.kind == .removed) {
+            // A write to a file leads nowhere. A link made to lead elsewhere
+            // is a change to it in place.
+            try batch.leaveOut(t.gpa, io, watch, child, change.kind);
+        }
         if (pruned_here) continue;
 
         if (change.file_kind == .file) {

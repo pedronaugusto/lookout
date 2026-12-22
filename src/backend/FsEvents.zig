@@ -1522,7 +1522,7 @@ fn report(
         // held, where it would push out a half that is worth waiting on.
         if (try stream.filter.excludes(io, stream.root, record.path)) {
             trace.log("fsevents drop filtered unpaired path={s}", .{record.path});
-            return;
+            return batch.leaveOut(f.gpa, io, record.id, record.path, .renamed);
         }
         // It may be in the next one, so the decision waits: calling it
         // now would turn one `renamed` into a removal and a creation on
@@ -1535,6 +1535,10 @@ fn report(
     // filter can still do is keep the event from the caller.
     if (try stream.filter.excludes(io, stream.root, record.path)) {
         trace.log("fsevents drop filtered path={s}", .{record.path});
+        // The flags add up, so which change this is they do not say; what
+        // the name was or is, they do, and a file's leads nowhere.
+        if (record.flags & (flag.item_is_symlink | flag.item_is_dir) != 0)
+            try batch.leaveOut(f.gpa, io, record.id, record.path, .renamed);
         return;
     }
 
@@ -1840,6 +1844,8 @@ fn joined(
     stream.filter.noticeEvent(stream.root, from);
     const keeps_to = !try stream.filter.excludes(io, stream.root, to);
     const keeps_from = !try stream.filter.excludes(io, stream.root, from);
+    if (!keeps_to) try batch.leaveOut(f.gpa, io, id, to, .created);
+    if (!keeps_from) try batch.leaveOut(f.gpa, io, id, from, .removed);
     f.budget.forget(from);
     if (keeps_to and keeps_from) {
         trace.log("fsevents push renamed path={s} from={s}", .{ to, from });

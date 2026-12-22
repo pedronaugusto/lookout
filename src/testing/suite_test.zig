@@ -386,6 +386,36 @@ fn renamedOver(backend: lookout.Backend) ?Kind {
     return if (lookout.pairsRenames(backend)) .created else null;
 }
 
+test "a directory the filter leaves out goes unreported when it changes, is deleted or is moved" {
+    const io = std.testing.io;
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        for ([_][]const u8{ "changed", "deleted", "moved" }) |name| try f.tmp.dir.createDirPath(io, name);
+        // Each is watched all the same, for the names below it the filter keeps.
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true, .filter = .{ .only = &.{"**/*.zig"} } });
+        try f.settle();
+
+        if (builtin.target.os.tag != .windows) try f.tmp.dir.setFilePermissions(io, "changed", .fromMode(0o700), .{});
+        try f.tmp.dir.deleteDir(io, "deleted");
+        try f.tmp.dir.rename("moved", f.tmp.dir, "again", io);
+        try f.write("changed/kept.zig", "x");
+
+        const kept = try f.path("changed/kept.zig");
+        defer std.testing.allocator.free(kept);
+        var seen = false;
+        var pace: wait.Pace = try .start(&f.watcher);
+        defer pace.end();
+        while (try pace.past(seen)) {
+            for (try pace.poll(f.io, ms(200))) |event| {
+                try std.testing.expectEqualStrings(kept, event.path);
+                seen = true;
+            }
+        }
+        try wait.seen(&f.watcher, seen);
+    }
+}
+
 test "a file saved by renaming another name over it is reported through an include list" {
     // An editor saves by writing a new name and renaming it over the old
     // one, and a program watching its settings names the one file it

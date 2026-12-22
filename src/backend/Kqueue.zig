@@ -304,7 +304,11 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
     // An ignore file written, replaced or removed is a change to the rules.
     k.tree.noticeEvent(watch, path);
     if (gone) |kind| {
-        try batch.push(k.gpa, io, watch, path, kind, target);
+        // A directory the filter leaves out is registered all the same, for
+        // what it wants below it.
+        if (try k.tree.excluded(io, watch, path)) {
+            try batch.leaveOut(k.gpa, io, watch, path, kind);
+        } else try batch.push(k.gpa, io, watch, path, kind, target);
         k.tree.removeSubtree(io, watch, path);
         k.closeOrphanedRegistrations();
         return;
@@ -324,7 +328,7 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
             // NOTE_LINK on a directory only says its subdirectory count
             // moved, which the listing already reports as a creation or a
             // removal, so only a real metadata change is an event here.
-            if (flags & std.c.NOTE.ATTRIB != 0) {
+            if (flags & std.c.NOTE.ATTRIB != 0 and !try k.tree.excluded(io, watch, path)) {
                 try batch.push(k.gpa, io, watch, path, .attributes, target);
             }
         },

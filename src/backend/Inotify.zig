@@ -830,6 +830,8 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
         } else if (keeps_from) {
             try batch.push(n.gpa, io, change.watch, half.path, .removed, change.target());
         }
+        if (!keeps_to) try batch.leaveOut(n.gpa, io, change.watch, change.path, .created);
+        if (!keeps_from) try batch.leaveOut(n.gpa, io, change.watch, half.path, .removed);
         _ = n.pending_renames.swapRemove(key);
         n.gpa.free(half.path);
         return true;
@@ -840,7 +842,12 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
 /// Reports what happened to the entry, for everything a pairing did not
 /// already answer.
 fn emit(n: *Inotify, io: Io, change: Change, paired: bool, batch: *Batch) contract.PollError!void {
-    if (try n.excluded(io, change.watch, change.path)) return;
+    if (try n.excluded(io, change.watch, change.path)) {
+        // A link is made to lead elsewhere by another put in its place.
+        if (!paired and (change.appeared or change.vanished))
+            try batch.leaveOut(n.gpa, io, change.watch, change.path, if (change.appeared) .created else .removed);
+        return;
+    }
     const target = change.target();
     if (change.appeared and !paired) {
         try batch.push(n.gpa, io, change.watch, change.path, .created, target);
@@ -950,7 +957,7 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
             half.path,
             .removed,
             if (half.is_dir) .directory else .file,
-        );
+        ) else try batch.leaveOut(n.gpa, io, key.watch, half.path, .removed);
         n.pending_renames.swapRemoveAt(0);
         n.gpa.free(half.path);
     }

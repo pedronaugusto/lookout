@@ -147,6 +147,28 @@ const Fixture = struct {
         return wait.missed(&f.watcher);
     }
 
+    /// Writes a new file in the directory `target` before each poll, until
+    /// one is reported below `at`: for a link whose being followed nothing
+    /// else says.
+    fn reaches(f: *Fixture, target: []const u8, at: []const u8) !void {
+        const below = try f.path(at);
+        defer gpa.free(below);
+        var pace: wait.Pace = try .start(&f.watcher);
+        defer pace.end();
+        var written: usize = 0;
+        // Ends by returning: a wait for the event itself (`wait.Pace.until`).
+        while (try pace.until(false)) : (written += 1) {
+            var buffer: [64]u8 = undefined;
+            try f.write(try std.mem.print(&buffer, "{s}/{d}.txt", .{ target, written }));
+            for (try pace.poll(f.io, ms(100))) |event| {
+                try f.allowed(event, &.{"outside"});
+                if (path_cmp.within(below, event.path)) return;
+            }
+        }
+        std.debug.print("{s}: nothing reported below {s}\n", .{ @tagName(f.watcher.backend()), below });
+        return wait.missed(&f.watcher);
+    }
+
     /// Listens until the system is past what came before (`wait.Pace`),
     /// failing on any event at or below `forbidden`.
     fn quiet(f: *Fixture, forbidden: []const []const u8) !void {
@@ -487,6 +509,60 @@ test "a followed link's changes pass through the watch's filter" {
         try expect.equal(plain, f.watcher.stats().registrations);
         try f.write("outside/target/d.txt");
         try f.quiet(&.{ "watched/link", "outside" });
+    }
+}
+
+test "a link whose own name the filter leaves out is followed when it appears, and let go of when it goes" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(io, "outside/target");
+        _ = try f.watch(.{ .filter = .{ .only = &.{"**/*.txt"} } });
+        const plain = f.watcher.stats().registrations;
+
+        try f.link("outside/target", "watched/link");
+        try f.await(plain, true);
+        try f.write("outside/target/a.log");
+        try f.write("outside/target/b.txt");
+        try f.waitFor("watched/link/b.txt", .created, &.{ "watched/link/a.log", "outside" });
+
+        try f.unlink("watched/link");
+        try f.await(plain, false);
+        try f.write("outside/target/c.txt");
+        try f.quiet(&.{ "watched/link", "outside" });
+    }
+}
+
+test "a link inside a directory whose name the filter leaves out is followed when the directory appears" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(io, "outside/target");
+        try f.tmp.dir.createDirPath(io, "outside/made");
+        try f.link("outside/target", "outside/made/link");
+        _ = try f.watch(.{ .filter = .{ .only = &.{"**/*.txt"} } });
+
+        try f.tmp.dir.rename("outside/made", f.tmp.dir, "watched/made", io);
+        // The directory costs a registration of its own on some backends, so
+        // no count says the link is followed: a write below it does.
+        try f.reaches("outside/target", "watched/made/link");
+    }
+}
+
+test "a link the filter leaves out that is changed to lead elsewhere follows the new directory" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(io, "outside/one");
+        try f.tmp.dir.createDirPath(io, "outside/second");
+        try f.link("outside/one", "watched/link");
+        _ = try f.watch(.{ .filter = .{ .only = &.{"**/*.txt"} } });
+
+        try f.unlink("watched/link");
+        try f.link("outside/second", "watched/link");
+        try f.reaches("outside/second", "watched/link");
+        try f.write("outside/one/old.txt");
+        try f.quiet(&.{ "watched/link/old.txt", "outside" });
     }
 }
 

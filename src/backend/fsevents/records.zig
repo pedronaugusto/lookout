@@ -46,6 +46,7 @@ pub const flag = struct {
     pub const item_change_owner: u32 = 0x0000_4000;
     pub const item_xattr_mod: u32 = 0x0000_8000;
     pub const item_is_dir: u32 = 0x0002_0000;
+    pub const item_is_symlink: u32 = 0x0004_0000;
 };
 
 /// Watch id, flags, path length and the system's event id. The path

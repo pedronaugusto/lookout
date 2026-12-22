@@ -500,8 +500,9 @@ pub fn wait(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
 fn flushRenames(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
     for (w.watches.values()) |watch| {
         const old = watch.pending_rename orelse continue;
-        if (try wants(io, watch, old))
+        if (try wants(io, watch, old)) {
             try batch.push(w.gpa, io, watch.id, old, .removed, watch.goneTarget());
+        } else try batch.leaveOut(w.gpa, io, watch.id, old, .removed);
         watch.pending_rename = null;
         w.gpa.free(old);
     }
@@ -842,7 +843,10 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
             },
             c.file_action_removed => if (try wants(io, watch, path)) {
                 try w.reportRemoval(io, watch, it, dir, path, batch);
-            },
+            } else try batch.leaveOut(w.gpa, io, watch.id, path, .removed),
+            c.file_action_added => if (try wants(io, watch, path)) {
+                try w.reportOne(io, watch, record.action, path, batch);
+            } else try batch.leaveOut(w.gpa, io, watch.id, path, .created),
             else => if (try wants(io, watch, path)) {
                 try w.reportOne(io, watch, record.action, path, batch);
             },
@@ -949,7 +953,9 @@ fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []cons
     // The new name is where the entry is now, so it can be asked what the
     // entry is, whichever name is reported.
     const target = targetOf(io, subject);
+    if (from) |old| if (!keeps_from) try batch.leaveOut(w.gpa, io, watch.id, old, .removed);
     if (!wanted) {
+        try batch.leaveOut(w.gpa, io, watch.id, subject, .created);
         if (keeps_from) {
             const gone = if (target != .unknown) target else watch.goneTarget();
             try batch.push(w.gpa, io, watch.id, from.?, .removed, gone);

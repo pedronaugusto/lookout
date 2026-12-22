@@ -88,8 +88,9 @@ dropped: std.array_hash_map.Auto(WatchId, void),
 aliases: std.array_hash_map.Auto(WatchId, *const Alias) = .empty,
 /// The watches that follow links. A change to a name under one of them is
 /// noted for the watcher, which looks for links appearing, changing and
-/// going there.
-noting: std.array_hash_map.Auto(WatchId, void) = .empty,
+/// going there. What each entry borrows is the watcher's, which takes the
+/// entry out before freeing it.
+noting: std.array_hash_map.Auto(WatchId, Following) = .empty,
 /// What has changed under `noting` watches since the watcher last took
 /// the notes. Paths owned here.
 notes: std.ArrayList(Note) = .empty,
@@ -103,7 +104,8 @@ notes_lost: bool = false,
 /// included, and cleared by the watcher once each reading is dropped. The
 /// watches are the ones `overflowed` names.
 changes_lost: bool = false,
-/// Counts every push, whether it produced an event or was held back.
+/// Counts every push, whether it produced an event or was held back, and
+/// every note of a change that is not reported (`leaveOut`).
 ///
 /// A backend waits until the batch has changed, not until it has grown:
 /// under `@import("options.zig").Options.debounce` a push produces no event for a
@@ -193,6 +195,22 @@ pub const Alias = struct {
 fn losesBelow(kind: Kind, target: Target) bool {
     return kind == .unwatched and target != .file;
 }
+
+/// How a watch that follows links tells which names can lead to one.
+pub const Following = struct {
+    root: []const u8,
+    filter: *const CompiledFilter,
+    identity_override: ?identity.Policy = null,
+
+    /// Whether nothing at `subject` or below it is wanted. See
+    /// `CompiledFilter.prunes`.
+    fn prunes(f: Following, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
+        if (f.filter.isEmpty()) return false;
+        const parent = std.Io.Dir.path.dirname(subject) orelse f.root;
+        const policy = f.identity_override orelse identity.read(io, parent).policy(null);
+        return f.filter.prunesPolicy(io, policy, f.root, subject);
+    }
+};
 
 /// A change to a name under a watch that follows links. See `noting`.
 pub const Note = struct {
@@ -414,11 +432,32 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     if (kind == .renamed and there != null) {
         const keeps_from = try alias.keeps(io, there.?, kind, target);
         if (keeps and keeps_from) return b.pushDetail(gpa, io, alias.owner, here, .renamed, there, target);
+        if (!keeps) try b.leaveOut(gpa, io, alias.owner, here, .created);
+        if (!keeps_from) try b.leaveOut(gpa, io, alias.owner, there.?, .removed);
         if (keeps) return b.pushDetail(gpa, io, alias.owner, here, .created, null, target);
         if (keeps_from) return b.pushDetail(gpa, io, alias.owner, there.?, .removed, null, target);
         return;
     }
-    if (keeps) try b.pushDetail(gpa, io, alias.owner, here, kind, null, target);
+    if (!keeps) return b.leaveOut(gpa, io, alias.owner, here, kind);
+    try b.pushDetail(gpa, io, alias.owner, here, kind, null, target);
+}
+
+/// Records a change to a name the watch's filter leaves out. Nothing is
+/// reported, and where the watch follows links the name is noted all the
+/// same: a link is followed for what the filter wants below it, whatever it
+/// says of the link's own name. A name nothing is wanted below is not noted,
+/// so a folder left out whole costs no look however much goes on in it.
+pub fn leaveOut(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u8, kind: Kind) PushError!void {
+    if (b.aliases.get(id)) |alias| {
+        const here = try alias.spellAlloc(gpa, subject) orelse return;
+        defer gpa.free(here);
+        return b.leaveOut(gpa, io, alias.owner, here, kind);
+    }
+    const following = b.noting.get(id) orelse return;
+    if (try following.prunes(io, subject)) return;
+    b.note(gpa, id, subject, kind, null);
+    // Ends the backend's wait, so that the watcher reads the note.
+    b.revision += 1;
 }
 
 /// Notes a change for the watcher to look for links in. Allocation
@@ -1594,6 +1633,39 @@ test "a push that is held still moves the revision" {
     try expect.equal(@as(usize, 0), b.events.items.len);
 }
 
+test "a change the filter leaves out is noted for the links and ends the wait, and is no event" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var b = Batch.init(.{});
+    defer b.deinit(gpa);
+    const sep = std.Io.Dir.path.sep_str;
+    const root = sep ++ "watch";
+    var filter: CompiledFilter = try .compile(gpa, .{ .ignore = &.{"skipped"}, .only = &.{"**/*.txt"} });
+    defer filter.deinit();
+    const id: WatchId = .fromRaw(0);
+    const before = b.revision;
+
+    // A watch that follows no links has no use for it.
+    try b.leaveOut(gpa, io, id, root ++ sep ++ "link", .created);
+    try expect.equal(before, b.revision);
+    try expect.equal(@as(usize, 0), b.notes.items.len);
+
+    try b.noting.put(gpa, id, .{ .root = root, .filter = &filter });
+    // Nothing is wanted below this one, so no link there is followed.
+    try b.leaveOut(gpa, io, id, root ++ sep ++ "skipped" ++ sep ++ "link", .created);
+    try expect.equal(before, b.revision);
+    try expect.equal(@as(usize, 0), b.notes.items.len);
+
+    try b.leaveOut(gpa, io, id, root ++ sep ++ "link", .created);
+    try testing.expect(b.revision > before);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    var notes = b.takeNotes();
+    defer notes.deinit(gpa);
+    try expect.equal(@as(usize, 1), notes.items.items.len);
+    try testing.expectEqualStrings(root ++ sep ++ "link", notes.items.items[0].path);
+    try expect.equal(Kind.created, notes.items.items[0].kind);
+}
+
 test "discarding a watch takes its events and its held paths with it" {
     const gpa = testing.allocator;
     var clock: shakedown.Clock = .init(testing.io, .{});
@@ -1945,7 +2017,7 @@ test "a change below a followed link is its watch's, spelled under the link" {
     };
     const registration: WatchId = .fromRaw(9);
     try b.aliases.put(gpa, registration, &alias);
-    try b.noting.put(gpa, alias.owner, {});
+    try b.noting.put(gpa, alias.owner, .{ .root = alias.root, .filter = &filter });
 
     try b.push(gpa, io, registration, physical ++ sep ++ "a.txt", .created, .file);
     try b.push(gpa, io, registration, physical ++ sep ++ "skip.tmp", .created, .file);
@@ -1983,7 +2055,7 @@ test "a lost note is said to be lost, and the change is still recorded" {
     var b = Batch.init(.{});
     defer b.deinit(gpa);
     const id: WatchId = .fromRaw(0);
-    try b.noting.put(gpa, id, {});
+    try b.noting.put(gpa, id, .{ .root = "/watch", .filter = &CompiledFilter.none });
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     b.note(failing.allocator(), id, "/watch/link", .created, null);
     try b.push(gpa, io, id, "/watch/link", .created, .file);

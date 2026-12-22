@@ -1809,7 +1809,7 @@ pub const Watcher = struct {
         {
             errdefer links.destroy(io, w.linkHost());
             try w.following.ensureUnusedCapacity(w.gpa, 1);
-            try w.batch.noting.put(w.gpa, id, {});
+            try w.batch.noting.put(w.gpa, id, .{ .root = links.root, .filter = &links.filter, .identity_override = links.identity_override });
             w.following.appendAssumeCapacity(links);
         }
         links.followBelow(io, w.linkHost(), &w.batch, links.root) catch |err| {
