@@ -8,6 +8,7 @@ const ms = @import("../testing/timeout.zig").ms;
 const LockProbe = @import("shakedown").alloc.LockProbe;
 const checkpoint_format = @import("../Checkpoint/format.zig");
 const path_cmp = @import("../path.zig");
+const identity = @import("../identity.zig");
 const records = @import("fsevents/records.zig");
 const Record = records.Record;
 const Target = lookout.Target;
@@ -528,6 +529,86 @@ test "a rename whose halves arrive in two deliveries is one rename" {
         try testing.expectEqualStrings(after[i], event.path);
         try testing.expectEqualStrings(before[i], event.from.?);
     }
+}
+
+test "a rename that changes only a name's case is one rename" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    if (identity.read(io, root).case_sensitive orelse true) return error.SkipZigTest;
+    try tmp.dir.writeFile(io, .{ .sub_path = "readme.md", .data = "one" });
+    try tmp.dir.createDirPath(io, "docs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "docs/page", .data = "one" });
+    try outside.dir.writeFile(io, .{ .sub_path = "another", .data = "two" });
+    var paths: [6][]u8 = undefined;
+    var filled: usize = 0;
+    defer for (paths[0..filled]) |path| gpa.free(path);
+    for ([_][]const u8{ "readme.md", "README.md", "ReadMe.md", "docs", "Docs", "Docs/page" }) |name| {
+        paths[filled] = try std.Io.Dir.path.join(gpa, &.{ root, name });
+        filled += 1;
+    }
+    const lower, const upper, const mixed, const docs, const renamed_docs, const page = paths;
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+
+    try tmp.dir.rename("readme.md", tmp.dir, "README.md", io);
+    try tmp.dir.rename("docs", tmp.dir, "Docs", io);
+    const directory = flag.item_renamed | flag.item_is_dir;
+    try synthesize(gpa, stream, &.{
+        .{ .path = lower, .flags = flag.item_renamed },
+        .{ .path = upper, .flags = flag.item_renamed },
+        .{ .path = docs, .flags = directory },
+        .{ .path = renamed_docs, .flags = directory },
+    });
+    try access.drain(f, io, &watcher.batch);
+    try access.resolveHeld(f, io, &watcher.batch);
+    try expect.equal(@as(usize, 2), watcher.batch.events.items.len);
+    for (watcher.batch.events.items, [_][]const u8{ upper, renamed_docs }, [_][]const u8{ lower, docs }) |event, to, from| {
+        try expect.equal(lookout.Kind.renamed, event.kind);
+        try testing.expectEqualStrings(to, event.path);
+        try testing.expectEqualStrings(from, event.from.?);
+        try testing.expect(f.known.contains(.{ .id = id, .path = to }));
+        try testing.expect(!f.known.contains(.{ .id = id, .path = from }));
+    }
+    try testing.expect(f.known.contains(.{ .id = id, .path = page }));
+
+    // Its halves in two deliveries.
+    watcher.batch.reset(gpa);
+    try tmp.dir.rename("README.md", tmp.dir, "ReadMe.md", io);
+    for ([_][]const u8{ upper, mixed }) |half| {
+        try synthesize(gpa, stream, &.{.{ .path = half, .flags = flag.item_renamed }});
+        try access.drain(f, io, &watcher.batch);
+    }
+    try access.resolveHeld(f, io, &watcher.batch);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.renamed, watcher.batch.events.items[0].kind);
+    try testing.expectEqualStrings(mixed, watcher.batch.events.items[0].path);
+    try testing.expectEqualStrings(upper, watcher.batch.events.items[0].from.?);
+
+    // The file moved out and another moved in under its name in another case.
+    watcher.batch.reset(gpa);
+    try tmp.dir.rename("ReadMe.md", outside.dir, "ReadMe.md", io);
+    try outside.dir.rename("another", tmp.dir, "readme.md", io);
+    try synthesize(gpa, stream, &.{
+        .{ .path = mixed, .flags = flag.item_renamed },
+        .{ .path = lower, .flags = flag.item_renamed },
+    });
+    try access.drain(f, io, &watcher.batch);
+    try access.resolveHeld(f, io, &watcher.batch);
+    try testing.expect(watcher.batch.events.items.len != 0);
+    for (watcher.batch.events.items) |event| try testing.expect(event.kind != .renamed);
 }
 
 test "files moved in and out in one delivery are each looked at a fixed number of times" {

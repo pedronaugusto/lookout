@@ -1,5 +1,6 @@
 //! The volume a device-relative stream uses: stable identity, current device
-//! number and the prefix translating its paths into the caller's namespace.
+//! number and the prefix translating its paths into the caller's namespace;
+//! and how it spells an entry found under another spelling.
 
 const std = @import("std");
 const format = @import("../../Checkpoint/format.zig");
@@ -59,6 +60,32 @@ pub fn deviceOf(name: [*:0]const u8) error{Unexpected}!?i32 {
     };
     return result.device;
 }
+
+/// The name `subject`'s directory holds it under, in `buffer`. A volume that
+/// takes a name in any case finds an entry under each spelling and keeps
+/// one. A link is not followed. Null when the system does not say.
+pub fn entryName(subject: []const u8, buffer: *EntryName) ?[]const u8 {
+    var storage: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    if (subject.len >= storage.len) return null;
+    @memcpy(storage[0..subject.len], subject);
+    storage[subject.len] = 0;
+    var attrs: AttrList = .{ .common = 0x1 }; // NAME
+    // getattrlist(2) writes the attribute buffer where it answers 0
+    if (getattrlist(storage[0..subject.len :0], &attrs, buffer, @sizeOf(EntryName), fsopt_nofollow) != 0) return null;
+    const start: usize = @intCast(@as(i64, @offsetOf(EntryName, "offset")) + buffer.offset);
+    if (buffer.name_len == 0 or start + buffer.name_len > @sizeOf(EntryName)) return null;
+    return std.mem.asBytes(buffer)[start..][0 .. buffer.name_len - 1];
+}
+
+/// What `entryName` reads into: a name is at most 255 characters of UTF-8.
+pub const EntryName = extern struct {
+    len: u32,
+    offset: i32,
+    name_len: u32,
+    storage: [1024]u8,
+};
+
+const fsopt_nofollow: c_ulong = 0x1;
 
 pub fn matches(a: format.Identity, b: format.Identity) bool {
     return std.mem.eql(u8, &a.volume, &b.volume) and std.mem.eql(u8, &a.log, &b.log);

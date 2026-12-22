@@ -1356,8 +1356,8 @@ fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, t
     const stream = f.streams.get(taken.half.id) orelse return f.reportHalf(io, batch, taken.half);
 
     const partner = delivered[at];
-    const there = (try asking.exists(partner.path)) orelse return f.incomplete(io, batch, stream);
-    if (there) {
+    const arrived = (try records.arrived(partner, taken.half.record(), asking)) orelse return f.incomplete(io, batch, stream);
+    if (arrived) {
         try f.joined(io, batch, stream, partner.path, taken.half.path, partner.target());
     } else {
         try f.joined(io, batch, stream, taken.half.path, partner.path, partner.target());
@@ -1366,8 +1366,9 @@ fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, t
 }
 
 /// What the matching in src/backend/fsevents/records.zig asks the
-/// watcher about a path: whether it is inside that watch's scope, and
-/// whether the file system has it now.
+/// watcher about a path: whether it is inside that watch's scope, whether
+/// the file system has it now, and whether two are one file's or one
+/// entry's.
 ///
 /// Scope and not the filter: a rename between a name the filter keeps
 /// and one it excludes is still one rename, and which half the caller
@@ -1415,6 +1416,20 @@ pub const Asking = struct {
         const was = known.inode orelse return true;
         const now = (try a.find(there)).inode() orelse return true;
         return was == now;
+    }
+
+    /// Whether `old` is found only as another spelling of the entry `new`,
+    /// which a volume that takes a name in any case allows. What is found at
+    /// the two is asked first: only links of one file go further.
+    pub fn respells(a: Asking, old: []const u8, new: []const u8) Io.Cancelable!bool {
+        const found = (try a.find(old)).inode() orelse return false;
+        if (found != ((try a.find(new)).inode() orelse return false)) return false;
+        const dir = std.Io.Dir.path.dirname(old) orelse return false;
+        if (!path_cmp.eql(dir, std.Io.Dir.path.dirname(new) orelse return false)) return false;
+        var name: Volume.EntryName = undefined;
+        const entry = Volume.entryName(old, &name) orelse return false;
+        if (!std.mem.eql(u8, entry, std.Io.Dir.path.basename(new))) return false;
+        return !(name_policy.read(a.io, dir).case_sensitive orelse true);
     }
 };
 
@@ -1488,8 +1503,8 @@ fn report(
         if (try records.partnerOf(record, delivered, used, at + 1, asking)) |partner_at| {
             used[partner_at] = true;
             const partner = delivered[partner_at];
-            const there = (try asking.exists(partner.path)) orelse return f.incomplete(io, batch, stream);
-            if (there) {
+            const arrived = (try records.arrived(partner, record, asking)) orelse return f.incomplete(io, batch, stream);
+            if (arrived) {
                 try f.joined(io, batch, stream, partner.path, record.path, partner.target());
             } else {
                 try f.joined(io, batch, stream, record.path, partner.path, record.target());

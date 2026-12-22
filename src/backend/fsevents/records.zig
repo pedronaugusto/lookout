@@ -158,19 +158,23 @@ fn encodeHeader(out: []u8, id: WatchId, flags: u32, event: u64, length: usize) v
 ///
 /// A rename arrives as two `item_renamed` records naming one inode at
 /// two paths, and exactly one of the two resolves: the inode moved, so
-/// the name it came from is not there and the name it went to is. When
-/// both resolve or neither does -- the file was renamed and then
-/// deleted, or renamed in from outside the watch -- the two are not a
-/// pair and neither is guessed at. Nor are the two a pair when what is at
-/// the one name is known not to be what was at the other: one file moved
-/// out of the watch and another moved in leave the same two records.
+/// the name it came from is not there and the name it went to is. The one
+/// rename both names of which resolve is that of a name to another spelling
+/// of itself: `respelled`. When both resolve otherwise or neither does --
+/// the file was renamed and then deleted, or renamed in from outside the
+/// watch -- the two are not a pair and neither is guessed at. Nor are the
+/// two a pair when what is at the one name is known not to be what was at
+/// the other: one file moved out of the watch and another moved in leave
+/// the same two records.
 ///
-/// `ctx` answers three questions: `wanted(id, path)`, whether a path is
+/// `ctx` answers four questions: `wanted(id, path)`, whether a path is
 /// inside that watch's scope, `exists(path)`, whether the file system has it
-/// now, and `same(id, gone, there)`, whether the object at `there` may be
-/// the one that was at `gone`, true when nothing says. Scope and not the
-/// watch's filter: a name the filter excludes is still the other half of a
-/// rename, and which half the caller hears about is decided on the pair.
+/// now, `same(id, gone, there)`, whether the object at `there` may be
+/// the one that was at `gone`, true when nothing says, and
+/// `respells(old, new)`, whether what is found at `old` is the entry its
+/// directory spells `new`. Scope and not the watch's filter: a name the
+/// filter excludes is still the other half of a rename, and which half the
+/// caller hears about is decided on the pair.
 ///
 /// Symmetric: every test it makes is made of both records. A cancel while
 /// asking is the caller's, not an answer.
@@ -191,9 +195,31 @@ fn pairsKnowing(a: Record, there: bool, b: Record, ctx: anytype) Io.Cancelable!b
     if (a.id != b.id) return false;
     if (path_cmp.eql(a.path, b.path)) return false;
     if (!isHalf(b, ctx)) return false;
-    const other: ?bool = try ctx.exists(b.path);
-    if ((other orelse return false) == there) return false;
+    const other = try ctx.exists(b.path) orelse return false;
+    if (there and other) return try respelled(a, b, ctx) or try respelled(b, a, ctx);
+    if (there == other) return false;
     return if (there) ctx.same(a.id, b.path, a.path) else ctx.same(a.id, a.path, b.path);
+}
+
+/// Whether `old` and `new`, both found, are a rename that changed how a name
+/// is spelled and nothing else. A volume that takes a name in any case finds
+/// the one entry under both spellings, and its directory holds the new one.
+///
+/// The system names the old spelling first. A file renamed onto an entry
+/// under another spelling of its name is also told under that spelling, but
+/// the entry keeps the one it had, and that was named before.
+fn respelled(old: Record, new: Record, ctx: anytype) Io.Cancelable!bool {
+    if (old.event > new.event) return false;
+    if (!try ctx.respells(old.path, new.path)) return false;
+    return ctx.same(old.id, old.path, new.path);
+}
+
+/// Whether `half` is the name a rename went to, `other` being the half it
+/// pairs with. Null when the file system would not say.
+pub fn arrived(half: Record, other: Record, ctx: anytype) Io.Cancelable!?bool {
+    const there = try ctx.exists(half.path) orelse return null;
+    if (!there) return false;
+    return !try respelled(half, other, ctx);
 }
 
 /// Where in `records` the other half of `subject` is, at or after
@@ -292,6 +318,8 @@ const Fake = struct {
     present: []const []const u8,
     /// The paths whose object is known to be at none of `present`.
     elsewhere: []const []const u8 = &.{},
+    /// Spellings that are no entry's own, each before the one that is.
+    respellings: []const [2][]const u8 = &.{},
     /// Whether every question is canceled.
     canceled: bool = false,
     /// Counts what `exists` was asked.
@@ -311,6 +339,11 @@ const Fake = struct {
     fn same(f: Fake, _: WatchId, gone: []const u8, _: []const u8) Io.Cancelable!bool {
         for (f.elsewhere) |p| if (std.mem.eql(u8, p, gone)) return false;
         return true;
+    }
+
+    fn respells(f: Fake, old: []const u8, new: []const u8) Io.Cancelable!bool {
+        for (f.respellings) |pair| if (std.mem.eql(u8, pair[0], old) and std.mem.eql(u8, pair[1], new)) return true;
+        return false;
     }
 };
 
@@ -370,6 +403,32 @@ test "the halves of a rename are the two that disagree about existing" {
     try testing.expect(!try pairs(made(2, flag.item_renamed, "/a/new"), old, fake));
     // Neither is a record that is not a rename at all.
     try testing.expect(!try pairs(made(1, flag.item_created, "/a/new"), old, fake));
+}
+
+test "a name renamed to another spelling of itself pairs, though both are found" {
+    const old: Record = .{ .id = .fromRaw(1), .flags = flag.item_renamed, .event = 1, .path = "/a/readme" };
+    const new: Record = .{ .id = .fromRaw(1), .flags = flag.item_renamed, .event = 2, .path = "/a/README" };
+    const folding: Fake = .{ .present = &.{ "/a/readme", "/a/README" }, .respellings = &.{.{ "/a/readme", "/a/README" }} };
+    try testing.expect(try pairs(old, new, folding));
+    try testing.expect(try pairs(new, old, folding));
+    try expect.equal(@as(?usize, 1), try partnerOf(old, &.{ old, new }, &.{ false, false }, 1, folding));
+    try expect.equal(@as(?bool, true), try arrived(new, old, folding));
+    try expect.equal(@as(?bool, false), try arrived(old, new, folding));
+
+    // Two entries, of two files or of one with two links, are no rename.
+    var other = folding;
+    other.respellings = &.{};
+    try testing.expect(!try pairs(old, new, other));
+    // Nor are one file moved out and another moved in under its name.
+    other = folding;
+    other.elsewhere = &.{"/a/readme"};
+    try testing.expect(!try pairs(old, new, other));
+    // Nor is the other spelling named second: something was renamed onto the
+    // entry under it.
+    var onto = old;
+    onto.event = 3;
+    try testing.expect(!try pairs(onto, new, folding));
+    try testing.expect(!try pairs(new, onto, folding));
 }
 
 test "the file system is asked only about halves of renames in scope" {
