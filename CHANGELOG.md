@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
 ### Breaking
 
 - `Watcher.poll` returns no file-system error: `Watcher.PollError` is `OutOfMemory`, `Canceled` and `Unexpected`. The file-system errors in it were a followed link's, returned by every `poll` for as long as the link, or where it leads, could not be looked at. That is now told of the link's own watch. A `switch` that names one of them no longer compiles.
