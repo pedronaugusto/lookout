@@ -87,11 +87,12 @@ pub const RootMove = enum {
     /// `Kind.removed` against the watch root: the backend watches the
     /// name, and a move and a deletion leave the same absence behind.
     removed,
-    /// Nothing at all. The backend holds the object open through a
-    /// handle the move does not disturb, and the move itself is a change
+    /// Nothing when it happens. The backend holds the object open through
+    /// a handle the move does not disturb, and the move itself is a change
     /// in a directory it was not asked to watch, so there is nothing to
-    /// deliver and the watch keeps running on the object under its new
-    /// name.
+    /// deliver. The watch does not go on under the new name: the next
+    /// change inside the object ends it, `Kind.unwatched` against the watch
+    /// root, and is not itself reported.
     silent,
 };
 
@@ -107,11 +108,12 @@ pub const RootMove = enum {
 /// flag that does not say which; both say `removed`. `windows` holds a
 /// directory handle that a rename leaves valid, and the rename happens
 /// in the parent directory, which the watch was not put on: nothing is
-/// delivered, and `silent` says so rather than leaving a caller waiting
-/// for an event that is not coming.
+/// delivered for the move, and `silent` says so rather than leaving a
+/// caller waiting for an event that is not coming. What ends that watch is
+/// the next change below it, as `Kind.unwatched`.
 ///
-/// The answer is absolute: a backend gives the shape named here and
-/// never one of the other two, so a caller may switch on it without a
+/// The answer is absolute: a backend gives the move the shape named here
+/// and never one of the other two, so a caller may switch on it without a
 /// fallback arm.
 pub fn reportsRootMove(backend: Backend) RootMove {
     return switch (backend) {
