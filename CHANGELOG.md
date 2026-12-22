@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- With `follow_symlinks`, a link whose own name the filter leaves out is now followed when it appears, looked at again when it changes, and let go of when it goes. A watch can report changes it did not report before: with `only = &.{"**/*.zig"}`, those to `.zig` files below a link made after the watch was added. Only links there when it was added were followed. The link itself is still not reported, it counts toward `max_followed_links`, and a link that `ignore` names is not followed.
 - On FSEvents, a `poll` that reads many files moved into or out of a watch at once looks at each a fixed number of times. It looked at each again for every other one moved with it, thousands of times over in a large move, and answered no cancel until it was done.
 
 ### Fixed
@@ -18,7 +19,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a rename that changes only the case of a name (`mv readme.md README.md`) on a volume that takes any case, as a Mac's own is, is one `renamed` with its old name in `from`. Each spelling was reported by itself, and the old one never as gone.
 - On FSEvents, a directory deleted while a new recursive watch is still walking its tree is no longer taken for a mounted volume. The watch said `overflow`, gave no checkpoint from then on, and refused one it was to resume from with `error.InvalidCheckpoint`.
 - On `kqueue` and `poll`, a directory whose own name the filter leaves out, walked for what it wants below, is not reported when it is deleted or moved, nor on `kqueue` when its metadata changes. With `only = &.{"**/*.zig"}` every directory deleted was a `removed`.
-- With `follow_symlinks`, a link whose own name the filter leaves out is followed when it appears, looked at again when it changes, and let go of when it goes, as one there when the watch was added is: the filter is asked of what is below it. With `only = &.{"**/*.zig"}` no link made later was followed.
 - On `inotify`, a large tree takes time in proportion to the directories a call or a change is about, where some took it in proportion to the square of them: a `refilter` that lets directories in, a tree whose directories are deleted or moved, an `overflow`, and removing one of two watches that overlap. Forgetting how many entries a directory held is quicker the same way on every backend that counts them.
 
 ## [0.9.0] - 2026-12-22
