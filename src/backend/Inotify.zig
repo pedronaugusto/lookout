@@ -2,9 +2,10 @@
 //!
 //! The kernel names the entry that changed, so this backend keeps no
 //! directory listings — only a table from kernel watch descriptor to the
-//! path it stands for. A watched directory is one kernel watch; a
-//! recursive watch is one kernel watch per directory, registered by
-//! walking the tree at `add` time and extended as new directories appear.
+//! path it stands for, and one from path to descriptor beside it. A
+//! watched directory is one kernel watch; a recursive watch is one kernel
+//! watch per directory, registered by walking the tree at `add` time and
+//! extended as new directories appear.
 //!
 //! Two limits are worth knowing:
 //!
@@ -45,6 +46,7 @@ const identity = @import("../identity.zig");
 const intake = @import("../intake.zig");
 const CompiledFilter = @import("../CompiledFilter.zig");
 const path_cmp = @import("../path.zig");
+const PathTree = @import("../path_tree.zig").PathTree;
 const records = @import("inotify/records.zig");
 const walk = @import("../walk.zig");
 const timing = @import("../timing.zig");
@@ -66,6 +68,13 @@ ifd: posix.fd_t,
 watches: std.array_hash_map.Auto(WatchId, Watch),
 /// Kernel watch descriptor to what each of the caller's watches has on it.
 wds: std.array_hash_map.Auto(i32, Registration),
+/// The same registrations by path: who holds a descriptor under each name,
+/// so that finding a watch's registration at a path, or all of them below
+/// one, costs what is there and not a pass over every registration. An owner
+/// in `wds` has one holder here, at its path, and a holder one owner.
+/// `register`, `release` and `drop` alone change either, and each changes
+/// both or neither.
+places: Places,
 /// How many entries each watched directory holds, against
 /// `@import("../options.zig").Options.max_dir_entries`.
 budget: Budget,
@@ -129,26 +138,27 @@ const PendingKey = struct {
 const Registration = struct {
     /// Every caller watch that owns this kernel descriptor.
     owners: std.ArrayList(Owner),
-
-    /// What `id` has on the descriptor, or null when it is not an owner.
-    fn owner(r: *const Registration, id: WatchId) ?Owner {
-        for (r.owners.items) |held| if (held.watch == id) return held;
-        return null;
-    }
-
-    fn deinit(r: *Registration, gpa: Allocator) void {
-        for (r.owners.items) |held| gpa.free(held.path);
-        r.owners.deinit(gpa);
-        r.* = undefined;
-    }
 };
 
 /// One caller watch on one kernel descriptor.
 const Owner = struct {
     watch: WatchId,
-    /// Absolute path the descriptor stands for in that watch, owned by the
-    /// backend.
-    path: []u8,
+    /// Absolute path the descriptor stands for in that watch. In `wds` it is
+    /// the place's own, in `places`, which outlives the owner; in a copy
+    /// (`ownersOf`) it is the copy's.
+    path: []const u8,
+};
+
+/// What is registered at each path. A path is there once, whichever watches
+/// reach it, so that whether any does is one lookup too.
+const Places = PathTree(std.ArrayList(Holder));
+
+/// One caller watch at one path, and the kernel descriptor it has there. A
+/// watch can have two at a path: a directory that went and the one made in
+/// its place, until the record of the first is read.
+const Holder = struct {
+    watch: WatchId,
+    wd: i32,
 };
 
 /// Everything lookout asks the kernel to report. `IN.EXCL_UNLINK` keeps a
@@ -183,6 +193,7 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Inotify 
         .ifd = ifd,
         .watches = .empty,
         .wds = .empty,
+        .places = .empty,
         .budget = .init(gpa, options.max_dir_entries),
         .mask = if (options.report_closes)
             base_mask | linux.IN.CLOSE_WRITE
@@ -194,8 +205,11 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Inotify 
 
 /// Closes the descriptors and releases every watch.
 pub fn deinit(n: *Inotify, io: Io) void {
-    for (n.wds.values()) |*registration| registration.deinit(n.gpa);
+    for (n.wds.values()) |*registration| registration.owners.deinit(n.gpa);
     n.wds.deinit(n.gpa);
+    var places = n.places.all();
+    while (places.next()) |place| place.value.?.deinit(n.gpa);
+    n.places.deinit(n.gpa);
     for (n.watches.values()) |*watch| {
         n.gpa.free(watch.root);
         watch.filter.deinit();
@@ -248,9 +262,9 @@ pub fn add(
     errdefer _ = n.watches.swapRemove(id);
     // A watch the kernel only half accepted is worse than none: it would
     // report a fraction of a tree and look like a quiet one.
-    errdefer n.removeWatchDescriptors(id);
+    errdefer n.removeWatchDescriptors(id, n.watches.getPtr(id).?);
 
-    _ = try n.register(id, try n.gpa.dupe(u8, abs_path), .of(stat.kind));
+    _ = try n.register(id, abs_path, .of(stat.kind));
     if (stat.kind == .directory) try n.budget.seed(io, abs_path);
     if (stat.kind != .directory or !options.recursive) return;
     try n.coverTree(io, id, abs_path, .uncounted, batch);
@@ -312,7 +326,7 @@ fn coverTree(
 pub fn remove(n: *Inotify, io: Io, id: WatchId) void {
     _ = io; // Every backend takes it; this one closes nothing through it.
     var watch = n.watches.fetchSwapRemove(id) orelse return;
-    n.removeWatchDescriptors(id);
+    n.removeWatchDescriptors(id, &watch.value);
     n.budget.release(*const Inotify, stillCounted, watch.value.root, n);
     n.gpa.free(watch.value.root);
     watch.value.filter.deinit();
@@ -337,20 +351,16 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     errdefer {
         watch.filter.deinit();
         watch.filter = previous;
-        var rollback: usize = 0;
-        while (rollback < n.wds.count()) {
-            const owner = n.wds.values()[rollback].owner(id) orelse {
-                rollback += 1;
-                continue;
-            };
-            // Patterns only: an error path cannot ask a question that
-            // fails. A registration the ignore files would prune stays, a
-            // cost and never a hole.
-            if (!path_cmp.eql(owner.path, watch.root) and
-                previous.prunesWithoutReading(previous.policy, watch.root, owner.path))
-            {
-                if (!n.removeOwner(rollback, id)) rollback += 1;
-            } else rollback += 1;
+        // A watch that does not recurse has nothing below its root.
+        if (watch.recursive) {
+            var below = n.places.below(watch.root);
+            while (below.next()) |place| {
+                // Patterns only: an error path cannot ask a question that
+                // fails. A registration the ignore files would prune stays,
+                // a cost and never a hole.
+                if (!holds(place, id) or path_cmp.eql(place.path, watch.root)) continue;
+                if (previous.prunesWithoutReading(previous.policy, watch.root, place.path)) n.releaseAt(place, id);
+            }
         }
         n.budget.release(*const Inotify, stillCounted, watch.root, n);
     }
@@ -361,23 +371,18 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
         try n.coverTree(io, id, watch.root, .counted, batch);
     }
     // Every registration is decided before any is dropped: a question that
-    // fails leaves the watch to the rollback above.
-    var pruning: std.ArrayList(bool) = .empty;
-    defer pruning.deinit(n.gpa);
-    try pruning.ensureTotalCapacity(n.gpa, n.wds.count());
-    for (n.wds.values()) |*registration| {
-        const drops = if (registration.owner(id)) |owner|
-            !path_cmp.eql(owner.path, watch.root) and try n.pruned(io, id, owner.path)
-        else
-            false;
-        pruning.appendAssumeCapacity(drops);
+    // fails leaves the watch to the rollback above. A place in the list has
+    // the watch's own registration, so dropping another leaves it be.
+    var rejected: std.ArrayList(*Places.Node) = .empty;
+    defer rejected.deinit(n.gpa);
+    if (watch.recursive) {
+        var below = n.places.below(watch.root);
+        while (below.next()) |place| {
+            if (!holds(place, id) or path_cmp.eql(place.path, watch.root)) continue;
+            if (try n.pruned(io, id, place.path)) try rejected.append(n.gpa, place);
+        }
     }
-    // From the last, so a removal moves in only an entry already decided.
-    var i: usize = n.wds.count();
-    while (i > 0) {
-        i -= 1;
-        if (pruning.items[i]) _ = n.removeOwner(i, id);
-    }
+    for (rejected.items) |place| n.releaseAt(place, id);
     n.budget.release(*const Inotify, stillCounted, watch.root, n);
     previous.deinit();
 }
@@ -400,19 +405,15 @@ fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!vo
     if (!n.leadsTo(watch.root, root_wd)) return n.end(io, id, .gone, batch);
     if (!watch.recursive or watch.target != .directory) return;
 
-    // From the last: what a release moves into a freed place has been
-    // looked at already, or is still to be.
-    var i: usize = n.wds.count();
-    while (i > 0) : (i = @min(i, n.wds.count())) {
-        i -= 1;
-        const owner = n.wds.values()[i].owner(id) orelse continue;
-        if (n.leadsTo(owner.path, n.wds.keys()[i])) continue;
-        // With everything below it: a name through one that has gone is
-        // not a name in this tree, wherever it leads.
-        const gone = try n.gpa.dupe(u8, owner.path);
-        defer n.gpa.free(gone);
-        n.forgetSubtree(id, gone);
-        n.budget.forget(gone);
+    // A directory before what is in it, and with everything below it: a name
+    // through one that has gone is not a name in this tree, wherever it
+    // leads.
+    var below = n.places.below(watch.root);
+    while (below.next()) |place| {
+        if (n.stands(place, id)) continue;
+        below.over();
+        n.budget.forget(place.path);
+        n.forgetSubtree(id, place.path);
     }
     // Nothing in the walk adds or removes a watch: `watch` stays good.
     watch.put_off = false;
@@ -481,21 +482,36 @@ fn end(n: *Inotify, io: Io, id: WatchId, why: lookout.Refusal, batch: *Batch) Ba
 /// stopped.
 fn rootDescriptor(n: *const Inotify, id: WatchId) ?i32 {
     const watch = n.watches.getPtr(id) orelse return null;
-    for (n.wds.keys(), n.wds.values()) |wd, *registration| {
-        const owner = registration.owner(id) orelse continue;
-        if (path_cmp.eql(owner.path, watch.root)) return wd;
-    }
+    for (n.holdersAt(watch.root)) |holder| if (holder.watch == id) return holder.wd;
     return null;
+}
+
+/// What the watches have registered at `subject`.
+fn holdersAt(n: *const Inotify, subject: []const u8) []const Holder {
+    const holders = n.places.getPtr(subject) orelse return &.{};
+    return holders.items;
+}
+
+/// Whether the watch `id` has something registered at `place`.
+fn holds(place: *const Places.Node, id: WatchId) bool {
+    for (place.value.?.items) |holder| if (holder.watch == id) return true;
+    return false;
+}
+
+/// Whether the path of `place` still leads to everything the watch `id` has
+/// registered there. See `leadsTo`.
+fn stands(n: *const Inotify, place: *const Places.Node, id: WatchId) bool {
+    for (place.value.?.items) |holder| {
+        if (holder.watch == id and !n.leadsTo(place.path, holder.wd)) return false;
+    }
+    return true;
 }
 
 /// Whether the kernel still watches `dir` for a watch that is left, so
 /// that its count outlives the watch being removed. See
 /// `Budget.release`.
 fn stillCounted(n: *const Inotify, dir: []const u8) bool {
-    for (n.wds.values()) |registration| {
-        for (registration.owners.items) |owner| if (path_cmp.eql(owner.path, dir)) return true;
-    }
-    return false;
+    return n.holdersAt(dir).len != 0;
 }
 
 /// Whether `subject` is outside what the watch `id` is about, so no
@@ -913,8 +929,8 @@ fn freeOwners(n: *const Inotify, owners: []Owner) void {
 /// still below the root goes on changing under names that are not the
 /// watch's any more. The id stays until `remove`.
 fn retire(n: *Inotify, id: WatchId) void {
-    const watch = n.watches.get(id) orelse return;
-    n.removeWatchDescriptors(id);
+    const watch = n.watches.getPtr(id) orelse return;
+    n.removeWatchDescriptors(id, watch);
     n.budget.release(*const Inotify, stillCounted, watch.root, n);
 }
 
@@ -1000,7 +1016,7 @@ const Covered = enum {
 /// and saying so is the difference between a quiet subtree and a silent
 /// one. See `forgo`.
 fn cover(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) Batch.PushError!Covered {
-    const new = n.register(id, try n.gpa.dupe(u8, subject), .directory) catch |err| switch (err) {
+    const new = n.register(id, subject, .directory) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound, error.NotDir => return .gone,
         else => {
@@ -1013,23 +1029,23 @@ fn cover(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) B
 
 /// Reports the directory `subject`, below the root of `id`, as
 /// `lookout.Kind.unwatched` for `why`, and lets go of what the watch has on
-/// it and below it, so that what was reported is what is so. `subject` is not a
-/// path a registration owns.
+/// it and below it, so that what was reported is what is so. `subject` is not
+/// the path of a place: that is freed here.
 fn lose(n: *Inotify, io: Io, id: WatchId, subject: []const u8, why: lookout.Refusal, batch: *Batch) Batch.PushError!void {
     try batch.trouble(n.gpa, io, id, subject, why, .directory);
     n.forgetSubtree(id, subject);
     n.budget.forget(subject);
 }
 
-/// Has the watch `id` watch `watched`, which is a `target`, taking
-/// ownership of the path, and answers whether that is new to it.
-fn register(n: *Inotify, id: WatchId, watched: []u8, target: Target) contract.AddError!bool {
-    var kept = false;
-    defer if (!kept) n.gpa.free(watched);
+/// Has the watch `id` watch `watched`, which is a `target`, and answers
+/// whether that is new to it. The path is copied. On failure nothing is
+/// registered that was not, by lookout or by the kernel.
+fn register(n: *Inotify, id: WatchId, watched: []const u8, target: Target) contract.AddError!bool {
     // What was a directory when it was listed or reported can be a file by
     // now, and is then not what was meant.
     const only: u32 = if (target == .directory) linux.IN.ONLYDIR else 0;
     const wd = try n.kernelWatch(watched, n.mask | only);
+    const holder: Holder = .{ .watch = id, .wd = wd };
 
     // The kernel returns the existing descriptor when the same inode is
     // registered twice. Keep both caller watches attached to it.
@@ -1042,23 +1058,52 @@ fn register(n: *Inotify, id: WatchId, watched: []u8, target: Target) contract.Ad
             // change this has not read yet. The root keeps its name even
             // so: its own move, still to be read, ends the watch.
             if (path_cmp.eql(owner.path, watched) or n.rootedAt(owner.*) != null or n.leadsTo(owner.path, wd)) return false;
-            n.gpa.free(owner.path);
-            owner.path = watched;
-            kept = true;
+            const settled = try n.settle(watched, holder);
+            n.vacate(owner.path, holder);
+            owner.path = settled;
             return true;
         }
-        try registration.owners.append(n.gpa, .{ .watch = id, .path = watched });
-        kept = true;
+        try registration.owners.ensureUnusedCapacity(n.gpa, 1);
+        registration.owners.appendAssumeCapacity(.{ .watch = id, .path = try n.settle(watched, holder) });
         return true;
     }
 
     errdefer _ = linux.inotify_rm_watch(n.ifd, wd);
-    var owners: std.ArrayList(Owner) = .empty;
+    var owners: std.ArrayList(Owner) = try .initCapacity(n.gpa, 1);
     errdefer owners.deinit(n.gpa);
-    try owners.append(n.gpa, .{ .watch = id, .path = watched });
-    try n.wds.put(n.gpa, wd, .{ .owners = owners });
-    kept = true;
+    try n.wds.ensureUnusedCapacity(n.gpa, 1);
+    // The last that can fail: what follows puts the owner beside its holder.
+    owners.appendAssumeCapacity(.{ .watch = id, .path = try n.settle(watched, holder) });
+    n.wds.putAssumeCapacityNoClobber(wd, .{ .owners = owners });
     return true;
+}
+
+/// Puts `holder` at `subject` and answers the place's own copy of the path,
+/// which is there for as long as the holder is. On failure it is not there.
+fn settle(n: *Inotify, subject: []const u8, holder: Holder) Allocator.Error![]const u8 {
+    if (n.places.get(subject)) |place| {
+        try place.value.?.append(n.gpa, holder);
+        return place.path;
+    }
+    var holders: std.ArrayList(Holder) = try .initCapacity(n.gpa, 1);
+    errdefer holders.deinit(n.gpa);
+    holders.appendAssumeCapacity(holder);
+    const place = try n.places.put(n.gpa, subject, holders);
+    return place.path;
+}
+
+/// Takes `holder` from `subject`, its owner's path, which is freed when
+/// nothing else is registered there.
+fn vacate(n: *Inotify, subject: []const u8, holder: Holder) void {
+    const place = n.places.get(subject) orelse aegis.assert.never("an owner's path is a place");
+    const holders = &place.value.?;
+    const at = for (holders.items, 0..) |held, i| {
+        if (held.watch == holder.watch and held.wd == holder.wd) break i;
+    } else aegis.assert.never("an owner is a holder at its path");
+    _ = holders.swapRemove(at);
+    if (holders.items.len != 0) return;
+    holders.deinit(n.gpa);
+    n.places.remove(n.gpa, place);
 }
 
 /// The kernel's descriptor for what `subject` leads to: the one it already
@@ -1093,45 +1138,52 @@ fn leadsTo(n: *const Inotify, subject: []const u8, wd: i32) bool {
 /// Forgets a watch the kernel has already dropped.
 fn drop(n: *Inotify, wd: i32) void {
     var entry = n.wds.fetchSwapRemove(wd) orelse return;
-    entry.value.deinit(n.gpa);
+    for (entry.value.owners.items) |owner| n.vacate(owner.path, .{ .watch = owner.watch, .wd = wd });
+    entry.value.owners.deinit(n.gpa);
 }
 
-/// Drops one caller watch's ownership of `root` and everything below it.
-/// `root` is not a path a registration owns: those are freed here.
+/// Drops one caller watch's ownership of `root` and everything below it, at
+/// the cost of what is registered there. `root` can be a place's own path:
+/// it is not read once anything is freed.
 fn forgetSubtree(n: *Inotify, id: WatchId, root: []const u8) void {
-    var i: usize = 0;
-    while (i < n.wds.count()) {
-        const owner = n.wds.values()[i].owner(id);
-        if (owner != null and path_cmp.within(root, owner.?.path)) {
-            if (!n.removeOwner(i, id)) i += 1;
-        } else {
-            i += 1;
-        }
+    var below = n.places.below(root);
+    while (below.next()) |place| n.releaseAt(place, id);
+}
+
+/// Drops every kernel watch belonging to `watch`, one of the caller's, whose
+/// id is `id`: all of them are at its root or below it.
+fn removeWatchDescriptors(n: *Inotify, id: WatchId, watch: *const Watch) void {
+    if (watch.recursive) return n.forgetSubtree(id, watch.root);
+    // What is below the root is other watches'.
+    if (n.places.get(watch.root)) |place| n.releaseAt(place, id);
+}
+
+/// Drops what the watch `id` has at `place`, which goes with the last that
+/// any watch has there.
+fn releaseAt(n: *Inotify, place: *Places.Node, id: WatchId) void {
+    // From the last, so a removal moves in only a holder looked at already.
+    // While any is still to be looked at, the place is there.
+    var i: usize = place.value.?.items.len;
+    while (i > 0) {
+        i -= 1;
+        const holder = place.value.?.items[i];
+        if (holder.watch == id) n.release(holder.wd, id);
     }
 }
 
-/// Drops every kernel watch belonging to one of the caller's watches.
-fn removeWatchDescriptors(n: *Inotify, id: WatchId) void {
-    var i: usize = 0;
-    while (i < n.wds.count()) {
-        if (!n.removeOwner(i, id)) i += 1;
-    }
-}
-
-/// Removes `id`; answers whether the registration itself became empty.
-fn removeOwner(n: *Inotify, registration_index: usize, id: WatchId) bool {
-    const registration = &n.wds.values()[registration_index];
-    for (registration.owners.items, 0..) |owner, owner_index| {
-        if (owner.watch != id) continue;
-        n.gpa.free(owner.path);
-        _ = registration.owners.orderedRemove(owner_index);
-        if (registration.owners.items.len != 0) return false;
-        _ = linux.inotify_rm_watch(n.ifd, n.wds.keys()[registration_index]);
-        registration.deinit(n.gpa);
-        n.wds.swapRemoveAt(registration_index);
-        return true;
-    }
-    return false;
+/// Takes the watch `id` off the descriptor `wd`, and `wd` off the kernel
+/// when no other watch is on it.
+fn release(n: *Inotify, wd: i32, id: WatchId) void {
+    const registration = n.wds.getPtr(wd) orelse aegis.assert.never("a holder's descriptor is registered");
+    const at = for (registration.owners.items, 0..) |held, i| {
+        if (held.watch == id) break i;
+    } else aegis.assert.never("a holder is an owner of its descriptor");
+    const owner = registration.owners.orderedRemove(at);
+    n.vacate(owner.path, .{ .watch = id, .wd = wd });
+    if (registration.owners.items.len != 0) return;
+    _ = linux.inotify_rm_watch(n.ifd, wd);
+    registration.owners.deinit(n.gpa);
+    _ = n.wds.swapRemove(wd);
 }
 
 pub const test_access = if (builtin.is_test) struct {

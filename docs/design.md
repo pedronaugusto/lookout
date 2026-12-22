@@ -64,6 +64,7 @@ see which. A comptime check holds `supported` equal to what the union contains.
 | The events of one window; coalescing; what is held back; the ceiling | `Batch` |
 | Entries counted per directory, against `max_dir_entries` | `Budget` |
 | A registration per directory of a recursive watch (`kqueue`, polling) | `Tree` |
+| A registration per directory of a recursive watch (`inotify`) | `Inotify`: by kernel descriptor in `wds` and by path in `places`, which owns the paths; every change is made to both or to neither |
 | A directory's last listing, to name what changed by comparison | `Snapshot` (kept by `kqueue` and polling; `inotify` is told the name and keeps none) |
 | Which symbolic links a watch follows, by device and inode or volume and file id | `Links`, and nowhere else: no backend knows links exist |
 | What a pattern matches | sweep, through `CompiledFilter`; `Filter` is data a caller fills and owns nothing |
@@ -200,6 +201,16 @@ that the loop absorbs.
   watcher's, and failing it would leave every record behind it unread. One
   refused only for the moment has the tree walked again later, and `overflow`
   said again once it is whole.
+- **What `inotify` has registered is found by path without a pass over it.** A
+  record names a descriptor, and what it means is about a path: the directories
+  below one that moved, whether a watch still has the one an entry count is
+  for. `PathTree` keeps values by path with each directory linked to what is in
+  it, so either costs what is there. A map from watch and path alone, which is
+  what `Tree` has, finds one path and not what is below it; `Tree` links its
+  nodes to one another for that, and can, since each was listed in one that is
+  still there. Here a directory can go before what was below it is let go of,
+  and a watch can have two descriptors at one path until a record is read, so
+  the links are between paths and not between registrations.
 - **`ReadDirectoryChangesW` is read through a completion port** with one handle
   per watch, opened with `FILE_SHARE_DELETE` so watching a directory does not
   stop anyone deleting it. A completion port is not waitable by another loop,

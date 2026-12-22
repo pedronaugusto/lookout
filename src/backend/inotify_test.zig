@@ -8,6 +8,8 @@ const linux = std.os.linux;
 const lookout = @import("../lookout.zig");
 const ms = @import("../testing/timeout.zig").ms;
 const records = @import("inotify/records.zig");
+const path_cmp = @import("../path.zig");
+const gen = shakedown.gen;
 const Target = lookout.Target;
 const Inotify = @import("Inotify.zig");
 const read_buffer_len = 8192;
@@ -910,4 +912,430 @@ test "a watch whose file system is unmounted says so" {
         .{ .id = single, .kind = .removed, .path = file },
     });
     try expect.equal(@as(usize, 0), n.registrationCount());
+}
+
+/// Has the backend read every record on its queue, straight into the batch
+/// the next poll returns.
+fn readQueue(watcher: *lookout.Watcher, io: std.Io) !void {
+    const n = &watcher.impl.inotify;
+    // inotify queues an event as the call that caused it returns, so
+    // whatever the test did is all there to be read.
+    var bytes: [read_buffer_len]u8 align(@alignOf(linux.inotify_event)) = undefined;
+    while (true) {
+        const len = posix.read(n.ifd, &bytes) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        if (len == 0) return;
+        try Inotify.test_access.handleRead(n, io, bytes[0..len], &watcher.batch);
+    }
+}
+
+/// Fails when `twice`, the paths looked at for twice as many of something,
+/// is past twice `once` by more than an eighth: what every one of them adds
+/// to the cost of every other makes it nearer four times.
+fn expectLinear(what: []const u8, once: usize, twice: usize) !void {
+    if (twice * 4 > once * 9) std.debug.print("{s}: {d} paths looked at, and {d} for twice as many\n", .{ what, once, twice });
+    try std.testing.expect(once != 0);
+    try std.testing.expect(twice * 4 <= once * 9);
+}
+
+/// Makes, removes or renames the directories `in/<prefix>0` and on.
+fn eachBelow(dir: std.Io.Dir, comptime prefix: []const u8, count: usize, change: enum { make, remove, rename }) !void {
+    const io = std.testing.io;
+    for (0..count) |i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "in/" ++ prefix ++ "{d}", .{i});
+        switch (change) {
+            .make => try dir.createDirPath(io, name),
+            .remove => try dir.deleteDir(io, name),
+            .rename => {
+                var new_buf: [40]u8 = undefined;
+                try dir.rename(name, dir, try std.mem.print(&new_buf, "in/renamed-" ++ prefix ++ "{d}", .{i}), io);
+            },
+        }
+    }
+}
+
+test "registering twice as many directories looks at twice as many paths" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const Cost = struct { added: usize, admitted: usize, arrived: usize };
+    var costs: [2]Cost = undefined;
+    for (&costs, [_]usize{ 100, 200 }) |*cost, count| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var outside = testing.tmpDir(.{});
+        defer outside.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        try eachBelow(tmp.dir, "d", count, .make);
+        try eachBelow(outside.dir, "d", count, .make);
+
+        // By a new watch.
+        var before: usize = undefined;
+        {
+            var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+            defer watcher.deinit(io);
+            before = path_cmp.test_access.looks;
+            _ = try watcher.add(io, root, .{ .recursive = true });
+            cost.added = path_cmp.test_access.looks - before;
+            try expect.equal(count + 2, watcher.stats().registrations);
+        }
+
+        // By a filter that lets them in.
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore = &.{"in"} } });
+        try expect.equal(@as(usize, 1), watcher.stats().registrations);
+        before = path_cmp.test_access.looks;
+        try watcher.refilter(io, id, .{});
+        cost.admitted = path_cmp.test_access.looks - before;
+        try expect.equal(count + 2, watcher.stats().registrations);
+
+        // By a tree moved into the watched one.
+        try outside.dir.rename("in", tmp.dir, "arrived", io);
+        before = path_cmp.test_access.looks;
+        try readQueue(&watcher, io);
+        cost.arrived = path_cmp.test_access.looks - before;
+        try expect.equal(2 * count + 3, watcher.stats().registrations);
+    }
+    try expectLinear("added", costs[0].added, costs[1].added);
+    try expectLinear("admitted", costs[0].admitted, costs[1].admitted);
+    try expectLinear("arrived", costs[0].arrived, costs[1].arrived);
+}
+
+test "letting go of twice as many directories looks at twice as many paths" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    const Cost = struct { moved: usize, deleted: usize, lost: usize, removed: usize };
+    var costs: [2]Cost = undefined;
+    for (&costs, [_]usize{ 100, 200 }) |*cost, count| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const in = try below(root, "in");
+        defer gpa.free(in);
+        try tmp.dir.createDir(io, "in", .default_dir);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{ .recursive = true });
+        // Made while they are watched, so that the entries of each are
+        // counted too.
+        try eachBelow(tmp.dir, "d", count, .make);
+        try readQueue(&watcher, io);
+        try expect.equal(count + 2, watcher.stats().registrations);
+
+        // Each moved, and watched where it is now.
+        try eachBelow(tmp.dir, "d", count, .rename);
+        var before = path_cmp.test_access.looks;
+        try readQueue(&watcher, io);
+        cost.moved = path_cmp.test_access.looks - before;
+        try expect.equal(count + 2, watcher.stats().registrations);
+
+        // Each deleted.
+        try eachBelow(tmp.dir, "renamed-d", count, .remove);
+        before = path_cmp.test_access.looks;
+        try readQueue(&watcher, io);
+        cost.deleted = path_cmp.test_access.looks - before;
+        try expect.equal(@as(usize, 2), watcher.stats().registrations);
+
+        // Each deleted, and the records of it lost.
+        try eachBelow(tmp.dir, "l", count, .make);
+        try readQueue(&watcher, io);
+        try eachBelow(tmp.dir, "l", count, .remove);
+        before = path_cmp.test_access.looks;
+        try loseQueue(&watcher, io);
+        cost.lost = path_cmp.test_access.looks - before;
+        try expect.equal(@as(usize, 2), watcher.stats().registrations);
+
+        // The watch removed, and another left on all of them but the root.
+        try eachBelow(tmp.dir, "k", count, .make);
+        try readQueue(&watcher, io);
+        _ = try watcher.add(io, in, .{ .recursive = true });
+        before = path_cmp.test_access.looks;
+        watcher.remove(io, id);
+        cost.removed = path_cmp.test_access.looks - before;
+        try expect.equal(count + 1, watcher.stats().registrations);
+    }
+    try expectLinear("moved", costs[0].moved, costs[1].moved);
+    try expectLinear("deleted", costs[0].deleted, costs[1].deleted);
+    try expectLinear("lost", costs[0].lost, costs[1].lost);
+    try expectLinear("removed", costs[0].removed, costs[1].removed);
+}
+
+test "a queue overflow costs each watch its own registrations" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var costs: [2]usize = undefined;
+    for (&costs, [_]usize{ 100, 200 }) |*cost, count| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        try eachBelow(tmp.dir, "d", count, .make);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        for (0..count) |i| {
+            var name_buf: [32]u8 = undefined;
+            const watched = try below(root, try std.mem.print(&name_buf, "in/d{d}", .{i}));
+            defer gpa.free(watched);
+            _ = try watcher.add(io, watched, .{ .recursive = true });
+        }
+        const before = path_cmp.test_access.looks;
+        try loseQueue(&watcher, io);
+        cost.* = path_cmp.test_access.looks - before;
+        try expect.equal(count, watcher.stats().registrations);
+    }
+    try expectLinear("overflowed", costs[0], costs[1]);
+}
+
+/// Fails unless what the backend has by path is what putting each of its
+/// registrations in anew would make it: one holder for every owner, at the
+/// owner's path, and nothing else.
+fn expectIndexed(watcher: *const lookout.Watcher) !void {
+    const testing = std.testing;
+    const n = &watcher.impl.inotify;
+    var owners: usize = 0;
+    for (n.wds.keys(), n.wds.values()) |wd, registration| {
+        try testing.expect(registration.owners.items.len != 0);
+        for (registration.owners.items) |owner| {
+            owners += 1;
+            const watch = n.watches.getPtr(owner.watch) orelse return error.OwnerIsNoWatch;
+            try testing.expect(path_cmp.within(watch.root, owner.path));
+            const place = n.places.get(owner.path) orelse return error.OwnerHasNoPlace;
+            // The place's own copy of the path, and the only one.
+            try testing.expect(place.path.ptr == owner.path.ptr);
+            var held: usize = 0;
+            for (place.value.?.items) |holder| {
+                if (holder.watch == owner.watch and holder.wd == wd) held += 1;
+            }
+            try expect.equal(@as(usize, 1), held);
+        }
+    }
+    var holders: usize = 0;
+    var places = n.places.all();
+    while (places.next()) |place| {
+        try testing.expect(place.value.?.items.len != 0);
+        holders += place.value.?.items.len;
+    }
+    try expect.equal(owners, holders);
+    try testing.expect(n.places.sound());
+}
+
+test "two registrations at one path, and two paths of one registration, are each let go of alone" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, "again", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "x" });
+    try tmp.dir.hardLink("one", tmp.dir, "two", io, .{});
+    const again = try below(root, "again");
+    defer gpa.free(again);
+    const one = try below(root, "one");
+    defer gpa.free(one);
+    const two = try below(root, "two");
+    defer gpa.free(two);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const n = &watcher.impl.inotify;
+    const id = try watcher.add(io, root, .{ .recursive = true });
+
+    // The directory made again is found by a walk before the record of the
+    // first one's going is read.
+    try tmp.dir.deleteDir(io, "again");
+    try tmp.dir.createDir(io, "again", .default_dir);
+    try watcher.refilter(io, id, .{});
+    try expect.equal(@as(usize, 3), n.registrationCount());
+    try expect.equal(@as(usize, 2), n.places.getPtr(again).?.items.len);
+    try expectIndexed(&watcher);
+    try readQueue(&watcher, io);
+    try expect.equal(@as(usize, 2), n.registrationCount());
+    try expect.equal(@as(usize, 1), n.places.getPtr(again).?.items.len);
+    try expectIndexed(&watcher);
+
+    const first = try watcher.add(io, one, .{});
+    const second = try watcher.add(io, two, .{});
+    try expect.equal(@as(usize, 3), n.registrationCount());
+    try expectIndexed(&watcher);
+    watcher.remove(io, first);
+    try expect.equal(@as(usize, 3), n.registrationCount());
+    try testing.expect(n.places.get(one) == null);
+    try expectIndexed(&watcher);
+    watcher.remove(io, second);
+    try expect.equal(@as(usize, 2), n.registrationCount());
+    try expectIndexed(&watcher);
+}
+
+test "any run of changes leaves the same registrations by path as by descriptor" {
+    try shakedown.check(std.testing.allocator, {}, anyChanges, .{ .cases = 64 });
+}
+
+fn anyChanges(_: void, c: *shakedown.Case) !void {
+    const s = c.source;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // So few that each is made again, moved onto another and watched twice.
+    const names = [_][]const u8{ "a", "a/a", "a/a/b", "a/b", "b", "b/a", "b/a/b", "b/b" };
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "a/a/b");
+    try tmp.dir.createDirPath(io, "b");
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const outer = try watcher.add(io, root, .{ .recursive = true });
+    var inner: [3]?lookout.WatchId = @splat(null);
+
+    var steps: usize = 0;
+    while (steps < 40 and s.more(16)) : (steps += 1) {
+        const name = gen.oneOf(s, []const u8, &names);
+        switch (gen.intRange(s, u8, 0, 8)) {
+            0, 1 => try tmp.dir.createDirPath(io, name),
+            2 => try tmp.dir.deleteTree(io, name),
+            3, 4 => {
+                const to = gen.oneOf(s, []const u8, &names);
+                // Not into itself.
+                if (!path_cmp.within(name, to)) tmp.dir.rename(name, tmp.dir, to, io) catch |err| switch (err) {
+                    error.FileNotFound, error.DirNotEmpty => {},
+                    else => return err,
+                };
+            },
+            5 => {
+                const slot = &inner[gen.intRange(s, usize, 0, inner.len - 1)];
+                if (slot.*) |id| {
+                    watcher.remove(io, id);
+                    slot.* = null;
+                } else {
+                    const watched = try below(root, name);
+                    defer gpa.free(watched);
+                    slot.* = watcher.add(io, watched, .{ .recursive = gen.boolean(s) }) catch |err| switch (err) {
+                        error.FileNotFound, error.PathAlreadyWatched => null,
+                        else => return err,
+                    };
+                }
+            },
+            6 => {
+                const ignored: []const []const u8 = if (gen.boolean(s)) &.{"b"} else &.{};
+                try watcher.refilter(io, outer, .{ .ignore = ignored });
+            },
+            7 => try loseQueue(&watcher, io),
+            else => try readQueue(&watcher, io),
+        }
+        try expectIndexed(&watcher);
+    }
+}
+
+test "a failed allocation leaves the same registrations by path as by descriptor" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "in/a/b");
+    try tmp.dir.createDir(io, "out", .default_dir);
+    const in = try below(root, "in");
+    defer gpa.free(in);
+
+    var failing = testing.FailingAllocator.init(gpa, .{});
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    // The backend's own allocations, each of which fails in its turn, and
+    // every one after it.
+    const n = &watcher.impl.inotify;
+    n.gpa = failing.allocator();
+    n.budget.gpa = failing.allocator();
+    const never = std.math.maxInt(usize);
+
+    // A watch, one inside it on what it leaves out, and then the first let
+    // in there too, so that each descriptor has two owners.
+    var outer: ?lookout.WatchId = null;
+    var after: usize = 0;
+    while (outer == null) : (after += 1) {
+        failing.fail_index = failing.alloc_index + after;
+        const answer = watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore = &.{"in"} } });
+        failing.fail_index = never;
+        if (answer) |id| outer = id else |err| {
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 0), n.registrationCount());
+        }
+        try expectIndexed(&watcher);
+    }
+    try expect.equal(@as(usize, 2), n.registrationCount());
+
+    var inner: ?lookout.WatchId = null;
+    after = 0;
+    while (inner == null) : (after += 1) {
+        failing.fail_index = failing.alloc_index + after;
+        const answer = watcher.add(io, in, .{ .recursive = true });
+        failing.fail_index = never;
+        if (answer) |id| inner = id else |err| {
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 2), n.registrationCount());
+        }
+        try expectIndexed(&watcher);
+    }
+    try expect.equal(@as(usize, 5), n.registrationCount());
+
+    after = 0;
+    while (true) : (after += 1) {
+        failing.fail_index = failing.alloc_index + after;
+        const answer = watcher.refilter(io, outer.?, .{});
+        failing.fail_index = never;
+        try expectIndexed(&watcher);
+        try expect.equal(@as(usize, 5), n.registrationCount());
+        if (answer) |_| break else |err| try expect.equal(error.OutOfMemory, err);
+    }
+
+    // A directory moved out of the inner watch, and back, with one made and
+    // deleted beside it: the records read, and then lost.
+    var turn: usize = 0;
+    for ([_]bool{ false, true }) |lost| {
+        after = 0;
+        while (true) : (after += 1) {
+            turn += 1;
+            if (turn % 2 == 1) {
+                try tmp.dir.rename("in/a", tmp.dir, "out/a", io);
+                try tmp.dir.createDirPath(io, "in/made");
+            } else {
+                try tmp.dir.rename("out/a", tmp.dir, "in/a", io);
+                try tmp.dir.deleteDir(io, "in/made");
+            }
+            failing.has_induced_failure = false;
+            failing.fail_index = failing.alloc_index + after;
+            const answer = if (lost) loseQueue(&watcher, io) else readQueue(&watcher, io);
+            failing.fail_index = never;
+            if (answer) |_| {} else |err| try expect.equal(error.OutOfMemory, err);
+            try expectIndexed(&watcher);
+            const failed = failing.has_induced_failure;
+            // What a failed read had left of its records is lost with it.
+            if (failed) try loseQueue(&watcher, io);
+            try expectIndexed(&watcher);
+            // The root, in, out, a and a/b, and the one made.
+            try expect.equal(5 + turn % 2, n.registrationCount());
+            if (!failed) break;
+        }
+        try testing.expect(after != 0);
+    }
 }

@@ -7,7 +7,7 @@
 //! nor `inotify` recurses on its own.
 //!
 //! The `kqueue` and `poll` backends share this; `inotify` keeps its own
-//! table keyed by the kernel's watch descriptors.
+//! table keyed by the kernel's watch descriptors, with one by path beside it.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;

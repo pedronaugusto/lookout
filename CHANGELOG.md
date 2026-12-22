@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The documentation of `RootMove.silent` and `reportsRootMove` says what a Windows watch does once its root was moved: the next change below it ends the watch as `unwatched`. It said the watch goes on under the new name.
 - On FSEvents, a rename that changes only the case of a name (`mv readme.md README.md`) on a volume that takes any case, as a Mac's own is, is one `renamed` with its old name in `from`. Each spelling was reported by itself, and the old one never as gone.
 - On FSEvents, a directory deleted while a new recursive watch is still walking its tree is no longer taken for a mounted volume. The watch said `overflow`, gave no checkpoint from then on, and refused one it was to resume from with `error.InvalidCheckpoint`.
+- On `inotify`, a large tree takes time in proportion to the directories a call or a change is about, where some took it in proportion to the square of them: a `refilter` that lets directories in, a tree whose directories are deleted or moved, an `overflow`, and removing one of two watches that overlap. Forgetting how many entries a directory held is quicker the same way on every backend that counts them.
 
 ## [0.9.0] - 2026-12-22
 
