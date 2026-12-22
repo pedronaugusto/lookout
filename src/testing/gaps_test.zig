@@ -826,8 +826,7 @@ test "a root refused for the moment keeps its watch, said once, and what changed
         wait.hurry(&watcher);
         try wait.seen(&watcher, try told(&watcher, io, made, .created));
         switch (watcher.impl) {
-            inline .poll, .kqueue => |*impl| try expect.equal(@as(usize, 0), impl.tree.postponed.count()),
-            else => unreachable, // unreachable: the two the test names
+            inline else => |*impl| if (@hasField(@TypeOf(impl.*), "tree")) try expect.equal(@as(usize, 0), impl.tree.postponed.count()),
         }
     }
 }

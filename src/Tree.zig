@@ -877,14 +877,14 @@ fn adopt(
     t: *Tree,
     io: Io,
     watch: WatchId,
-    parent: NodeId,
+    parent: ?NodeId,
     root: []const u8,
     told: bool,
     batch: *Batch,
     added: *std.ArrayList(NodeId),
 ) ScanError!bool {
     // Each directory still to register, with the node it was listed in.
-    const Found = struct { path: []u8, parent: NodeId };
+    const Found = struct { path: []u8, parent: ?NodeId };
     var frontier: std.ArrayList(Found) = .empty;
     defer {
         for (frontier.items) |found| t.gpa.free(found.path);
@@ -916,8 +916,9 @@ fn adopt(
                             t.gpa.free(owned);
                             return false;
                         }
-                        try t.postpone(io, above, batch);
-                        t.nodes.get(above).?.snapshot.forget(t.gpa, std.Io.Dir.path.basename(owned));
+                        // Below `root`, it was listed in a node made here.
+                        try t.postpone(io, above.?, batch);
+                        t.nodes.get(above.?).?.snapshot.forget(t.gpa, std.Io.Dir.path.basename(owned));
                     } else if (err != error.FileNotFound) {
                         try batch.trouble(t.gpa, io, watch, owned, .directory);
                     }
@@ -1189,7 +1190,8 @@ test "a failed tree adoption releases every unregistered path" {
             defer added.deinit(gpa);
             var batch: Batch = .init(.{});
             defer batch.deinit(gpa);
-            if (tree.adopt(io, .fromRaw(0), null, root, &batch, &added)) |_| {
+            if (tree.adopt(io, .fromRaw(0), null, root, true, &batch, &added)) |whole| {
+                try testing.expect(whole);
                 succeeded = true;
             } else |err| try expect.equal(error.OutOfMemory, err);
         }
