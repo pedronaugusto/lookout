@@ -2095,11 +2095,14 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
             if (entry.kind == .directory and s.stream.scope == .tree) {
                 const name = try s.f.gpa.dupeSentinel(u8, entry.path, 0);
                 defer s.f.gpa.free(name);
-                const device = Volume.deviceOf(name) orelse {
+                const device = Volume.deviceOf(name) catch {
                     try s.crosses(entry.path);
                     return .over;
                 };
-                if (device != s.stream.volume.device) try s.crosses(entry.path);
+                // Gone since the listing is no mount. It is remembered all
+                // the same: it was there, and the record of its removal is
+                // still to come.
+                if (device) |on| if (on != s.stream.volume.device) try s.crosses(entry.path);
             }
             trace.log("fsevents seed remembered {s}", .{entry.path});
             try s.f.rememberInitial(s.io, s.stream, entry.path, entry.meta);

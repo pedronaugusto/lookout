@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Watcher.init` with `Options.history` that runs out of memory for the history releases the backend it had made: its descriptor on `kqueue` and `inotify`, its buffers and pipe on FSEvents.
 - `Watcher.remove` after a `poll` that failed or was canceled drops what that `poll` had gathered for the watch. The next `poll` returned it, under an id the caller had let go of.
 - The documentation of `RootMove.silent` and `reportsRootMove` says what a Windows watch does once its root was moved: the next change below it ends the watch as `unwatched`. It said the watch goes on under the new name.
+- On FSEvents, a directory deleted while a new recursive watch is still walking its tree is no longer taken for a mounted volume. The watch said `overflow`, gave no checkpoint from then on, and refused one it was to resume from with `error.InvalidCheckpoint`.
 
 ## [0.9.0] - 2026-12-22
 

@@ -167,6 +167,63 @@ test "what FSEvents names and lookout cannot look into is told of its watch, and
     try expectTold(&watcher, id, .overflow, root);
 }
 
+/// Deletes the folder `gone` at the call it is planned for.
+const Vanishing = struct {
+    dir: Io.Dir,
+    deleted: bool = false,
+    hook: shakedown.Hook = .{ .run = vanish },
+
+    fn vanish(hook: *shakedown.Hook, io: Io) void {
+        const v: *Vanishing = @fieldParentPtr("hook", hook);
+        v.deleted = if (v.dir.deleteDir(io, "gone")) |_| true else |_| false;
+    }
+};
+
+test "a directory gone between its listing and the look at its device is no mount" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "gone");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const gone = try std.Io.Dir.path.join(gpa, &.{ root, "gone" });
+    defer gpa.free(gone);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+
+    // The walk opens the root to list it, and the filter opens it again for
+    // its ignore files at the first entry of that listing: between the two
+    // and the look at the entry's device.
+    var vanishing: Vanishing = .{ .dir = tmp.dir };
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirOpenDir, .n = 2, .path = .{ .exact = root } } },
+        .fault = .{ .call = .{ .hook = &vanishing.hook } },
+    }} });
+    defer fio.deinit();
+    try f.seedWhole(fio.io(), &watcher.batch);
+    try testing.expect(vanishing.deleted);
+
+    // Nothing was lost, and the stream is the one the watch had.
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+    try testing.expect(f.streams.get(id).? == stream);
+    try testing.expect(!f.owes());
+
+    // It was listed, so its removal is told.
+    try testing.expect(f.known.contains(.{ .id = id, .path = gone }));
+    try synthesize(gpa, stream, &.{.{ .path = gone, .flags = flag.item_removed | flag.item_is_dir }});
+    try access.drain(f, io, &watcher.batch);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expectTold(&watcher, id, .removed, gone);
+}
+
 /// Fails unless the watcher's batch holds a `kind` at `path` for `id`.
 fn expectTold(watcher: *const lookout.Watcher, id: WatchId, kind: lookout.Kind, path: []const u8) !void {
     for (watcher.batch.events.items) |event| {

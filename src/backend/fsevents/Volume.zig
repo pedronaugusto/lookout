@@ -47,11 +47,16 @@ pub fn readIdentity(cs: *const CoreServices, name: [*:0]const u8, device: i32) ?
     return .{ .volume = std.fmt.bytesToHex(volume.uuid, .lower), .log = std.fmt.bytesToHex(cs.CFUUIDGetUUIDBytes(log).bytes, .lower) };
 }
 
-pub fn deviceOf(name: [*:0]const u8) ?i32 {
+/// The device `name` is on, or null when nothing is there. An error is the
+/// system not saying, and no answer about either.
+pub fn deviceOf(name: [*:0]const u8) error{Unexpected}!?i32 {
     var attrs: AttrList = .{ .common = 0x2 }; // DEVID
     var result: extern struct { len: u32, device: i32 } = undefined;
     // getattrlist(2) writes the attribute buffer where it answers 0
-    if (getattrlist(name, &attrs, &result, @sizeOf(@TypeOf(result)), 0) != 0) return null;
+    if (getattrlist(name, &attrs, &result, @sizeOf(@TypeOf(result)), 0) != 0) return switch (std.c.errno(-1)) {
+        .NOENT, .NOTDIR => null,
+        else => error.Unexpected,
+    };
     return result.device;
 }
 
