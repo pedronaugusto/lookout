@@ -1600,7 +1600,10 @@ fn reportPlain(
             trace.log("fsevents push removed path={s}", .{record.path});
             try batch.push(f.gpa, io, record.id, record.path, .removed, record.target());
             f.forget(record.id, record.path);
-            if (record.target() == .directory) f.forgetSubtree(record.id, record.path);
+            if (record.target() == .directory) {
+                f.forgetSubtree(record.id, record.path);
+                f.budget.forget(record.path);
+            }
             try f.recount(io, batch, record.path, .vanished, stream);
         } else {
             trace.log("fsevents drop gone-unknown path={s}", .{record.path});

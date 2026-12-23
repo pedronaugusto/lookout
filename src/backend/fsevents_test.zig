@@ -670,6 +670,48 @@ test "files moved in and out in one delivery are each looked at a fixed number o
     try testing.expect(looks[1] <= 2 * looks[0]);
 }
 
+test "a directory that is gone leaves no entry count behind" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const dirs = 8;
+    var name: [32]u8 = undefined;
+    for (0..dirs) |i| try tmp.dir.createDirPath(io, try std.mem.print(&name, "seeded-{d}/in", .{i}));
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try expect.equal(@as(usize, 1 + 2 * dirs), f.budget.counts.count());
+
+    // Those there when the watch was added, and those made since.
+    for ([_][]const u8{ "seeded", "made" }) |kind| {
+        for (0..dirs) |i| {
+            const dir = try std.mem.print(&name, "{s}-{d}", .{ kind, i });
+            const path = try std.Io.Dir.path.join(gpa, &.{ root, dir });
+            defer gpa.free(path);
+            if (std.mem.eql(u8, kind, "made")) {
+                try tmp.dir.createDirPath(io, dir);
+                try synthesize(gpa, stream, &.{.{ .path = path, .flags = flag.item_created | flag.item_is_dir }});
+                try access.drain(f, io, &watcher.batch);
+                try expect.equal(@as(usize, 2), f.budget.counts.count());
+            }
+            try tmp.dir.deleteTree(io, dir);
+            try synthesize(gpa, stream, &.{.{ .path = path, .flags = flag.item_removed | flag.item_is_dir }});
+            try access.drain(f, io, &watcher.batch);
+        }
+        try expect.equal(@as(usize, 1), f.budget.counts.count());
+        try expect.equal(@as(?usize, 0), f.budget.count(root));
+    }
+}
+
 test "the entry budget is one directory's, with every creation delivered" {
     // The FSEvents half of the claim in src/testing/gaps_test.zig ("the entry
     // budget is one directory's, not a whole recursive watch's"): twelve
