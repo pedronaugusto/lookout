@@ -10,6 +10,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - With `follow_symlinks`, a link whose own name the filter leaves out is now followed when it appears, looked at again when it changes, and let go of when it goes. A watch can report changes it did not report before: with `only = &.{"**/*.zig"}`, those to `.zig` files below a link made after the watch was added. Only links there when it was added were followed. The link itself is still not reported, it counts toward `max_followed_links`, and a link that `ignore` names is not followed.
 - On FSEvents, a `poll` that reads many files moved into or out of a watch at once looks at each a fixed number of times. It looked at each again for every other one moved with it, thousands of times over in a large move, and answered no cancel until it was done.
+- Pins airlock 0.8.3, reactor 0.10.4, strand 0.16.2 and sweep 0.4.5.
 
 ### Fixed
 
@@ -21,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `kqueue`, a directory whose own name the filter leaves out, walked for what it wants below, is not reported when it is deleted or moved, or when its metadata changes. With `only = &.{"**/*.zig"}` every directory deleted was a `removed`.
 - On `inotify`, a large tree takes time in proportion to the directories a call or a change is about, where some took it in proportion to the square of them: a `refilter` that lets directories in, a tree whose directories are deleted or moved, an `overflow`, and removing one of two watches that overlap. Forgetting how many entries a directory held is quicker the same way on every backend that counts them.
 - On `inotify`, a file or directory moved out of a watch is reported `removed`, and a link let go of, within a moment also by a `poll` with no timeout. It waited there until something else changed.
+- With `Filter.ignore_files`, an ignore file that begins with a UTF-8 byte order mark keeps its first pattern, as in git: the mark was read as part of it, so that line matched nothing.
 
 ## [0.9.0] - 2026-12-22
 
