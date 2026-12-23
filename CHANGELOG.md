@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-23
+
 ### Changed
 
 - With `follow_symlinks`, a link whose own name the filter leaves out is now followed when it appears, looked at again when it changes, and let go of when it goes. A watch can report changes it did not report before: with `only = &.{"**/*.zig"}`, those to `.zig` files below a link made after the watch was added. Only links there when it was added were followed. The link itself is still not reported, it counts toward `max_followed_links`, and a link that `ignore` names is not followed.
