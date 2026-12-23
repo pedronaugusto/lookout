@@ -900,15 +900,18 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
 }
 
 /// Transfers deferred changes after poll has reset the previous delivery.
+/// What was transferred leaves the queue in one move, at the end or where a
+/// push fails, so a long queue costs its length.
 /// A failed transfer keeps the source for retry.
 pub fn flush(b: *Batch, gpa: Allocator, io: Io) PushError!void {
-    while (b.deferred.items.len != 0) {
-        const t = b.deferred.items[0];
+    var done: usize = 0;
+    defer b.deferred.replaceRangeAssumeCapacity(0, done, &.{});
+    while (done < b.deferred.items.len) : (done += 1) {
+        const t = b.deferred.items[done];
         if (t.refusal) |why|
             try b.unwatched(gpa, io, t.id, t.path, why, t.target)
         else
             try b.pushDetail(gpa, io, t.id, t.path, t.kind, t.from, t.target);
-        _ = b.deferred.orderedRemove(0);
         gpa.free(t.path);
         if (t.from) |from| gpa.free(from);
     }
@@ -1882,6 +1885,58 @@ test "distinct canonical case spellings are distinct events" {
     try b.push(gpa, io, .fromRaw(0), "/tmp/notes.txt", .removed, .file);
 
     try expect.equal(@as(usize, 2), b.events.items.len);
+}
+
+test "a flush takes what it transferred out of the queue at once, also where it fails part way" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const changes = 40;
+    // The queue as each allocation of a flush finds it.
+    const Watching = struct {
+        b: *const Batch,
+        shortest: usize = std.math.maxInt(usize),
+        left: usize,
+
+        fn allocator(w: *@This()) Allocator {
+            return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const w: *@This() = @ptrCast(@alignCast(ctx)); // safe: `allocator` hands out a Watching as the context
+            w.shortest = @min(w.shortest, w.b.deferred.items.len);
+            if (w.left == 0) return null;
+            w.left -= 1;
+            return testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            testing.allocator.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var part_way = false;
+    var allowed: usize = 0;
+    while (true) : (allowed += 1) {
+        var b = Batch.init(.{});
+        defer b.deinit(gpa);
+        var name: [32]u8 = undefined;
+        for (0..changes) |i| try b.deferChange(gpa, io, .fromRaw(0), try std.mem.print(&name, "/tmp/{d}", .{i}), .removed, null, .file);
+        var watching: Watching = .{ .b = &b, .left = allowed };
+        const whole = if (b.flush(watching.allocator(), io)) |_| true else |err| fail: {
+            try expect.equal(error.OutOfMemory, err);
+            break :fail false;
+        };
+        try expect.equal(changes, watching.shortest);
+        if (!whole) {
+            const left = b.deferred.items.len;
+            try testing.expect(left > 0);
+            if (left < changes) part_way = true;
+            // The ones left are the last, still in order.
+            for (b.deferred.items, changes - left..) |change, i| try testing.expectEqualStrings(try std.mem.print(&name, "/tmp/{d}", .{i}), change.path);
+            try b.flush(gpa, io);
+        }
+        try expect.equal(@as(usize, 0), b.deferred.items.len);
+        try expect.equal(changes, b.events.items.len);
+        if (whole) break;
+    }
+    try testing.expect(part_way);
 }
 
 test "a failed batch flush leaves trouble queued for the retry" {

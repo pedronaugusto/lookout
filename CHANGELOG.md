@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The first `poll` after an `add` that resumes from a checkpoint takes time in proportion to the changes made meanwhile. With tens of thousands of files gone, it spent most of it moving the rest of the queue up by one for each.
+
 ## [0.9.1] - 2026-12-23
 
 ### Changed
