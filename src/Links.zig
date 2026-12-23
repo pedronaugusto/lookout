@@ -27,6 +27,7 @@ const CompiledFilter = @import("CompiledFilter.zig");
 const airlock = @import("airlock");
 const names = @import("identity.zig");
 const path_cmp = @import("path.zig");
+const PathTree = @import("path/tree.zig").PathTree;
 const refusal = @import("refusal.zig");
 const types = @import("types.zig");
 const walk = @import("walk.zig");
@@ -88,8 +89,9 @@ identity: ?Identity,
 followed: std.ArrayList(*Link) = .empty,
 /// Links seen and not followed: they lead to no directory, or to one the
 /// watch reaches another way. Each is looked at again when it changes,
-/// and all of them whenever a followed link is let go. Owned.
-idle: std.ArrayList([]u8) = .empty,
+/// and all of them whenever a followed link is let go. By directory, so that
+/// a change costs a lookup and the links at and below its name.
+idle: PathTree(void) = .empty,
 /// A change went unread, or reading one failed half way: every link is
 /// looked at again on the next `settle`.
 stale: bool = false,
@@ -206,7 +208,6 @@ pub fn create(gpa: Allocator, io: Io, owner: WatchId, root: []const u8, filter: 
 pub fn destroy(l: *Links, io: Io, host: *Host) void {
     while (l.followed.items.len != 0) l.unfollow(io, host, l.followed.items[l.followed.items.len - 1]);
     l.followed.deinit(l.gpa);
-    for (l.idle.items) |item| l.gpa.free(item);
     l.idle.deinit(l.gpa);
     l.filter.deinit();
     l.gpa.free(l.root);
@@ -474,29 +475,21 @@ fn unfollow(l: *Links, io: Io, host: *Host, link: *Link) void {
 
 fn remember(l: *Links, subject: []const u8) Allocator.Error!void {
     if (l.isIdle(subject)) return;
-    const owned = try l.gpa.dupe(u8, subject);
-    errdefer l.gpa.free(owned);
-    try l.idle.append(l.gpa, owned);
+    _ = try l.idle.put(l.gpa, subject, {});
 }
 
 fn isIdle(l: *const Links, subject: []const u8) bool {
-    for (l.idle.items) |item| if (path_cmp.eql(item, subject)) return true;
-    return false;
+    return l.idle.get(subject) != null;
 }
 
 /// Forgets the idle links at `subject`, or at and below it.
 fn wake(l: *Links, subject: []const u8, below: bool) void {
-    var i: usize = 0;
-    while (i < l.idle.items.len) {
-        const item = l.idle.items[i];
-        const named = if (below) path_cmp.within(subject, item) else path_cmp.eql(subject, item);
-        if (!named) {
-            i += 1;
-            continue;
-        }
-        l.gpa.free(item);
-        _ = l.idle.swapRemove(i);
+    if (!below) {
+        if (l.idle.get(subject)) |node| l.idle.remove(l.gpa, node);
+        return;
     }
+    var gone = l.idle.below(subject);
+    while (gone.next()) |node| l.idle.remove(l.gpa, node);
 }
 
 /// Whether a followed link still leads where it was followed to, and is
@@ -552,12 +545,10 @@ fn recheck(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8, b
 fn retry(l: *Links, io: Io, host: *Host, batch: *Batch) Error!void {
     var waited = l.idle;
     l.idle = .empty;
-    defer {
-        for (waited.items) |item| l.gpa.free(item);
-        waited.deinit(l.gpa);
-    }
-    for (waited.items) |item| {
-        if (try l.follow(io, host, batch, item)) |link| try l.followBelow(io, host, batch, link.path);
+    defer waited.deinit(l.gpa);
+    var each = waited.all();
+    while (each.next()) |node| {
+        if (try l.follow(io, host, batch, node.path)) |link| try l.followBelow(io, host, batch, link.path);
     }
 }
 
@@ -701,6 +692,59 @@ test "a link is followed only into a directory the watch does not reach" {
     const out = try std.Io.Dir.path.join(gpa, &.{ root, "out" });
     defer gpa.free(out);
     try expect.equal(Verdict.full, try l.consider(io, out));
+}
+
+test "a link that is not followed costs the same to find among many as among few" {
+    const sep = std.Io.Dir.path.sep_str;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const Unused = struct {
+        fn issue(_: *Host) Host.IssueError!WatchId {
+            unreachable;
+        }
+        fn register(_: Io, _: *Host, _: *Link) Host.RegisterError!void {
+            unreachable;
+        }
+        fn unregister(_: Io, _: *Host, _: WatchId) void {}
+    };
+    var unused: Host = .{ .issue_fn = Unused.issue, .register_fn = Unused.register, .unregister_fn = Unused.unregister };
+
+    var cost: [2]usize = undefined;
+    for ([_]usize{ 16, 256 }, &cost) |links, *looks| {
+        const l = (try create(gpa, io, .fromRaw(0), root, .none, .{}, null, 64)) orelse return error.SkipZigTest;
+        defer l.destroy(io, &unused);
+        for (0..links) |i| {
+            const subject = try gpa.print("{s}" ++ sep ++ "d{d}" ++ sep ++ "link", .{ root, i });
+            defer gpa.free(subject);
+            for (0..2) |_| try l.remember(subject);
+        }
+        try expect.equal(links, l.idle.count());
+        const paths = .{
+            .file = try std.Io.Dir.path.join(gpa, &.{ root, "file" }),
+            .link = try std.Io.Dir.path.join(gpa, &.{ root, "d1", "link" }),
+            .dir = try std.Io.Dir.path.join(gpa, &.{ root, "d2" }),
+        };
+        defer inline for (.{ paths.file, paths.link, paths.dir }) |path| gpa.free(path);
+
+        const before = path_cmp.test_access.looks;
+        try std.testing.expect(!l.isIdle(paths.file) and l.isIdle(paths.link));
+        l.wake(paths.file, true);
+        l.wake(paths.dir, false);
+        try expect.equal(links, l.idle.count());
+        // A link by its own name, and one by that of the directory it is in.
+        l.wake(paths.link, false);
+        try expect.equal(links - 1, l.idle.count());
+        l.wake(paths.dir, true);
+        try expect.equal(links - 2, l.idle.count());
+        looks.* = path_cmp.test_access.looks - before;
+        try std.testing.expect(l.idle.sound());
+    }
+    // A hash that lands beside another costs a comparison or two.
+    try std.testing.expect(cost[1] <= 2 * cost[0]);
 }
 
 test "one directory has one identity by every name, and another has its own" {

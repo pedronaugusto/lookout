@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a file that was there when the watch was added and is deleted is looked up once, not twice.
 - On `inotify`, a directory made or moved below a recursive watch, or let in by a new filter, is listed once and not twice.
 - With `settle` or `debounce`, a `poll` that wakes before anything held back is due looks at none of it. It went over all of it twice each time.
+- With `follow_symlinks`, a change costs the same however many links the tree holds that are not followed. Each change was compared with every one of them, and so was each link when the watch was added, as in a `node_modules` made of links.
 
 ## [0.9.1] - 2026-12-23
 
