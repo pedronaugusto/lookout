@@ -500,7 +500,7 @@ pub fn wait(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
 fn flushRenames(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
     for (w.watches.values()) |watch| {
         const old = watch.pending_rename orelse continue;
-        if (try wants(io, watch, old)) {
+        if (try w.wants(io, watch, old)) {
             try batch.push(w.gpa, io, watch.id, old, .removed, watch.goneTarget());
         } else try batch.leaveOut(w.gpa, io, watch.id, old, .removed);
         watch.pending_rename = null;
@@ -788,6 +788,7 @@ fn discard(w: *Windows, id: WatchId) void {
 fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) contract.PollError!void {
     // A completed read wrote no more than `arm` offered.
     assert(transferred <= watch.accepted_len, "transferred <= watch.accepted_len");
+    w.names.forget();
     const dir = watch.dir();
 
     if (watch.cursor == null) {
@@ -841,13 +842,13 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
             c.file_action_renamed_old_name, c.file_action_renamed_new_name => {
                 try w.reportRename(io, watch, record.action, path, batch);
             },
-            c.file_action_removed => if (try wants(io, watch, path)) {
+            c.file_action_removed => if (try w.wants(io, watch, path)) {
                 try w.reportRemoval(io, watch, it, dir, path, batch);
             } else try batch.leaveOut(w.gpa, io, watch.id, path, .removed),
-            c.file_action_added => if (try wants(io, watch, path)) {
+            c.file_action_added => if (try w.wants(io, watch, path)) {
                 try w.reportOne(io, watch, record.action, path, batch);
             } else try batch.leaveOut(w.gpa, io, watch.id, path, .created),
-            else => if (try wants(io, watch, path)) {
+            else => if (try w.wants(io, watch, path)) {
                 try w.reportOne(io, watch, record.action, path, batch);
             },
         }
@@ -917,10 +918,11 @@ fn actionName(action: u32) []const u8 {
 /// Whether an event for `subject` is reported against `watch`: it is the
 /// watched file, for a watch on one, and it is not excluded by the
 /// filter.
-fn wants(io: Io, watch: *const Watch, subject: []const u8) CompiledFilter.QueryError!bool {
+fn wants(w: *Windows, io: Io, watch: *const Watch, subject: []const u8) CompiledFilter.QueryError!bool {
     if (watch.only != null) return path_cmp.eql(subject, watch.root);
+    if (watch.filter.isEmpty()) return true;
     const parent = std.Io.Dir.path.dirname(subject) orelse watch.root;
-    const policy = identity.read(io, parent).policy(watch.identity_override);
+    const policy = w.names.policy(io, parent, watch.identity_override);
     return !try watch.filter.excludesPolicy(io, policy, watch.root, subject);
 }
 
@@ -933,7 +935,7 @@ fn wants(io: Io, watch: *const Watch, subject: []const u8) CompiledFilter.QueryE
 /// one wanted is `removed` there, as a rename out would be; neither is
 /// nothing.
 fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u8, batch: *Batch) contract.PollError!void {
-    const wanted = try wants(io, watch, subject);
+    const wanted = try w.wants(io, watch, subject);
     if (action == c.file_action_renamed_old_name) {
         // Copied before the one it replaces is freed, so a copy that
         // fails leaves the watch holding what it held.
@@ -949,7 +951,7 @@ fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []cons
         watch.pending_rename = null;
         if (from) |old| w.gpa.free(old);
     };
-    const keeps_from = if (from) |old| try wants(io, watch, old) else false;
+    const keeps_from = if (from) |old| try w.wants(io, watch, old) else false;
     // The new name is where the entry is now, so it can be asked what the
     // entry is, whichever name is reported.
     const target = targetOf(io, subject);
@@ -1033,6 +1035,7 @@ fn recount(w: *Windows, io: Io, watch: *Watch, subject: []const u8, move: Budget
         .dir = std.Io.Dir.path.dirname(subject) orelse return,
         .subject = subject,
         .io = io,
+        .w = w,
     };
     // Which watches the change reaches, asked first: a filter's question
     // can fail, and the budget's choice cannot.
@@ -1062,12 +1065,13 @@ const Change = struct {
     dir: []const u8,
     subject: []const u8,
     io: Io,
+    w: *Windows,
 
     /// Whether `watch` read a copy of this change and keeps it, as one
     /// of the entries of a directory it reports. See `Watch.reach`.
     fn reaches(change: Change, watch: *Watch) CompiledFilter.QueryError!bool {
         const reach = watch.reach() orelse return false;
-        return reach.covers(change.dir) and try wants(change.io, watch, change.subject);
+        return reach.covers(change.dir) and try change.w.wants(change.io, watch, change.subject);
     }
 };
 

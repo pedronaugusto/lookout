@@ -91,6 +91,9 @@ aliases: std.array_hash_map.Auto(WatchId, *const Alias) = .empty,
 /// going there. What each entry borrows is the watcher's, which takes the
 /// entry out before freeing it.
 noting: std.array_hash_map.Auto(WatchId, Following) = .empty,
+/// The name policy of the directory last asked about for either of those.
+/// Forgotten when a poll begins and at a change to a directory.
+names: identity.Last = .{},
 /// What has changed under `noting` watches since the watcher last took
 /// the notes. Paths owned here.
 notes: std.ArrayList(Note) = .empty,
@@ -179,10 +182,10 @@ pub const Alias = struct {
         return spelled;
     }
 
-    fn keeps(alias: *const Alias, io: Io, subject: []const u8, kind: Kind, target: Target) CompiledFilter.QueryError!bool {
+    fn keeps(alias: *const Alias, names: *identity.Last, io: Io, subject: []const u8, kind: Kind, target: Target) CompiledFilter.QueryError!bool {
         if (alias.filter.isEmpty()) return true;
         const parent = std.Io.Dir.path.dirname(subject) orelse alias.root;
-        const policy = alias.identity_override orelse identity.read(io, parent).policy(null);
+        const policy = names.policy(io, parent, alias.identity_override);
         if (losesBelow(kind, target)) return !try alias.filter.prunesPolicy(io, policy, alias.root, subject);
         return !try alias.filter.excludesPolicy(io, policy, alias.root, subject);
     }
@@ -204,10 +207,10 @@ pub const Following = struct {
 
     /// Whether nothing at `subject` or below it is wanted. See
     /// `CompiledFilter.prunes`.
-    fn prunes(f: Following, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
+    fn prunes(f: Following, names: *identity.Last, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
         if (f.filter.isEmpty()) return false;
         const parent = std.Io.Dir.path.dirname(subject) orelse f.root;
-        const policy = f.identity_override orelse identity.read(io, parent).policy(null);
+        const policy = names.policy(io, parent, f.identity_override);
         return f.filter.prunesPolicy(io, policy, f.root, subject);
     }
 };
@@ -421,6 +424,7 @@ pub fn pushDetail(
 /// what it is everywhere else. See `pairsRenames`.
 fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: []const u8, kind: Kind, from: ?[]const u8, target: Target) PushError!void {
     if (kind == .overflow) return b.pushDetail(gpa, io, alias.owner, alias.root, .overflow, null, .directory);
+    if (target != .file) b.names.forget();
     const here = try alias.spellAlloc(gpa, subject) orelse return;
     defer gpa.free(here);
     const there = if (from) |source| try alias.spellAlloc(gpa, source) else null;
@@ -428,9 +432,9 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     // An ignore file changed is a change to the rules, kept or not.
     alias.filter.noticeEvent(alias.root, here);
     if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled);
-    const keeps = try alias.keeps(io, here, kind, target);
+    const keeps = try alias.keeps(&b.names, io, here, kind, target);
     if (kind == .renamed and there != null) {
-        const keeps_from = try alias.keeps(io, there.?, kind, target);
+        const keeps_from = try alias.keeps(&b.names, io, there.?, kind, target);
         if (keeps and keeps_from) return b.pushDetail(gpa, io, alias.owner, here, .renamed, there, target);
         if (!keeps) try b.leaveOut(gpa, io, alias.owner, here, .created);
         if (!keeps_from) try b.leaveOut(gpa, io, alias.owner, there.?, .removed);
@@ -454,7 +458,7 @@ pub fn leaveOut(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const
         return b.leaveOut(gpa, io, alias.owner, here, kind);
     }
     const following = b.noting.get(id) orelse return;
-    if (try following.prunes(io, subject)) return;
+    if (try following.prunes(&b.names, io, subject)) return;
     b.note(gpa, id, subject, kind, null);
     // Ends the backend's wait, so that the watcher reads the note.
     b.revision += 1;
@@ -880,9 +884,10 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
         defer gpa.free(here);
         const there = if (from) |source| try alias.spellAlloc(gpa, source) else null;
         defer if (there) |spelled| gpa.free(spelled);
-        const keeps = try alias.keeps(io, here, kind, target);
+        if (target != .file) b.names.forget();
+        const keeps = try alias.keeps(&b.names, io, here, kind, target);
         if (there) |spelled| {
-            const keeps_from = try alias.keeps(io, spelled, kind, target);
+            const keeps_from = try alias.keeps(&b.names, io, spelled, kind, target);
             if (keeps and keeps_from) return b.deferChange(gpa, io, alias.owner, here, .renamed, spelled, target);
             if (keeps) return b.deferChange(gpa, io, alias.owner, here, .created, null, target);
             if (keeps_from) return b.deferChange(gpa, io, alias.owner, spelled, .removed, null, target);
@@ -904,6 +909,7 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
 /// push fails, so a long queue costs its length.
 /// A failed transfer keeps the source for retry.
 pub fn flush(b: *Batch, gpa: Allocator, io: Io) PushError!void {
+    b.names.forget();
     var done: usize = 0;
     defer b.deferred.replaceRangeAssumeCapacity(0, done, &.{});
     while (done < b.deferred.items.len) : (done += 1) {
@@ -2211,6 +2217,31 @@ test "normalized followed alias keeps explicit policy separate from unknown fact
     try b.flush(gpa, io);
     try expect.equal(@as(usize, 1), b.events.items.len);
     try testing.expectEqualStrings(sep ++ "watch" ++ sep ++ "link" ++ sep ++ "e", b.events.items[0].path);
+}
+
+test "a run of changes below a followed link asks once how its directory compares names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var filter: CompiledFilter = try .compilePolicy(gpa, .{ .ignore = &.{"skip"} }, .{});
+    defer filter.deinit();
+    const alias: Alias = .{ .owner = .fromRaw(0), .root = root, .filter = &filter, .physical = root, .logical = root };
+    var b = Batch.init(.{});
+    defer b.deinit(gpa);
+    const registration: WatchId = .fromRaw(9);
+    try b.aliases.put(gpa, registration, &alias);
+    const before = identity.test_access.reads;
+    for (0..50) |i| {
+        var name: [16]u8 = undefined;
+        const subject = try std.Io.Dir.path.join(gpa, &.{ root, try std.mem.print(&name, "{d}", .{i}) });
+        defer gpa.free(subject);
+        try b.push(gpa, io, registration, subject, .modified, .file);
+    }
+    try expect.equal(@as(usize, 1), identity.test_access.reads - before);
+    try expect.equal(@as(usize, 50), b.events.items.len);
 }
 
 test "the loss of a followed link's directory is told where the filter wants only what is in it" {

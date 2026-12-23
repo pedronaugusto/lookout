@@ -18,11 +18,53 @@ pub const Capabilities = struct {
     }
 };
 
+/// How many times this thread's tests have had a file system asked.
+pub const test_access = if (builtin.is_test) struct {
+    pub threadlocal var reads: usize = 0;
+} else struct {};
+
+/// The policy of the directory asked about last, so that a run of changes in
+/// one directory measures it once and not once a change: on Linux a
+/// measurement is up to five system calls.
+///
+/// What it holds is true of the directory when it was measured. Whoever
+/// keeps one calls `forget` where a directory may be another since: at the
+/// start of each read of changes, and at a change to a directory.
+pub const Last = struct {
+    buffer: [longest]u8 = undefined,
+    len: ?usize = null,
+    facts: Capabilities = .{},
+
+    /// A longer path is measured each time.
+    const longest = 4096;
+
+    /// What `read` says of `path`, or `explicit`, which needs no measurement.
+    pub fn policy(last: *Last, io: std.Io, path: []const u8, explicit: ?Policy) Policy {
+        if (explicit) |given| return given;
+        if (last.len) |len| {
+            if (std.mem.eql(u8, last.buffer[0..len], path)) return last.facts.policy(null);
+        }
+        last.len = null;
+        const facts = read(io, path);
+        if (path.len <= longest) {
+            @memcpy(last.buffer[0..path.len], path);
+            last.len = path.len;
+            last.facts = facts;
+        }
+        return facts.policy(null);
+    }
+
+    pub fn forget(last: *Last) void {
+        last.len = null;
+    }
+};
+
 /// What `path`'s filesystem says about its names; unknown where it says
 /// nothing or cannot be asked. A cancel that lands in the asking is put
 /// back for the caller's next cancellation point: nothing is established,
 /// and the cancel is not lost.
 pub fn read(io: std.Io, path: []const u8) Capabilities {
+    if (builtin.is_test) test_access.reads += 1;
     if (builtin.target.os.tag.isDarwin()) {
         var name_buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
         const name = nativeName(path, &name_buffer) orelse return .{};
@@ -83,6 +125,33 @@ test "unknown filesystem facts keep exact policy and explicit override independe
     try expect.equal(Policy{}, unknown.policy(null));
     try expect.equal(Policy{ .case_sensitive = false, .normalization = .nfc }, unknown.policy(.{ .case_sensitive = false, .normalization = .nfc }));
     try expect.equal(@as(?bool, null), unknown.case_sensitive);
+}
+
+test "a directory asked about again is measured once, until it is forgotten or another is asked about" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const here = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(here);
+    const above = std.Io.Dir.path.dirname(here).?;
+    var last: Last = .{};
+    const before = test_access.reads;
+    const given: Policy = .{ .case_sensitive = false, .normalization = .nfc };
+    try expect.equal(given, last.policy(io, here, given));
+    try expect.equal(@as(usize, 0), test_access.reads - before);
+    for (0..3) |_| try expect.equal(read(io, here).policy(null), last.policy(io, here, null));
+    try expect.equal(@as(usize, 3 + 1), test_access.reads - before);
+    _ = last.policy(io, above, null);
+    _ = last.policy(io, here, null);
+    last.forget();
+    _ = last.policy(io, here, null);
+    _ = last.policy(io, here, null);
+    try expect.equal(@as(usize, 3 + 1 + 3), test_access.reads - before);
+    // One too long to keep is measured each time, and is not taken for the last.
+    const long: [Last.longest + 1]u8 = @splat('a');
+    for (0..2) |_| _ = last.policy(io, &long, null);
+    try expect.equal(@as(usize, 3 + 1 + 3 + 2), test_access.reads - before);
 }
 
 pub const CanonicalError = std.Io.Dir.RealPathFileAllocError;

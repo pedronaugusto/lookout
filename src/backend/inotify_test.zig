@@ -9,6 +9,7 @@ const lookout = @import("../lookout.zig");
 const ms = @import("../testing/timeout.zig").ms;
 const records = @import("inotify/records.zig");
 const path_cmp = @import("../path.zig");
+const identity = @import("../identity.zig");
 const gen = shakedown.gen;
 const Target = lookout.Target;
 const Inotify = @import("Inotify.zig");
@@ -928,6 +929,31 @@ fn readQueue(watcher: *lookout.Watcher, io: std.Io) !void {
         };
         if (len == 0) return;
         try Inotify.test_access.handleRead(n, io, bytes[0..len], &watcher.batch);
+    }
+}
+
+test "a filter asks once how a directory compares names for all the changes of a read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // Asked of the system, or answered by the caller.
+    for ([_]?lookout.NamePolicy{ null, .{} }, [_]usize{ 1, 0 }) |given, expected| {
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        _ = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore = &.{"*.tmp"} }, .identity = given });
+        try wait.drain(&watcher, io);
+        for (0..40) |i| {
+            var name: [16]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}.{s}", .{ i, if (i % 2 == 0) "txt" else "tmp" }), .data = "x" });
+        }
+        const before = identity.test_access.reads;
+        try readQueue(&watcher, io);
+        try expect.equal(expected, identity.test_access.reads - before);
+        try expect.equal(@as(usize, 20), watcher.batch.events.items.len);
     }
 }
 

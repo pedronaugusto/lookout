@@ -5,6 +5,7 @@ const expect = shakedown.expect;
 const wait = @import("../testing/timeout.zig");
 const windows = std.os.windows;
 const lookout = @import("../lookout.zig");
+const identity = @import("../identity.zig");
 const ms = @import("../testing/timeout.zig").ms;
 const Target = lookout.Target;
 
@@ -127,6 +128,40 @@ test "a watch refused its name or its next read for the moment is kept, said onc
     _ = try watcher.poll(io, ms(0));
     try testing.expect(!w.owes());
     try testing.expect(watch.request.outstanding or watch.completion != null);
+}
+
+test "a watch with no filter never asks how a directory compares names, and one with a filter once a read" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][]const []const u8{ &.{}, &.{"*.tmp"} }) |ignore| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+        defer watcher.deinit(io);
+        _ = try watcher.add(io, root, .{ .filter = .{ .ignore = ignore } });
+        try wait.drain(&watcher, io);
+        const before = identity.test_access.reads;
+        const files = 40;
+        for (0..files) |i| {
+            var name: [16]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}.txt", .{i}), .data = "x" });
+        }
+        var made: usize = 0;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(made == files)) {
+            for (try pace.poll(io, ms(200))) |event| made += @intFromBool(event.kind == .created);
+        }
+        try wait.seen(&watcher, made == files);
+        const asked = identity.test_access.reads - before;
+        // How many reads the changes came in is the system's to say; there
+        // are at least two changes to a file, and one question was each's.
+        if (ignore.len == 0) try expect.equal(@as(usize, 0), asked) else try testing.expect(asked < files);
+    }
 }
 
 test "a lost read reads the entry counts again, so the budget holds after it" {

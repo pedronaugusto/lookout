@@ -95,6 +95,10 @@ mask: u32,
 /// then is a path that moved out of the watch, which from inside the
 /// watch is a removal.
 pending_renames: std.array_hash_map.Auto(PendingKey, Pending),
+/// The name policy of the directory a filter was last asked in. Forgotten
+/// when a read's records or a tree's walk begins, and at a record about a
+/// directory.
+names: identity.Last = .{},
 /// A read belongs to the backend until all its records are accounted for.
 read_buffer: [read_buffer_len]u8 align(@alignOf(linux.inotify_event)) = undefined,
 read_len: usize = 0,
@@ -317,6 +321,7 @@ fn coverTree(
             return .into;
         }
     };
+    n.names.forget();
     var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .counted = counting == .counted, .batch = batch };
     try walk.treeWithHoles(*Registering, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
     if (registering.root_refused) |refused| return refused;
@@ -516,20 +521,20 @@ fn stillCounted(n: *const Inotify, dir: []const u8) bool {
 
 /// Whether `subject` is outside what the watch `id` is about, so no
 /// event for it is reported. See `@import("../options.zig").AddOptions.filter`.
-fn excluded(n: *const Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
+fn excluded(n: *Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
     const watch = n.watches.get(id) orelse return false;
     if (watch.filter.isEmpty()) return false;
     const parent = std.Io.Dir.path.dirname(subject) orelse watch.root;
-    return watch.filter.excludesPolicy(io, identity.read(io, parent).policy(watch.identity_override), watch.root, subject);
+    return watch.filter.excludesPolicy(io, n.names.policy(io, parent, watch.identity_override), watch.root, subject);
 }
 
 /// Whether a directory is so far outside the watch that it need not be
 /// registered at all. See `CompiledFilter.prunes`.
-fn pruned(n: *const Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
+fn pruned(n: *Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
     const watch = n.watches.get(id) orelse return false;
     if (watch.filter.isEmpty()) return false;
     const parent = std.Io.Dir.path.dirname(subject) orelse watch.root;
-    return watch.filter.prunesPolicy(io, identity.read(io, parent).policy(watch.identity_override), watch.root, subject);
+    return watch.filter.prunesPolicy(io, n.names.policy(io, parent, watch.identity_override), watch.root, subject);
 }
 
 /// Waits on the inotify descriptor until it reports something `batch` did
@@ -629,6 +634,7 @@ fn consume(n: *Inotify, io: Io, bytes: []const u8, offset: *usize, batch: *Batch
     assert(offset.* <= bytes.len, "offset.* <= bytes.len");
     // Partial bookkeeping can no longer supply reliable entry counts.
     errdefer n.budget.reread(void, everyDirectory, io, {});
+    n.names.forget();
     var lost = false;
     defer if (lost) n.budget.reread(void, everyDirectory, io, {});
     var it = records.iterate(bytes);
@@ -697,6 +703,7 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         for (n.watches.keys()) |id| try n.rescan(io, id, batch);
         return;
     }
+    if (event.mask & linux.IN.ISDIR != 0) n.names.forget();
     // Copied: what a record says changes the registrations.
     const owners = try n.ownersOf(event.wd) orelse return;
     defer n.freeOwners(owners);
