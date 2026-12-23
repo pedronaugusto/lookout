@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a rename takes time in proportion to what is renamed, and a deleted directory to what was known below it. Each looked at every path the watcher knows, so saving a file by renaming a temporary one over it cost more the larger the tree, and deleting a tree cost the square of it. It takes some 16 bytes more for each path known, and one path more for each directory.
 - A watch on a network or FUSE filesystem that `.auto` polls beside the native backend is looked at once a `poll_interval`, and once by a `poll` whose timeout is zero. It was looked at twice an interval, and twice more each time the native backend had something to say about another watch.
 - On FSEvents, a directory that is deleted takes its entry count with it. The count was kept for as long as the watch, so a watch on a tree where directories come and go grew by one for each.
+- On FSEvents, a file that was there when the watch was added and is deleted is looked up once, not twice.
 
 ## [0.9.1] - 2026-12-23
 

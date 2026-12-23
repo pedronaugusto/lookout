@@ -670,6 +670,40 @@ test "files moved in and out in one delivery are each looked at a fixed number o
     try testing.expect(looks[1] <= 2 * looks[0]);
 }
 
+test "a file deleted since the watch began is looked at once" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const files = 16;
+    var name: [32]u8 = undefined;
+    for (0..files) |i| try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}", .{i}), .data = "x" });
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{});
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    for (0..files) |i| {
+        const file = try std.mem.print(&name, "{d}", .{i});
+        try tmp.dir.deleteFile(io, file);
+        const path = try std.Io.Dir.path.join(gpa, &.{ root, file });
+        defer gpa.free(path);
+        try synthesize(gpa, stream, &.{.{ .path = path, .flags = flag.item_removed }});
+    }
+    const counting = try shakedown.FaultIo.init(gpa, io, .{});
+    defer counting.deinit();
+    try access.drain(f, counting.io(), &watcher.batch);
+    try expect.equal(@as(usize, files), counting.count(.dirStatFile));
+    try expect.equal(@as(usize, files), watcher.batch.events.items.len);
+    for (watcher.batch.events.items) |event| try expect.equal(lookout.Kind.removed, event.kind);
+}
+
 test "a directory that is gone leaves no entry count behind" {
     const testing = std.testing;
     const gpa = testing.allocator;

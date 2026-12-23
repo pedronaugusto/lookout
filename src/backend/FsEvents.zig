@@ -1506,7 +1506,12 @@ fn report(
         return;
     }
 
-    if ((try f.unchangedInitial(io, record)) orelse return f.incomplete(io, batch, stream)) return;
+    const since = try f.sinceSeeded(io, record);
+    switch (since) {
+        .unchanged => return,
+        .unanswered => return f.incomplete(io, batch, stream),
+        .changed, .gone => {},
+    }
 
     // A rename is paired before the filter is asked, because the filter
     // is about the two names and the pair is one change: see `joined`.
@@ -1551,23 +1556,30 @@ fn report(
         return;
     }
 
-    try f.reportPlain(io, batch, record, stream);
+    try f.reportLooked(io, batch, record, stream, since == .gone);
+}
+
+/// `reportLooked`, of a path nobody has looked at yet.
+fn reportPlain(f: *FsEvents, io: Io, batch: *Batch, record: Record, stream: *const Stream) contract.PollError!void {
+    return f.reportLooked(io, batch, record, stream, false);
 }
 
 /// Reports a record that is not half of a rename, by resolving the
-/// accumulated flags against the file system.
+/// accumulated flags against the file system. `absent` says that a look
+/// already made for this record found nothing at its path.
 ///
 /// The flags are not a sequence of things that happened. FSEvents keeps
 /// them per path and does not clear them, so a file created an hour ago
 /// and written now still arrives with `ItemCreated` set alongside
 /// `ItemModified`. What resolves them is the file: whether it is there,
 /// and whether lookout has seen it before.
-fn reportPlain(
+fn reportLooked(
     f: *FsEvents,
     io: Io,
     batch: *Batch,
     record: Record,
     stream: *const Stream,
+    absent: bool,
 ) contract.PollError!void {
     const seen, const gone = switch (try f.priorOf(record, stream)) {
         .known => .{ true, false },
@@ -1588,7 +1600,7 @@ fn reportPlain(
     const there = if (gone)
         false
     else if (needsExistenceCheck(record.flags, seen))
-        (try pathExists(io, record.path)) orelse return f.incomplete(io, batch, stream)
+        !absent and ((try pathExists(io, record.path)) orelse return f.incomplete(io, batch, stream))
     else
         true;
 
@@ -2006,23 +2018,27 @@ fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const
 
 /// Old replay flags on an unchanged seeded path say nothing new. A missing
 /// path or changed inode, contents or metadata still goes through reporting.
-/// Null when the path cannot be looked at; a cancel is the caller's, not an
-/// answer about the path.
-fn unchangedInitial(f: *FsEvents, io: Io, record: Record) Io.Cancelable!?bool {
-    const entry = f.known.getPtr(.{ .id = record.id, .path = record.path }) orelse return false;
-    const initial = entry.initial orelse return false;
+/// `unanswered` when the path cannot be looked at; a cancel is the caller's,
+/// not an answer about the path.
+fn sinceSeeded(f: *FsEvents, io: Io, record: Record) Io.Cancelable!SinceSeeded {
+    const entry = f.known.getPtr(.{ .id = record.id, .path = record.path }) orelse return .changed;
+    const initial = entry.initial orelse return .changed;
     const stat = Io.Dir.cwd().statFile(io, record.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => {
             entry.initial = null;
-            return false;
+            return .gone;
         },
         error.Canceled => return error.Canceled,
-        else => return null,
+        else => return .unanswered,
     };
-    if (std.meta.eql(initial, Initial.of(stat))) return true;
+    if (std.meta.eql(initial, Initial.of(stat))) return .unchanged;
     entry.initial = null;
-    return false;
+    return .changed;
 }
+
+/// `changed` too of a path that was not looked at: one the walk that began
+/// the watch did not see, or that has changed since.
+const SinceSeeded = enum { unchanged, changed, gone, unanswered };
 
 /// Records that a path does not.
 fn forget(f: *FsEvents, id: WatchId, subject: []const u8) void {
