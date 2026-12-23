@@ -131,6 +131,20 @@ pub fn end(b: *Budget) void {
     b.walking.clearRetainingCapacity();
 }
 
+/// Says that the walk could not list the whole of `dir`: what it counted of
+/// it is not the count, and the next change there reads it from disk.
+pub fn partial(b: *Budget, dir: []const u8) void {
+    if (!b.walking.contains(dir)) return;
+    if (b.counts.getPtr(dir)) |remembered| remembered.complete = false;
+}
+
+/// Closes a walk that ended before its end: which of the directories it
+/// began it had listed whole is not known, so all are `partial`.
+pub fn abandon(b: *Budget) void {
+    for (b.walking.keys()) |dir| b.partial(dir);
+    b.end();
+}
+
 /// Records what happened to the entry `name` of `dir` and answers whether
 /// the directory is now past the budget. A directory nothing has been
 /// said about yet is counted first, from disk, where the change already
@@ -585,6 +599,33 @@ test "an existing walk seeds a directory without listing it again" {
     b.end();
     try expect.equal(@as(usize, 2), b.count(root).?);
     try testing.expect(try b.note(io, root, "c", .appeared));
+}
+
+test "what a walk did not list whole is read from disk at the next change" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+
+    for ([_]enum { hole, stopped }{ .hole, .stopped }) |how| {
+        var b = Budget.init(gpa, 2);
+        defer b.deinit();
+        try b.begin(dir);
+        try b.found(dir, "a");
+        switch (how) {
+            .hole => {
+                b.partial(dir);
+                b.end();
+            },
+            .stopped => b.abandon(),
+        }
+        try expect.equal(@as(usize, 0), b.walking.count());
+        try testing.expect(try b.note(io, dir, "a", .unchanged));
+        try expect.equal(@as(?usize, 3), b.count(dir));
+    }
 }
 
 test "a second walk of a directory already counted adds nothing" {

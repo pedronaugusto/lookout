@@ -932,6 +932,60 @@ fn readQueue(watcher: *lookout.Watcher, io: std.Io) !void {
     }
 }
 
+test "a directory that is new to a watch is listed once" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const inside = 16;
+    // Made under the watch, and let in by a new filter.
+    for ([_]enum { made, admitted }{ .made, .admitted }) |how| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var outside = testing.tmpDir(.{});
+        defer outside.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const new = try below(root, "new");
+        defer gpa.free(new);
+        const first = try below(root, "new/0");
+        defer gpa.free(first);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        // The names compare as the caller says, so nothing is opened to ask.
+        const id = try watcher.add(io, root, .{
+            .recursive = true,
+            .filter = if (how == .admitted) .{ .ignore = &.{"new"} } else .{},
+            .identity = .{},
+        });
+        try wait.drain(&watcher, io);
+        var name: [32]u8 = undefined;
+        for (0..inside) |i| try outside.dir.createDirPath(io, try std.mem.print(&name, "new/{d}/deep", .{i}));
+        try outside.dir.rename("new", tmp.dir, "new", io);
+
+        const fio = try shakedown.FaultIo.init(gpa, io, .{});
+        defer fio.deinit();
+        const n = &watcher.impl.inotify;
+        const listed = 1 + 2 * inside;
+        switch (how) {
+            .made => {
+                try readQueue(&watcher, fio.io());
+                try expect.equal(@as(usize, listed), fio.count(.dirOpenDir));
+            },
+            .admitted => {
+                try readQueue(&watcher, io);
+                try expect.equal(@as(?usize, null), n.budget.count(new));
+                try watcher.refilter(fio.io(), id, .{});
+                // The root too, which the walk goes through.
+                try expect.equal(@as(usize, 1 + listed), fio.count(.dirOpenDir));
+            },
+        }
+        try expect.equal(@as(?usize, inside), n.budget.count(new));
+        try expect.equal(@as(?usize, 1), n.budget.count(first));
+        try expect.equal(@as(usize, 0), n.budget.walking.count());
+    }
+}
+
 test "a filter asks once how a directory compares names for all the changes of a read" {
     const testing = std.testing;
     const gpa = testing.allocator;

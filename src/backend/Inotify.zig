@@ -305,16 +305,19 @@ fn coverTree(
                 r.root_refused = refused;
                 return;
             }
+            r.n.budget.partial(dir);
             try r.n.forgo(r.io, r.id, dir, refused, r.batch);
         }
 
         fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
+            // Whatever the filter says of the name: it is an entry.
+            try r.n.budget.found(entry.dir, entry.name);
             if (entry.kind != .directory) return .over;
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
             if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
             switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
-                .new => if (r.counted) try r.n.budget.seed(r.io, entry.path),
+                .new => if (r.counted) try r.n.budget.begin(entry.path),
                 .held => {},
                 .gone, .refused => return .over,
             }
@@ -322,6 +325,9 @@ fn coverTree(
         }
     };
     n.names.forget();
+    // The walk's own listing is the count of each directory it goes into.
+    defer n.budget.end();
+    errdefer n.budget.abandon();
     var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .counted = counting == .counted, .batch = batch };
     try walk.treeWithHoles(*Registering, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
     if (registering.root_refused) |refused| return refused;
@@ -995,9 +1001,13 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
 /// or put off, `root` among them: `forgo`.
 fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) contract.PollError!void {
     switch (try n.cover(io, id, root, batch)) {
-        .new, .held => try n.budget.seed(io, root),
+        .new, .held => {},
         .gone, .refused => return,
     }
+    // The walk's own listing is the count of each directory it goes into.
+    try n.budget.begin(root);
+    defer n.budget.end();
+    errdefer n.budget.abandon();
 
     const Adopting = struct {
         n: *Inotify,
@@ -1008,17 +1018,20 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
         const Self = @This();
 
         fn hole(a: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+            a.n.budget.partial(dir);
             try a.n.forgo(a.io, a.id, dir, refused, a.batch);
         }
 
         fn visit(a: *Self, entry: walk.Entry) walk.Ended!walk.Step {
+            // Whatever the filter says of the name: it is an entry.
+            try a.n.budget.found(entry.dir, entry.name);
             if (try a.n.pruned(a.io, a.id, entry.path)) return .over;
             if (!try a.n.excluded(a.io, a.id, entry.path)) {
                 try a.batch.push(a.n.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             if (entry.kind != .directory) return .over;
             switch (try a.n.cover(a.io, a.id, entry.path, a.batch)) {
-                .new, .held => try a.n.budget.seed(a.io, entry.path),
+                .new, .held => try a.n.budget.begin(entry.path),
                 .gone, .refused => return .over,
             }
             return .into;

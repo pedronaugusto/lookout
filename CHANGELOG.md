@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A watch on a network or FUSE filesystem that `.auto` polls beside the native backend is looked at once a `poll_interval`, and once by a `poll` whose timeout is zero. It was looked at twice an interval, and twice more each time the native backend had something to say about another watch.
 - On FSEvents, a directory that is deleted takes its entry count with it. The count was kept for as long as the watch, so a watch on a tree where directories come and go grew by one for each.
 - On FSEvents, a file that was there when the watch was added and is deleted is looked up once, not twice.
+- On `inotify`, a directory made or moved below a recursive watch, or let in by a new filter, is listed once and not twice.
 
 ## [0.9.1] - 2026-12-23
 
