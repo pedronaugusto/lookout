@@ -277,6 +277,9 @@ pub const Watcher = struct {
     impl: Impl,
     /// Polling registrations selected per watch beside the native backend.
     polling: Poll,
+    /// When those are to be looked at again, a `poll_interval` after the
+    /// last whole look at them. Null before the first.
+    scan_due: ?Io.Timeout = null,
     /// Every watch `add` has issued an id for, in the order it issued
     /// them. Kept here rather than in the backends because all five had
     /// the same table and the same linear scan over it, and because a
@@ -1522,20 +1525,35 @@ pub const Watcher = struct {
         w.uncollected = true;
         const until = try w.askAgain(io, caller_until);
         const mixed = w.polling.registrationCount() != 0;
-        if (mixed) {
+        // A wait with no time left is the one look of a poll that does not
+        // block, whenever the last was.
+        if (mixed and (timing.expired(io, until) or w.scanDue(io))) {
             const before = w.batch.revision;
-            try w.polling.scan(io, &w.batch);
+            try w.scanPolled(io);
             if (w.batch.revision != before) {
                 try io.checkCancel();
                 return;
             }
         }
-        const bounded = if (mixed) timing.soonest(io, until, timing.within(w.polling.interval_ms)) else until;
+        const bounded = if (mixed) timing.soonest(io, until, w.scan_due orelse until) else until;
         switch (w.impl) {
             inline else => |*impl| try impl.wait(io, &w.batch, &w.wakeup, bounded),
         }
-        if (mixed) try w.polling.scan(io, &w.batch);
+        if (mixed and w.scanDue(io)) try w.scanPolled(io);
         try io.checkCancel();
+    }
+
+    /// Whether the watches polled beside the native backend are to be looked
+    /// at now. How often the native backend wakes has no part in it.
+    fn scanDue(w: *const Watcher, io: Io) bool {
+        return timing.expired(io, w.scan_due orelse return true);
+    }
+
+    /// Looks at them once. The next look is due an interval after this one
+    /// ended; one that fails leaves the next due as it was.
+    fn scanPolled(w: *Watcher, io: Io) PollError!void {
+        try w.polling.scan(io, &w.batch);
+        w.scan_due = timing.within(w.polling.interval_ms).toDeadline(io);
     }
 
     /// Whether the system refused something in passing that is to be asked
@@ -2413,6 +2431,56 @@ test "auto chooses polling per network or FUSE watch and explicit backends retai
         try tmp.dir.deleteFile(io, "remote/kept");
         try tmp.dir.deleteFile(io, "remote/excluded.tmp");
     }
+}
+
+test "a watch polled beside a native backend is looked at once an interval, and once by a poll that does not block" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const wait = @import("testing/timeout.zig");
+    const shakedown = @import("shakedown");
+    const Fake = struct {
+        fn read(_: Allocator, _: Io, _: []const u8) Filesystem {
+            return .network;
+        }
+    };
+    fs_type.test_access.source = Fake.read;
+    defer fs_type.test_access.source = null;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // Longer than any test, so that no look but the first is due.
+    var w = try Watcher.init(gpa, io, .{ .latency = .fromMilliseconds(0), .poll_interval = .fromSeconds(3600) });
+    defer w.deinit(io);
+    _ = try w.add(io, root, .{});
+    try expect.equal(@as(usize, 1), w.polling.registrationCount());
+
+    const fio = try shakedown.FaultIo.init(gpa, io, .{});
+    defer fio.deinit();
+    const counting = fio.io();
+    try w.polling.scan(counting, &w.batch);
+    const look = fio.count(.dirStatFile);
+    try testing.expect(look != 0);
+    try expect.equal(@as(usize, 0), w.batch.events.items.len);
+
+    // Waits that a wake ends at once, so that no time passes in them.
+    const Looks = struct {
+        fn by(watcher: *Watcher, counted: *shakedown.FaultIo, waits: usize, timeout: Io.Timeout) !usize {
+            const before = counted.count(.dirStatFile);
+            for (0..waits) |_| {
+                watcher.wake();
+                try watcher.wait(counted.io(), timeout);
+            }
+            return counted.count(.dirStatFile) - before;
+        }
+    };
+    // The first is due at once, and no other however often the wait ends.
+    try expect.equal(look, try Looks.by(&w, fio, 20, .none));
+    try expect.equal(20 * look, try Looks.by(&w, fio, 20, wait.ms(0)));
+    // Due again, it is made again, once.
+    w.scan_due = wait.ms(0);
+    try expect.equal(look, try Looks.by(&w, fio, 20, .none));
 }
 
 test "a watcher that has issued every id refuses another instead of reusing one" {
