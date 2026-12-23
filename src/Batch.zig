@@ -67,6 +67,11 @@ index: std.HashMapUnmanaged(EventKey, u32, EventKeyContext, std.hash_map.default
 /// news that expires with the poll that noticed it. Keys are owned here,
 /// and so is each `Held.from`.
 held: std.array_hash_map.Custom(EventKey, Held, EventKeyArrayContext, true),
+/// No held path is due before this, so that a wake before it looks at none
+/// of them. Whatever makes a path due calls `dueBy`; a path that goes or is
+/// put off leaves it early, which costs one pass of `promote`, and that
+/// finds it again.
+none_due_before: Awake = never,
 /// The most events one window may hold, or zero for no ceiling. See
 /// `@import("options.zig").Options.max_events`. A plain count and not an
 /// aegis `Limit`, whose zero is a limit of nothing: here zero is the
@@ -260,6 +265,12 @@ const Held = struct {
     /// the path stopped changing (`keep`): not due until a change to it is
     /// pushed, or `pin_limit` has passed with no `keep`.
     pinned: bool = false,
+
+    /// When it is reported, if nothing more happens to it.
+    fn due(entry: *const Held, hold: Span) Awake {
+        if (builtin.is_test) test_access.held_looked_at += 1;
+        return entry.last.saturatingAdd(if (entry.pinned) pin_limit else hold);
+    }
 };
 
 pub const EventKey = struct {
@@ -524,6 +535,7 @@ fn pushAtPath(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
             const was = entry.*;
             entry.last = at;
             entry.pinned = false;
+            b.dueBy(at.saturatingAdd(b.hold));
             if (kind == .modified) entry.size = sizeOf(io, subject);
             entry.target = target;
             // Under `debounce` the window reports what happened last,
@@ -556,6 +568,7 @@ fn pushAtPath(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
             .last = at,
             .size = if (kind == .modified) sizeOf(io, subject) else null,
         });
+        b.dueBy(at.saturatingAdd(b.hold));
         return;
     }
     // Anything else that happens to a path ends the question of whether
@@ -957,20 +970,27 @@ pub fn capture(b: *const Batch, gpa: Allocator, id: WatchId, include_ready: bool
 pub fn promote(b: *Batch, gpa: Allocator, io: Io) Allocator.Error!void {
     if (b.held.count() == 0) return;
     const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
+    if (now.compare(b.none_due_before) == .lt) return;
 
+    // Set only once every path was looked at: a pass that fails is made
+    // again.
+    var next = never;
     var i: usize = 0;
     while (i < b.held.count()) {
-        const entry = b.held.values()[i];
-        if (entry.last.saturatingDurationTo(now).compare(if (entry.pinned) pin_limit else b.hold) == .lt) {
+        const due = b.held.values()[i].due(b.hold);
+        if (now.compare(due) == .lt) {
+            next = earlier(next, due);
             i += 1;
             continue;
         }
+        const entry = b.held.values()[i];
         if (entry.size) |before| {
             const subject = b.held.keys()[i].path;
             if (sizeOf(io, subject)) |after| {
                 if (after != before) {
                     b.held.values()[i].size = after;
                     b.held.values()[i].last = now;
+                    next = earlier(next, b.held.values()[i].due(b.hold));
                     i += 1;
                     continue;
                 }
@@ -993,7 +1013,26 @@ pub fn promote(b: *Batch, gpa: Allocator, io: Io) Allocator.Error!void {
         gpa.free(subject);
         if (entry.from) |from| gpa.free(from);
     }
+    b.none_due_before = next;
 }
+
+/// Later than any reading of the clock.
+const never: Awake = .fromRaw(std.math.maxInt(i96));
+
+fn earlier(a: Awake, b: Awake) Awake {
+    return if (a.compare(b) == .gt) b else a;
+}
+
+/// Notes that a held path is due at `due`.
+fn dueBy(b: *Batch, due: Awake) void {
+    b.none_due_before = earlier(b.none_due_before, due);
+}
+
+/// How many held paths this thread's tests have had looked at for when they
+/// are due.
+pub const test_access = if (builtin.is_test) struct {
+    pub threadlocal var held_looked_at: usize = 0;
+} else struct {};
 
 /// How long a pin outlives the last `keep`: past the poll backend's racy
 /// window (two two-second ticks), so a backend that stops looking at a
@@ -1011,6 +1050,7 @@ pub fn keep(b: *Batch, io: Io, id: WatchId, subject: []const u8) void {
     const entry = b.held.getPtr(.{ .id = id, .path = subject }) orelse return;
     entry.last = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
     entry.pinned = true;
+    b.dueBy(entry.last.saturatingAdd(pin_limit));
 }
 
 /// How long until the earliest held path is due, or `null` when none is.
@@ -1019,12 +1059,7 @@ pub fn keep(b: *Batch, io: Io, id: WatchId, subject: []const u8) void {
 pub fn nextDueMs(b: *const Batch, io: Io) ?u32 {
     if (b.held.count() == 0) return null;
     const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
-    var soonest: Span = .fromRaw(std.math.maxInt(i96));
-    for (b.held.values()) |entry| {
-        const window = if (entry.pinned) pin_limit else b.hold;
-        const remaining = window.saturatingSub(entry.last.saturatingDurationTo(now));
-        if (remaining.compare(soonest) == .lt) soonest = remaining;
-    }
+    const soonest = now.saturatingDurationTo(b.none_due_before);
     if (soonest.compare(.fromRaw(0)) != .gt) return 0;
     // A millisecond past the whole ones left, as a wait that ends on the
     // due time cannot end before it.
@@ -1080,6 +1115,7 @@ fn holdGone(b: *Batch, gpa: Allocator, id: WatchId, source: []u8, was: Held) voi
         .last = was.last,
         .size = null,
     });
+    b.dueBy(was.last.saturatingAdd(b.hold));
 }
 
 /// Records the removal of `source`, which a rename this window no longer
@@ -1503,6 +1539,78 @@ test "a settling modification is held back until it is due" {
     try expect.equal(@as(usize, 1), b.events.items.len);
     try expect.equal(Kind.modified, b.events.items[0].kind);
     try expect.equal(@as(?u32, null), b.nextDueMs(io));
+}
+
+test "a wake before any held path is due looks at none of them" {
+    const gpa = testing.allocator;
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b = Batch.init(.{ .debounce = .fromMilliseconds(50) });
+    defer b.deinit(gpa);
+    const paths = 64;
+    var name: [32]u8 = undefined;
+    for (0..paths) |i| try b.push(gpa, io, .fromRaw(0), try std.mem.print(&name, "/watch/{d}", .{i}), .created, .file);
+
+    clock.advance(.fromMilliseconds(20));
+    var before = test_access.held_looked_at;
+    for (0..100) |_| {
+        try b.push(gpa, io, .fromRaw(0), "/watch/0", .modified, .file);
+        try expect.equal(@as(?u32, 31), b.nextDueMs(io));
+        try b.promote(gpa, io);
+    }
+    try expect.equal(@as(usize, 0), test_access.held_looked_at - before);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+
+    // Due, all but the one that changed since are reported by one pass, and
+    // the next is due when that one is.
+    clock.advance(.fromMilliseconds(30));
+    before = test_access.held_looked_at;
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, paths), test_access.held_looked_at - before);
+    try expect.equal(@as(usize, paths - 1), b.events.items.len);
+    try expect.equal(@as(?u32, 21), b.nextDueMs(io));
+    clock.advance(.fromMilliseconds(20));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, paths), b.events.items.len);
+    try expect.equal(@as(?u32, null), b.nextDueMs(io));
+}
+
+test "any run of changes under a hold is reported when it is due, and no later" {
+    try shakedown.check(testing.allocator, {}, anyHolds, .{ .cases = 256 });
+}
+
+/// What is due is asked of every held path here, and of the bound in `promote`.
+fn anyHolds(_: void, c: *shakedown.Case) !void {
+    const s = c.source;
+    const gpa = testing.allocator;
+    const names = [_][]const u8{ "/watch/a", "/watch/b", "/watch/c", "/watch/d" };
+    const id: WatchId = .fromRaw(0);
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b = Batch.init(if (shakedown.gen.boolean(s))
+        .{ .debounce = .fromMilliseconds(50) }
+    else
+        .{ .settle = .fromMilliseconds(50) });
+    defer b.deinit(gpa);
+    var steps: usize = 0;
+    while (steps < 60 and s.more(24)) : (steps += 1) {
+        const name = shakedown.gen.oneOf(s, []const u8, &names);
+        switch (shakedown.gen.intRange(s, u8, 0, 6)) {
+            0, 1 => try b.push(gpa, io, id, name, .modified, .file),
+            2 => try b.push(gpa, io, id, name, .removed, .file),
+            3 => {
+                const from = shakedown.gen.oneOf(s, []const u8, &names);
+                if (!std.mem.eql(u8, from, name)) try b.pushRename(gpa, io, id, name, from, .file);
+            },
+            4 => b.keep(io, id, name),
+            5 => clock.advance(.fromMilliseconds(shakedown.gen.intRange(s, u32, 1, 60))),
+            else => b.reset(gpa),
+        }
+        const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
+        for (b.held.values()) |*entry| try testing.expect(b.none_due_before.compare(entry.due(b.hold)) != .gt);
+        try b.promote(gpa, io);
+        for (b.held.values()) |*entry| try testing.expect(now.compare(entry.due(b.hold)) == .lt);
+    }
 }
 
 test "a name event settles the question of the contents" {
