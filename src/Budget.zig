@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const path = @import("path.zig");
-const PathTree = @import("path_tree.zig").PathTree;
+const PathTree = @import("path/tree.zig").PathTree;
 
 const Budget = @This();
 

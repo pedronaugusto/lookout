@@ -13,7 +13,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const assert = aegis.assert.invariant;
-const path_cmp = @import("path.zig");
+const path_cmp = @import("../path.zig");
 const shakedown = @import("shakedown");
 
 pub fn PathTree(comptime V: type) type {
