@@ -1547,7 +1547,7 @@ fn report(
 
     // The kernel walked the tree whatever the filter says; what the
     // filter can still do is keep the event from the caller.
-    if (try stream.filter.excludes(io, stream.root, record.path)) {
+    if (try stream.filter.excludesKnown(io, stream.filter.policy, stream.root, record.path, if (record.isFile()) .file else .unknown)) {
         trace.log("fsevents drop filtered path={s}", .{record.path});
         // The flags add up, so which change this is they do not say; what
         // the name was or is, they do, and a file's leads nowhere.
@@ -1820,7 +1820,7 @@ fn adopt(
             // Counted again from this walk only where the walk goes in.
             if (entry.kind == .directory) try a.f.budget.begin(entry.path);
             if (a.f.known.contains(.{ .id = a.id, .path = entry.path })) return .into;
-            if (!try a.stream.filter.excludes(a.io, a.stream.root, entry.path)) {
+            if (!try a.stream.filter.excludesKnown(a.io, a.stream.filter.policy, a.stream.root, entry.path, .of(entry.kind))) {
                 try a.batch.push(a.f.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             try a.f.rememberObject(a.id, entry.path, entry.meta);

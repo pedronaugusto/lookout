@@ -100,8 +100,9 @@ pub fn namesFile(names: []const []const u8, root: []const u8, subject: []const u
 
 /// Whether the ignore files under `root` exclude `rest`, the path below it
 /// in the platform's spelling. A directory being walked into is asked as a
-/// directory; a path to report is asked both ways, and only where a
-/// directory's line decides is `root`/`rest` looked at to say which it is.
+/// directory, and a path that is known to be there and to be none as a file;
+/// any other path to report is asked both ways, and only where a directory's
+/// line decides is `root`/`rest` looked at to say which it is.
 pub fn excludes(
     s: *State,
     io: Io,
@@ -110,7 +111,7 @@ pub fn excludes(
     root: []const u8,
     subject: []const u8,
     rest: []const u8,
-    walk: bool,
+    asked: Asked,
 ) Error!bool {
     const r = try s.reading(io, names, case, root) orelse return false;
     const checker = if (r.checker) |*c| c else return false;
@@ -123,8 +124,8 @@ pub fn excludes(
     }
     const slashed = spelled orelse rest;
 
-    if (walk) {
-        const excluded = (try ask(checker, io, slashed, .dir)).excluded;
+    if (asked != .report) {
+        const excluded = (try ask(checker, io, slashed, if (asked == .walk) .dir else .file)).excluded;
         try s.listSkipped(r);
         return excluded;
     }
@@ -141,7 +142,17 @@ pub fn excludes(
     return if (stat.kind == .directory) as_dir else as_file;
 }
 
+/// What is asked about a path: whether to walk into it, whether to report
+/// it, and whether to report what is there and is no directory.
+pub const Asked = enum { walk, report, report_file };
+
+/// How many times this thread's tests have had a path matched.
+pub const test_access = if (builtin.is_test) struct {
+    pub threadlocal var matches: usize = 0;
+} else struct {};
+
 fn ask(checker: *sweep.ignore.Checker, io: Io, path: []const u8, kind: sweep.Kind) Error!sweep.ignore.Match {
+    if (builtin.is_test) test_access.matches += 1;
     return checker.match(io, path, kind) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Canceled => error.Canceled,

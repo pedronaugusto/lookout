@@ -141,9 +141,32 @@ pub fn prunes(c: *const CompiledFilter, io: std.Io, root: []const u8, subject: [
 /// reported.
 const Purpose = enum { report, walk };
 
+/// What a caller knows of a path it asks about. `file` is anything that is
+/// there and is no directory, and is asked of the ignore files once.
+///
+/// A directory is `unknown` too: a line for directories alone says nothing
+/// of one that is gone, so that its removal is reported, and a change can
+/// name a directory that has gone since.
+pub const Known = enum {
+    unknown,
+    file,
+
+    /// Of a path a listing or a `stat` has just found.
+    pub fn of(kind: std.Io.File.Kind) Known {
+        return switch (kind) {
+            .directory, .unknown => .unknown,
+            else => .file,
+        };
+    }
+};
+
 /// Query with the policy measured on the entry's parent directory.
 pub fn excludesPolicy(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: []const u8, subject: []const u8) QueryError!bool {
     return c.outside(io, policy, root, subject, .report);
+}
+/// `excludesPolicy`, of a path the caller knows something of.
+pub fn excludesKnown(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: []const u8, subject: []const u8, known: Known) QueryError!bool {
+    return c.outside(io, policy, root, subject, if (known == .file) .report_file else .report);
 }
 pub fn prunesPolicy(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: []const u8, subject: []const u8) QueryError!bool {
     return c.outside(io, policy, root, subject, .walk);
@@ -166,14 +189,14 @@ pub fn prunesWithoutReading(c: *const CompiledFilter, policy: identity.Policy, r
     return c.byPatterns(policy, root, subject, .walk);
 }
 
-fn outside(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: []const u8, subject: []const u8, purpose: Purpose) QueryError!bool {
-    if (c.byPatterns(policy, root, subject, purpose)) return true;
+fn outside(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: []const u8, subject: []const u8, asked: IgnoreState.Asked) QueryError!bool {
+    if (c.byPatterns(policy, root, subject, if (asked == .walk) .walk else .report)) return true;
     const files = c.ignore_files orelse return false;
     const rest = path.relative(root, subject) orelse return false;
     if (rest.len == 0) return false;
     // git's `core.ignoreCase` on a volume that folds names.
     const case: sweep.Case = c.case orelse if (c.policy.case_sensitive) .sensitive else .ascii_git;
-    return files.state.?.excludes(io, files.names, case, root, subject, rest, purpose == .walk);
+    return files.state.?.excludes(io, files.names, case, root, subject, rest, asked);
 }
 
 /// What `ignore`, `only` and `allow` say, the ignore files left out.

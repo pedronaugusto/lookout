@@ -397,7 +397,8 @@ const Scan = struct {
 
             const child = try std.Io.Dir.path.join(gpa, &.{ path, change.name });
             defer gpa.free(child);
-            if (b.filter.excludesPolicy(io, s.dirs.values()[index].policy, b.root, child) catch |err| unanswered(err)) continue;
+            const known: CompiledFilter.Known = if (change.kind == .removed) .unknown else .of(change.file_kind);
+            if (b.filter.excludesKnown(io, s.dirs.values()[index].policy, b.root, child, known) catch |err| unanswered(err)) continue;
             try s.record(gpa, child, change.kind, .of(change.file_kind));
         }
     }

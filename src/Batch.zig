@@ -187,14 +187,23 @@ pub const Alias = struct {
         return spelled;
     }
 
-    fn keeps(alias: *const Alias, names: *identity.Last, io: Io, subject: []const u8, kind: Kind, target: Target) CompiledFilter.QueryError!bool {
+    fn keeps(alias: *const Alias, names: *identity.Last, io: Io, subject: []const u8, kind: Kind, target: Target, known: CompiledFilter.Known) CompiledFilter.QueryError!bool {
         if (alias.filter.isEmpty()) return true;
         const parent = std.Io.Dir.path.dirname(subject) orelse alias.root;
         const policy = names.policy(io, parent, alias.identity_override);
         if (losesBelow(kind, target)) return !try alias.filter.prunesPolicy(io, policy, alias.root, subject);
-        return !try alias.filter.excludesPolicy(io, policy, alias.root, subject);
+        return !try alias.filter.excludesKnown(io, policy, alias.root, subject, known);
     }
 };
+
+/// What a change that has just been read says of its path: a file that was
+/// made or written is there.
+fn knownOf(kind: Kind, target: Target) CompiledFilter.Known {
+    return switch (kind) {
+        .created, .modified, .attributes, .closed => if (target == .file) .file else .unknown,
+        .removed, .renamed, .overflow, .unwatched => .unknown,
+    };
+}
 
 /// Whether a change is the loss of what may be on the way to something a
 /// filter wants without being wanted itself: a directory, whose loss is a
@@ -443,9 +452,9 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     // An ignore file changed is a change to the rules, kept or not.
     alias.filter.noticeEvent(alias.root, here);
     if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled);
-    const keeps = try alias.keeps(&b.names, io, here, kind, target);
+    const keeps = try alias.keeps(&b.names, io, here, kind, target, knownOf(kind, target));
     if (kind == .renamed and there != null) {
-        const keeps_from = try alias.keeps(&b.names, io, there.?, kind, target);
+        const keeps_from = try alias.keeps(&b.names, io, there.?, kind, target, .unknown);
         if (keeps and keeps_from) return b.pushDetail(gpa, io, alias.owner, here, .renamed, there, target);
         if (!keeps) try b.leaveOut(gpa, io, alias.owner, here, .created);
         if (!keeps_from) try b.leaveOut(gpa, io, alias.owner, there.?, .removed);
@@ -898,9 +907,10 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
         const there = if (from) |source| try alias.spellAlloc(gpa, source) else null;
         defer if (there) |spelled| gpa.free(spelled);
         if (target != .file) b.names.forget();
-        const keeps = try alias.keeps(&b.names, io, here, kind, target);
+        // Restored from a checkpoint, it says what was there then.
+        const keeps = try alias.keeps(&b.names, io, here, kind, target, .unknown);
         if (there) |spelled| {
-            const keeps_from = try alias.keeps(&b.names, io, spelled, kind, target);
+            const keeps_from = try alias.keeps(&b.names, io, spelled, kind, target, .unknown);
             if (keeps and keeps_from) return b.deferChange(gpa, io, alias.owner, here, .renamed, spelled, target);
             if (keeps) return b.deferChange(gpa, io, alias.owner, here, .created, null, target);
             if (keeps_from) return b.deferChange(gpa, io, alias.owner, spelled, .removed, null, target);

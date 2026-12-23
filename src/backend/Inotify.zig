@@ -537,11 +537,11 @@ fn stillCounted(n: *const Inotify, dir: []const u8) bool {
 
 /// Whether `subject` is outside what the watch `id` is about, so no
 /// event for it is reported. See `@import("../options.zig").AddOptions.filter`.
-fn excluded(n: *Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
+fn excluded(n: *Inotify, io: Io, id: WatchId, subject: []const u8, known: CompiledFilter.Known) CompiledFilter.QueryError!bool {
     const watch = n.watches.get(id) orelse return false;
     if (watch.filter.isEmpty()) return false;
     const parent = std.Io.Dir.path.dirname(subject) orelse watch.root;
-    return watch.filter.excludesPolicy(io, n.names.policy(io, parent, watch.identity_override), watch.root, subject);
+    return watch.filter.excludesKnown(io, n.names.policy(io, parent, watch.identity_override), watch.root, subject, known);
 }
 
 /// Whether a directory is so far outside the watch that it need not be
@@ -688,6 +688,9 @@ const Change = struct {
     dir: []const u8,
     /// The absolute path of the entry, in `named` until the next is decoded.
     path: []const u8,
+    /// The filter leaves the entry out: it is not reported, but is part of
+    /// the watch for what is wanted below it, or can lead there.
+    out: bool,
     /// Whether the kernel named an entry of `dir`, rather than reporting
     /// on the watched path itself -- a watched file, say.
     named: bool,
@@ -806,18 +809,22 @@ fn decode(n: *Inotify, io: Io, event: records.Record, owner: Owner) contract.Pol
     if (n.watches.get(watch)) |held| held.filter.noticeEvent(held.root, full);
     // Excluded before anything is reported, registered or counted: the
     // path is not part of this watch at all.
-    if (try n.excluded(io, watch, full) and try n.pruned(io, watch, full)) return null;
+    const vanished = event.mask & (linux.IN.DELETE | linux.IN.MOVED_FROM) != 0;
+    const known: CompiledFilter.Known = if (event.name == null or vanished or event.mask & linux.IN.ISDIR != 0) .unknown else .file;
+    const out = try n.excluded(io, watch, full, known);
+    if (out and try n.pruned(io, watch, full)) return null;
 
     return .{
         .watch = watch,
         .wd = event.wd,
         .dir = base,
         .path = full,
+        .out = out,
         .named = event.name != null,
         .cookie = event.cookie,
         .is_dir = event.mask & linux.IN.ISDIR != 0,
         .appeared = event.mask & (linux.IN.CREATE | linux.IN.MOVED_TO) != 0,
-        .vanished = event.mask & (linux.IN.DELETE | linux.IN.MOVED_FROM) != 0,
+        .vanished = vanished,
         .moved_from = event.mask & linux.IN.MOVED_FROM != 0,
         .moved_to = event.mask & linux.IN.MOVED_TO != 0,
         .modified = event.mask & linux.IN.MODIFY != 0,
@@ -859,8 +866,8 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
     if (change.moved_to) {
         const key: PendingKey = .{ .watch = change.watch, .cookie = change.cookie };
         const half = n.pending_renames.get(key) orelse return false;
-        const keeps_to = !try n.excluded(io, change.watch, change.path);
-        const keeps_from = !try n.excluded(io, change.watch, half.path);
+        const keeps_to = !change.out;
+        const keeps_from = !try n.excluded(io, change.watch, half.path, .unknown);
         if (keeps_to and keeps_from) {
             try batch.pushRename(n.gpa, io, change.watch, change.path, half.path, change.target());
         } else if (keeps_to) {
@@ -880,7 +887,7 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
 /// Reports what happened to the entry, for everything a pairing did not
 /// already answer.
 fn emit(n: *Inotify, io: Io, change: Change, paired: bool, batch: *Batch) contract.PollError!void {
-    if (try n.excluded(io, change.watch, change.path)) {
+    if (change.out) {
         // A link is made to lead elsewhere by another put in its place.
         if (!paired and (change.appeared or change.vanished))
             try batch.leaveOut(n.gpa, io, change.watch, change.path, if (change.appeared) .created else .removed);
@@ -988,7 +995,7 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
     while (n.pending_renames.count() != 0) {
         const key = n.pending_renames.keys()[0];
         const half = n.pending_renames.values()[0];
-        if (!try n.excluded(io, key.watch, half.path)) try batch.push(
+        if (!try n.excluded(io, key.watch, half.path, .unknown)) try batch.push(
             n.gpa,
             io,
             key.watch,
@@ -1033,7 +1040,7 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
             // Whatever the filter says of the name: it is an entry.
             try a.n.budget.found(entry.dir, entry.name);
             if (try a.n.pruned(a.io, a.id, entry.path)) return .over;
-            if (!try a.n.excluded(a.io, a.id, entry.path)) {
+            if (!try a.n.excluded(a.io, a.id, entry.path, .of(entry.kind))) {
                 try a.batch.push(a.n.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             if (entry.kind != .directory) return .over;

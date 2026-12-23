@@ -45,6 +45,7 @@ pub const flag = struct {
     pub const item_finder_info_mod: u32 = 0x0000_2000;
     pub const item_change_owner: u32 = 0x0000_4000;
     pub const item_xattr_mod: u32 = 0x0000_8000;
+    pub const item_is_file: u32 = 0x0001_0000;
     pub const item_is_dir: u32 = 0x0002_0000;
     pub const item_is_symlink: u32 = 0x0004_0000;
 };
@@ -70,6 +71,14 @@ pub const Record = struct {
 
     pub fn target(r: Record) Target {
         return if (r.flags & flag.item_is_dir != 0) .directory else .file;
+    }
+
+    /// Whether what is at the path is there and is no directory, as far as
+    /// the flags can say. They add up over whatever had the name: with a
+    /// removal, half a rename or two kinds among them they do not say it.
+    pub fn isFile(r: Record) bool {
+        const doubtful = flag.item_is_dir | flag.item_removed | flag.item_renamed;
+        return r.flags & (flag.item_is_file | flag.item_is_symlink) != 0 and r.flags & doubtful == 0;
     }
 
     pub fn renamed(r: Record) bool {
@@ -525,4 +534,12 @@ test "volume-root records preserve the canonical root spelling" {
         var it = iterate(bytes[0..len]);
         try std.testing.expectEqualStrings(if (prefix.len == 0) "/" else prefix, (try it.next()).?.path);
     }
+}
+
+test "flags name a file only where nothing among them says it may be gone, or a directory" {
+    const file = flag.item_is_file;
+    for ([_]u32{ file, file | flag.item_created, flag.item_is_symlink, file | flag.item_modified }) |flags|
+        try std.testing.expect((Record{ .id = .fromRaw(0), .flags = flags, .event = 0, .path = "/a" }).isFile());
+    for ([_]u32{ 0, flag.item_modified, flag.item_is_dir, file | flag.item_is_dir, file | flag.item_removed, file | flag.item_renamed }) |flags|
+        try std.testing.expect(!(Record{ .id = .fromRaw(0), .flags = flags, .event = 0, .path = "/a" }).isFile());
 }

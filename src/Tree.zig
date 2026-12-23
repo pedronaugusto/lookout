@@ -721,8 +721,12 @@ pub fn noticeEvent(t: *const Tree, id: WatchId, subject: []const u8) void {
 /// Whether `subject` is outside what the watch `id` is about, so no
 /// event for it is reported. See `@import("options.zig").AddOptions.filter`.
 pub fn excluded(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilter.QueryError!bool {
+    return t.excludedKnown(io, id, subject, .unknown);
+}
+
+fn excludedKnown(t: *const Tree, io: Io, id: WatchId, subject: []const u8, known: CompiledFilter.Known) CompiledFilter.QueryError!bool {
     const watch = t.watches.get(id) orelse return false;
-    return watch.filter.excludesPolicy(io, t.parentPolicy(id, subject), watch.root, subject);
+    return watch.filter.excludesKnown(io, t.parentPolicy(id, subject), watch.root, subject, known);
 }
 
 /// Whether a directory is so far outside the watch that it need not be
@@ -810,8 +814,11 @@ pub fn rescanDirectory(
         registration.filter.noticeEvent(registration.root, child);
         // Excluded before it is reported and before a node is made for
         // it, so an excluded directory never becomes a registration.
-        const pruned_here = try t.pruned(io, watch, child);
-        const out = try t.excluded(io, watch, child);
+        // Only a directory or a file with a node of its own is asked whether
+        // it is walked: nothing else becomes one.
+        const pruned_here = (change.file_kind == .directory or (change.file_kind == .file and t.track_entries)) and
+            try t.pruned(io, watch, child);
+        const out = try t.excludedKnown(io, watch, child, if (change.kind == .removed) .unknown else .of(change.file_kind));
         if (recursive and !pruned_here and change.file_kind == .directory and (remade or change.kind == .created)) {
             if (remade) {
                 if (!out) try batch.push(t.gpa, io, watch, child, .removed, .directory);
@@ -962,7 +969,7 @@ fn adopt(
                 t.gpa.free(entry);
                 continue;
             }
-            if (!try t.excluded(io, watch, entry)) {
+            if (!try t.excludedKnown(io, watch, entry, .of(file_kind))) {
                 try batch.push(t.gpa, io, watch, entry, .created, .of(file_kind));
             }
             if (file_kind == .directory) {

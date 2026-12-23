@@ -92,6 +92,95 @@ test "a .gitignore added, changed and removed under a live watch admits and drop
     }
 }
 
+test "a file that is there is matched once, and every path is answered as when its kind is not known" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Lines for directories alone, for either, and one that takes a
+    // directory back.
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n*.log\nmixed\n!mixed/\n" });
+    const files = [_][]const u8{ "build/a.o", "build/deep/b.o", "src/build", "src/a.zig", "src/a.log", "src/mixed" };
+    const dirs = [_][]const u8{ "build", "build/deep", "src", "mixed", "src/x.log" };
+    for (dirs) |name| try tmp.dir.createDirPath(io, name);
+    for (files) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const state = try IgnoreState.create(gpa);
+    defer state.destroy(io);
+    var filter: CompiledFilter = try .compile(gpa, .{ .ignore_files = .{ .state = state } });
+    defer filter.deinit();
+    for ([_][]const []const u8{ &files, &dirs }, [_]std.Io.File.Kind{ .file, .directory }) |names, kind| {
+        for (names) |name| {
+            const native = try gpa.dupe(u8, name);
+            defer gpa.free(native);
+            if (builtin.target.os.tag == .windows) std.mem.replaceScalar(u8, native, '/', '\\');
+            const subject = try std.Io.Dir.path.join(gpa, &.{ root, native });
+            defer gpa.free(subject);
+            const before = IgnoreState.test_access.matches;
+            const known = try filter.excludesKnown(io, filter.policy, root, subject, .of(kind));
+            const asked = IgnoreState.test_access.matches - before;
+            try expect.equal(@as(usize, if (kind == .file) 1 else 2), asked);
+            try expect.equal(try filter.excludes(io, root, subject), known);
+        }
+    }
+    // One of them for sure, so that the answers are not all one.
+    const object = try std.Io.Dir.path.join(gpa, &.{ root, "build", "a.o" });
+    defer gpa.free(object);
+    try testing.expect(try filter.excludesKnown(io, filter.policy, root, object, .file));
+}
+
+test "a changed file is matched once by the scan that finds it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+    for ([_][]const u8{ "changed", "same" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+    try watcher.impl.poll.scan(io, &watcher.batch);
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "changed", .data = "longer" });
+    const before = IgnoreState.test_access.matches;
+    try watcher.impl.poll.scan(io, &watcher.batch);
+    try expect.equal(@as(usize, 1), IgnoreState.test_access.matches - before);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try expect.equal(lookout.Kind.modified, watcher.batch.events.items[0].kind);
+}
+
+test "the removal of a directory that a line for directories names is reported" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for (wait.backends) |backend| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = ".gitignore", .data = "build/\n" });
+        try tmp.dir.createDirPath(io, "build");
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const build = try std.Io.Dir.path.join(gpa, &.{ root, "build" });
+        defer gpa.free(build);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+        try wait.drain(&watcher, io);
+
+        try tmp.dir.deleteDir(io, "build");
+        // Gone, it is no directory, and no line names it. FSEvents reports
+        // the removal of a path it knew, and it was not let into this one.
+        const wanted = watcher.backend() != .fsevents;
+        const got = try reported(&watcher, io, build, wanted);
+        if (wanted and !got) return wait.missed(&watcher);
+        try expect.equal(wanted, got);
+    }
+}
+
 test "an unreadable ignore file is listed, not silently skipped" {
     // Windows has no mode bits to take reading away with.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;

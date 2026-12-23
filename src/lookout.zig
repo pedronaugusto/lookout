@@ -1208,7 +1208,7 @@ pub const Watcher = struct {
                 const parent = Io.Dir.path.dirname(entry.path) orelse m.p.target;
                 const policy = if (m.p.filter.isEmpty()) m.p.filter.policy else identity.read(m.io, parent).policy(m.p.identity_override);
                 if (try m.p.filter.prunesPolicy(m.io, policy, m.p.target, entry.path)) return .over;
-                if (!try m.p.filter.excludesPolicy(m.io, policy, m.p.target, entry.path)) {
+                if (!try m.p.filter.excludesKnown(m.io, policy, m.p.target, entry.path, .of(entry.kind))) {
                     try m.w.batch.pushDetail(m.w.gpa, m.io, m.p.id, entry.path, .created, null, Target.of(entry.kind));
                 }
                 return if (entry.kind == .directory and m.p.recursive) .into else .over;
