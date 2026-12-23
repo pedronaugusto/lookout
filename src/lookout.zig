@@ -2483,6 +2483,72 @@ test "a watch polled beside a native backend is looked at once an interval, and 
     try expect.equal(look, try Looks.by(&w, fio, 20, .none));
 }
 
+test "a change under a polled watch is seen within one interval while native events keep coming" {
+    if (default_backend == .poll) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const shakedown = @import("shakedown");
+    const Fake = struct {
+        fn read(_: Allocator, _: Io, subject: []const u8) Filesystem {
+            return if (std.mem.endsWith(u8, subject, "remote")) .network else .local;
+        }
+    };
+    fs_type.test_access.source = Fake.read;
+    defer fs_type.test_access.source = null;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "local", "remote" }) |name| try tmp.dir.createDirPath(io, name);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const local = try std.Io.Dir.path.join(gpa, &.{ root, "local" });
+    defer gpa.free(local);
+    const remote = try std.Io.Dir.path.join(gpa, &.{ root, "remote" });
+    defer gpa.free(remote);
+    const written = try std.Io.Dir.path.join(gpa, &.{ local, "written" });
+    defer gpa.free(written);
+
+    const interval = 200;
+    const step = 10;
+    var w = try Watcher.init(gpa, io, .{ .latency = .fromMilliseconds(0), .poll_interval = .fromMilliseconds(interval) });
+    defer w.deinit(io);
+    const native = try w.add(io, local, .{});
+    const polled = try w.add(io, remote, .{});
+    try expect.equal(Backend.poll, w.capabilities(polled).?.backend);
+    try testing.expect(w.capabilities(native).?.backend != .poll);
+
+    // Time is the test's to move, and a wake ends each wait at once, as an
+    // event of the native backend's does.
+    var clock: shakedown.Clock = .init(io, .{});
+    const timed = clock.io();
+    w.wake();
+    try w.wait(timed, .none);
+
+    // Made just after a look, in between two, and just before the next.
+    for ([_]u32{ 0, 90, 190 }, 0..) |after, i| {
+        clock.advance(.fromMilliseconds(after));
+        var name: [32]u8 = undefined;
+        const sub = try std.mem.print(&name, "remote/{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "x" });
+        var elapsed: u32 = 0;
+        const seen = while (elapsed <= interval) : (elapsed += step) {
+            if (elapsed != 0) clock.advance(.fromMilliseconds(step));
+            try w.batch.push(gpa, timed, native, written, .modified, .file);
+            w.wake();
+            try w.wait(timed, .none);
+            for (w.batch.events.items) |event| {
+                if (event.id == polled) break;
+            } else continue;
+            break true;
+        } else false;
+        try testing.expect(seen);
+        // At the next look, which the native events neither hasten nor put
+        // off: an interval after the last.
+        try expect.equal(@as(u32, interval), after + elapsed);
+        w.batch.reset(gpa);
+    }
+}
+
 test "a watcher that has issued every id refuses another instead of reusing one" {
     const testing = std.testing;
     const gpa = testing.allocator;
