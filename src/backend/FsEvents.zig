@@ -50,6 +50,7 @@ const name_policy = @import("../identity.zig");
 const CompiledFilter = @import("../CompiledFilter.zig");
 const buffer = @import("../buffer.zig");
 const path_cmp = @import("../path.zig");
+const PathTree = @import("../path/tree.zig").PathTree;
 const refusal = @import("../refusal.zig");
 const records = @import("fsevents/records.zig");
 const trace = @import("../trace.zig");
@@ -106,6 +107,10 @@ resume_used: []bool,
 known: std.array_hash_map.Custom(KnownKey, Known, KnownKeyContext, true),
 /// Paths and retained revisions share storage; known keys borrow their nodes.
 paths: *CheckpointPaths,
+/// The known paths again, of every watch, by the directory each is in, so
+/// that what is below a path is found without reading all of `known`. A
+/// directory is here while a path in it is known, whether it is itself or not.
+folders: PathTree(Folder) = .empty,
 /// The half of a rename whose partner has not been delivered yet. The
 /// path it holds is owned here -- see `records.Half`.
 pairing: records.Pairing,
@@ -151,6 +156,9 @@ const Seeding = struct {
 /// The seeding walk reads it with each directory listing; a record compares
 /// it with an `lstat`, which reports the same fields for an unchanged entry.
 const Initial = walk.Meta;
+
+/// The known paths of one directory, linked by `CheckpointPaths.Node.sibling`.
+const Folder = struct { paths: std.DoublyLinkedList = .{} };
 
 /// What lookout remembers of a path that is there.
 const Known = struct {
@@ -505,6 +513,7 @@ pub fn deinit(f: *FsEvents, io: Io) void {
     f.gpa.free(f.resume_used);
     f.budget.deinit();
     f.known.deinit(f.gpa);
+    f.folders.deinit(f.gpa);
     f.paths.release();
     if (f.pairing.held) |half| f.gpa.free(half.path);
     std.c.dispatch.release(f.queue.as_object());
@@ -1013,7 +1022,7 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
     while (i > 0) {
         i -= 1;
         if (!pruned.items[i]) continue;
-        f.paths.remove(f.known.keys()[i].history.?);
+        f.retire(f.known.keys()[i].history.?);
         f.known.swapRemoveAt(i);
     }
     const NewlyReached = struct {
@@ -1954,10 +1963,10 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
     const entry = try f.known.getOrPut(f.gpa, .{ .id = id, .path = subject });
     if (entry.found_existing) return null;
     // The new entry is the last one, still keyed by the borrowed name.
-    const node = f.paths.prepare(id, subject) catch |err| {
-        _ = f.known.pop();
-        return err;
-    };
+    errdefer _ = f.known.pop();
+    const node = try f.paths.prepare(id, subject);
+    errdefer f.paths.discard(node);
+    try f.place(node);
     f.paths.publish(node);
     entry.key_ptr.path = node.path;
     entry.key_ptr.history = node;
@@ -2014,24 +2023,71 @@ fn unchangedInitial(f: *FsEvents, io: Io, record: Record) Io.Cancelable!?bool {
 
 /// Records that a path does not.
 fn forget(f: *FsEvents, id: WatchId, subject: []const u8) void {
-    if (f.known.fetchSwapRemove(.{ .id = id, .path = subject })) |entry| {
-        f.paths.remove(entry.key.history.?);
-    }
+    if (f.known.fetchSwapRemove(.{ .id = id, .path = subject })) |entry| f.retire(entry.key.history.?);
 }
 
-/// Forgets everything remembered under a subtree that has gone.
+/// Forgets everything remembered at `root` and under it, a subtree that has
+/// gone.
 fn forgetSubtree(f: *FsEvents, id: WatchId, root: []const u8) void {
-    var i: usize = 0;
-    while (i < f.known.count()) {
-        const key = f.known.keys()[i];
-        if (key.id == id and path_cmp.within(root, key.path)) {
-            f.paths.remove(key.history.?);
-            f.known.swapRemoveAt(i);
-        } else {
-            i += 1;
+    var below = f.knownBelow(id, root);
+    while (below.next()) |node| f.forget(id, node.path);
+}
+
+/// Puts a path about to be known among those of its directory. On failure
+/// it is not there. A path with nothing above it is in none.
+fn place(f: *FsEvents, node: *CheckpointPaths.Node) Allocator.Error!void {
+    const dir = path_cmp.above(node.path) orelse return;
+    const folder = f.folders.get(dir) orelse try f.folders.put(f.gpa, dir, .{});
+    folder.value.?.paths.append(&node.sibling);
+}
+
+/// Takes a placed path out from among those of its directory.
+fn displace(f: *FsEvents, node: *CheckpointPaths.Node) void {
+    const dir = path_cmp.above(node.path) orelse return;
+    const folder = f.folders.get(dir).?;
+    folder.value.?.paths.remove(&node.sibling);
+    if (folder.value.?.paths.first == null) f.folders.remove(f.gpa, folder);
+}
+
+/// Lets go of a known path's node, whose key is gone from `known` or about
+/// to be. Its bytes may go with it.
+fn retire(f: *FsEvents, node: *CheckpointPaths.Node) void {
+    f.displace(node);
+    f.paths.remove(node);
+}
+
+/// The known paths of watch `id` at `root` and below it, that at `root`
+/// first. The one `next` answered may be forgotten before `next` is asked
+/// again; nothing else may be, and none be placed.
+fn knownBelow(f: *FsEvents, id: WatchId, root: []const u8) KnownBelow {
+    const key = f.known.getKey(.{ .id = id, .path = root });
+    return .{ .id = id, .top = if (key) |known| known.history.? else null, .folders = f.folders.below(root) };
+}
+
+const KnownBelow = struct {
+    id: WatchId,
+    top: ?*CheckpointPaths.Node,
+    folders: PathTree(Folder).Below,
+    /// The next path of the folder being read.
+    upcoming: ?*std.DoublyLinkedList.Node = null,
+
+    fn next(k: *KnownBelow) ?*CheckpointPaths.Node {
+        if (k.top) |node| {
+            k.top = null;
+            return node;
+        }
+        while (true) {
+            while (k.upcoming) |link| {
+                const node: *CheckpointPaths.Node = .ofSibling(link);
+                k.upcoming = link.next;
+                path_cmp.look();
+                if (node.id == k.id) return node;
+            }
+            const folder = k.folders.next() orelse return null;
+            k.upcoming = folder.value.?.paths.first;
         }
     }
-}
+};
 
 fn forgetWatch(f: *FsEvents, id: WatchId) void {
     var i: usize = 0;
@@ -2040,7 +2096,7 @@ fn forgetWatch(f: *FsEvents, id: WatchId) void {
             i += 1;
             continue;
         }
-        f.paths.remove(f.known.keys()[i].history.?);
+        f.retire(f.known.keys()[i].history.?);
         f.known.swapRemoveAt(i);
     }
 }
@@ -2084,19 +2140,24 @@ fn refreshKnown(
 /// Moves everything remembered under `old` to sit under `new`, which is
 /// what a directory rename does to a tree. Each object is the one it was.
 fn rekey(f: *FsEvents, id: WatchId, old: []const u8, new: []const u8) Allocator.Error!void {
-    const Move = struct { before: []const u8, after: *CheckpointPaths.Node };
+    const Move = struct { before: *CheckpointPaths.Node, after: ?*CheckpointPaths.Node = null };
     var moved: std.ArrayList(Move) = .empty;
     var committed = false;
     defer {
-        if (!committed) for (moved.items) |move| f.paths.discard(move.after);
+        if (!committed) for (moved.items) |move| if (move.after) |after| {
+            f.displace(after);
+            f.paths.discard(after);
+        };
         moved.deinit(f.gpa);
     }
 
-    // Keep the remembered names available until every replacement path
-    // and the map capacity have been allocated. Publishing cannot fail.
-    for (f.known.keys()) |key| {
-        if (key.id != id) continue;
-        const rest = path_cmp.relative(old, key.path) orelse continue;
+    var below = f.knownBelow(id, old);
+    while (below.next()) |node| try moved.append(f.gpa, .{ .before = node });
+    // Keep the remembered names available until every replacement path,
+    // its place and the map capacity have been allocated. Publishing cannot
+    // fail.
+    for (moved.items) |*move| {
+        const rest = path_cmp.relative(old, move.before.path).?;
         const renamed = if (rest.len == 0)
             try f.gpa.dupe(u8, new)
         else
@@ -2104,18 +2165,21 @@ fn rekey(f: *FsEvents, id: WatchId, old: []const u8, new: []const u8) Allocator.
         errdefer f.gpa.free(renamed);
         const node = try f.paths.prepareOwned(id, renamed);
         errdefer f.paths.gpa.destroy(node);
-        try moved.append(f.gpa, .{ .before = key.path, .after = node });
+        try f.place(node);
+        move.after = node;
     }
     try f.known.ensureUnusedCapacity(f.gpa, moved.items.len);
     for (moved.items) |move| {
-        const removed = f.known.fetchSwapRemove(.{ .id = id, .path = move.before }).?;
-        f.paths.remove(removed.key.history.?);
-        const key: KnownKey = .{ .id = id, .path = move.after.path, .history = move.after };
+        const removed = f.known.fetchSwapRemove(.{ .id = id, .path = move.before.path }).?;
+        f.retire(removed.key.history.?);
+        const after = move.after.?;
+        const key: KnownKey = .{ .id = id, .path = after.path, .history = after };
         if (f.known.getPtr(key)) |there| {
             there.inode = removed.value.inode;
-            f.paths.discard(move.after);
+            f.displace(after);
+            f.paths.discard(after);
         } else {
-            f.paths.publish(move.after);
+            f.paths.publish(after);
             f.known.putAssumeCapacity(key, .{ .inode = removed.value.inode });
         }
     }
@@ -2348,6 +2412,114 @@ fn kindAt(batch: *const Batch, subject: []const u8) ?lookout.Kind {
         if (path_cmp.eql(event.path, subject)) return event.kind;
     }
     return null;
+}
+
+/// Whether the folders hold every known path once, each in its own, and
+/// nothing else.
+fn foldersSound(f: *const FsEvents) bool {
+    if (!f.folders.sound()) return false;
+    var placed: usize = 0;
+    var folders = f.folders.all();
+    while (folders.next()) |folder| {
+        var link = folder.value.?.paths.first orelse return false;
+        while (true) {
+            const node: *CheckpointPaths.Node = .ofSibling(link);
+            const key = f.known.getKey(.{ .id = node.id, .path = node.path }) orelse return false;
+            if (key.history != node or !path_cmp.eql(path_cmp.above(node.path).?, folder.path)) return false;
+            placed += 1;
+            link = link.next orelse break;
+        }
+    }
+    return placed == f.known.count();
+}
+
+test "a renamed file and a directory that is gone cost what was there, however much else is known" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id: WatchId = .fromRaw(0);
+    const other: WatchId = .fromRaw(1);
+    var costs: [2][4]usize = undefined;
+    for (&costs, [_]usize{ 16, 256 }) |*cost, beside| {
+        var f = try FsEvents.init(gpa, io, .{});
+        defer f.deinit(io);
+        var name: [64]u8 = undefined;
+        for (0..beside) |i| {
+            try f.remember(id, try std.mem.print(&name, "/w/beside/{d}", .{i}));
+            try f.remember(id, try std.mem.print(&name, "/w/{d}/deep/file", .{i}));
+        }
+        // `/w/gone/unknown` is known itself to neither watch, only what is in it.
+        for ([_][]const u8{ "/w/page.tmp", "/w/gone", "/w/gone/a", "/w/gone/unknown/b", "/w/gone/c", "/w/gone/c/d", "/w/goner" }) |path| try f.remember(id, path);
+        try f.remember(other, "/w/gone/a");
+        const known = f.known.count();
+
+        var at = path_cmp.test_access.looks;
+        const steps = [_]*const fn (*FsEvents) Allocator.Error!void{
+            struct {
+                fn save(b: *FsEvents) Allocator.Error!void {
+                    try b.rekey(id, "/w/page.tmp", "/w/page");
+                }
+            }.save,
+            struct {
+                fn move(b: *FsEvents) Allocator.Error!void {
+                    try b.rekey(id, "/w/gone", "/w/moved/here");
+                }
+            }.move,
+            struct {
+                fn delete(b: *FsEvents) Allocator.Error!void {
+                    b.forgetSubtree(id, "/w/moved/here");
+                }
+            }.delete,
+            struct {
+                fn again(b: *FsEvents) Allocator.Error!void {
+                    b.forgetSubtree(id, "/w/moved/here");
+                }
+            }.again,
+        };
+        for (steps, cost, 0..) |step, *looks, i| {
+            at = path_cmp.test_access.looks;
+            try step(&f);
+            looks.* = path_cmp.test_access.looks - at;
+            try testing.expect(f.foldersSound());
+            if (i == 1) for ([_][]const u8{ "/w/page", "/w/moved/here", "/w/moved/here/a", "/w/moved/here/unknown/b", "/w/moved/here/c", "/w/moved/here/c/d", "/w/goner" }) |path|
+                try testing.expect(f.known.contains(.{ .id = id, .path = path }));
+            try expect.equal(if (i < 2) known else known - 5, f.known.count());
+        }
+        // The other watch's path stayed where it was, as did the like name.
+        try testing.expect(f.known.contains(.{ .id = other, .path = "/w/gone/a" }));
+        try testing.expect(f.known.contains(.{ .id = id, .path = "/w/goner" }));
+    }
+    try expect.equalSlices(usize, &costs[0], &costs[1]);
+}
+
+test "a directory's new name that runs out of memory leaves what is known as it was" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const id: WatchId = .fromRaw(0);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var f = try FsEvents.init(gpa, io, .{});
+        defer f.deinit(io);
+        for ([_][]const u8{ "/w/old", "/w/old/a", "/w/old/b/c", "/w/new", "/w/new/a" }) |path| try f.remember(id, path);
+        const known = f.known.count();
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        f.gpa = failing.allocator();
+        const result = f.rekey(id, "/w/old", "/w/new");
+        f.gpa = gpa;
+        try testing.expect(f.foldersSound());
+        if (result) |_| {
+            // Two of the names were known already.
+            try expect.equal(known - 2, f.known.count());
+            try testing.expect(f.known.contains(.{ .id = id, .path = "/w/new/b/c" }));
+            break;
+        } else |err| {
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(known, f.known.count());
+            try testing.expect(f.known.contains(.{ .id = id, .path = "/w/old/b/c" }));
+        }
+    }
+    try testing.expect(fail_index > 0);
 }
 
 test "add returns before its walk, and a path the walk has not reached is judged by its own times" {

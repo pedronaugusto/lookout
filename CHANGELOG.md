@@ -10,6 +10,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The first `poll` after an `add` that resumes from a checkpoint takes time in proportion to the changes made meanwhile. With tens of thousands of files gone, it spent most of it moving the rest of the queue up by one for each.
 
+- On FSEvents, a rename takes time in proportion to what is renamed, and a deleted directory to what was known below it. Each looked at every path the watcher knows, so saving a file by renaming a temporary one over it cost more the larger the tree, and deleting a tree cost the square of it. It takes some 16 bytes more for each path known, and one path more for each directory.
+
 ## [0.9.1] - 2026-12-23
 
 ### Changed

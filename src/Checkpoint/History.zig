@@ -100,6 +100,14 @@ pub const Node = struct {
     removed: Revision = none,
     prev: ?*Node = null,
     next: ?*Node = null,
+    /// For the watcher's thread alone, and not under the lock: this path
+    /// among those it knows in one directory, from before it is published
+    /// until it is removed.
+    sibling: std.DoublyLinkedList.Node = .{},
+
+    pub fn ofSibling(link: *std.DoublyLinkedList.Node) *Node {
+        return @fieldParentPtr("sibling", link);
+    }
 };
 
 pub fn init(gpa: Allocator) Allocator.Error!*History {
