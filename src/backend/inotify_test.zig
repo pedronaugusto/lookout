@@ -986,6 +986,45 @@ test "a directory that is new to a watch is listed once" {
     }
 }
 
+test "a record that changes no registration allocates nothing" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/file", .data = "x" });
+    const in = try below(root, "in");
+    defer testing.allocator.free(in);
+
+    var counting: shakedown.alloc.Counting = .init(testing.allocator);
+    var watcher: lookout.Watcher = try .init(counting.allocator(), io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    // Two watches reach the directory.
+    _ = try watcher.add(io, root, .{ .recursive = true });
+    _ = try watcher.add(io, in, .{});
+    try wait.drain(&watcher, io);
+
+    // The first change has the paths recorded and the directory counted.
+    const file = try tmp.dir.openFile(io, "in/file", .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, "1", 0);
+    try readQueue(&watcher, io);
+    try expect.equal(@as(usize, 2), watcher.batch.events.items.len);
+    const before = counting;
+    for (0..50) |_| {
+        // Read one by one, as the kernel makes one of two alike in a row.
+        try file.writePositionalAll(io, "2", 0);
+        try readQueue(&watcher, io);
+    }
+    try expect.equal(before.allocations, counting.allocations);
+    try expect.equal(before.resizes, counting.resizes);
+    try expect.equal(before.remaps, counting.remaps);
+    try expect.equal(before.frees, counting.frees);
+    try expect.equal(@as(usize, 2), watcher.batch.events.items.len);
+}
+
 test "a filter asks once how a directory compares names for all the changes of a read" {
     const testing = std.testing;
     const gpa = testing.allocator;

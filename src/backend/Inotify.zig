@@ -95,6 +95,13 @@ mask: u32,
 /// then is a path that moved out of the watch, which from inside the
 /// watch is a removal.
 pending_renames: std.array_hash_map.Auto(PendingKey, Pending),
+/// Room for what `handle` copies of one record, kept so that a record that
+/// changes no registration allocates nothing: the watches it reaches with
+/// the bytes of their paths, and the path of the entry it names, for one
+/// watch at a time.
+owners: std.ArrayList(Owner) = .empty,
+owner_paths: std.ArrayList(u8) = .empty,
+named: std.ArrayList(u8) = .empty,
 /// The name policy of the directory a filter was last asked in. Forgotten
 /// when a read's records or a tree's walk begins, and at a record about a
 /// directory.
@@ -221,6 +228,9 @@ pub fn deinit(n: *Inotify, io: Io) void {
     n.watches.deinit(n.gpa);
     for (n.pending_renames.values()) |half| n.gpa.free(half.path);
     n.pending_renames.deinit(n.gpa);
+    n.owners.deinit(n.gpa);
+    n.owner_paths.deinit(n.gpa);
+    n.named.deinit(n.gpa);
     n.budget.deinit();
     // Through `io`: a reactor runtime keeps what it knows of a descriptor
     // it has waited on until it is told the descriptor is gone.
@@ -676,8 +686,8 @@ const Change = struct {
     /// The directory the watch descriptor stands for in the watch, borrowed
     /// from `handle`.
     dir: []const u8,
-    /// The absolute path of the entry, owned by `handle`.
-    path: []u8,
+    /// The absolute path of the entry, in `named` until the next is decoded.
+    path: []const u8,
     /// Whether the kernel named an entry of `dir`, rather than reporting
     /// on the watched path itself -- a watched file, say.
     named: bool,
@@ -712,7 +722,6 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
     if (event.mask & linux.IN.ISDIR != 0) n.names.forget();
     // Copied: what a record says changes the registrations.
     const owners = try n.ownersOf(event.wd) orelse return;
-    defer n.freeOwners(owners);
 
     // A deletion or a move of the watched path itself is news only to a
     // watch whose root it is. A directory below a root is an entry of one
@@ -773,7 +782,6 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
     }
     for (owners) |owner| {
         const change = (try n.decode(io, event, owner)) orelse continue;
-        defer n.gpa.free(change.path);
         const paired = try n.pair(io, &change, batch);
         try n.emit(io, change, paired, batch);
         try n.bookkeep(io, change, paired, batch);
@@ -786,20 +794,19 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
 fn decode(n: *Inotify, io: Io, event: records.Record, owner: Owner) contract.PollError!?Change {
     const watch = owner.watch;
     const base = owner.path;
-    const full = if (event.name) |name|
-        try std.Io.Dir.path.join(n.gpa, &.{ base, name })
-    else
-        try n.gpa.dupe(u8, base);
-    errdefer n.gpa.free(full);
+    n.named.clearRetainingCapacity();
+    try n.named.appendSlice(n.gpa, base);
+    if (event.name) |name| {
+        if (!std.mem.endsWith(u8, base, "/")) try n.named.append(n.gpa, '/');
+        try n.named.appendSlice(n.gpa, name);
+    }
+    const full: []const u8 = n.named.items;
 
     // An ignore file changed is a change to the rules, reported or not.
     if (n.watches.get(watch)) |held| held.filter.noticeEvent(held.root, full);
     // Excluded before anything is reported, registered or counted: the
     // path is not part of this watch at all.
-    if (try n.excluded(io, watch, full) and try n.pruned(io, watch, full)) {
-        n.gpa.free(full);
-        return null;
-    }
+    if (try n.excluded(io, watch, full) and try n.pruned(io, watch, full)) return null;
 
     return .{
         .watch = watch,
@@ -943,23 +950,23 @@ fn rootedAt(n: *const Inotify, owner: Owner) ?*const Watch {
 }
 
 /// A copy of what every watch has on `wd`, or null when there is nothing.
-/// The caller frees it with `freeOwners`.
-fn ownersOf(n: *const Inotify, wd: i32) Allocator.Error!?[]Owner {
+/// It is good until the next one is made.
+fn ownersOf(n: *Inotify, wd: i32) Allocator.Error!?[]const Owner {
     const registration = n.wds.getPtr(wd) orelse return null;
-    const owners = try n.gpa.alloc(Owner, registration.owners.items.len);
-    errdefer n.gpa.free(owners);
-    var copied: usize = 0;
-    errdefer for (owners[0..copied]) |owner| n.gpa.free(owner.path);
-    for (registration.owners.items, owners) |held, *owner| {
-        owner.* = .{ .watch = held.watch, .path = try n.gpa.dupe(u8, held.path) };
-        copied += 1;
+    const held = registration.owners.items;
+    var bytes: usize = 0;
+    for (held) |owner| bytes += owner.path.len;
+    n.owners.clearRetainingCapacity();
+    n.owner_paths.clearRetainingCapacity();
+    try n.owners.ensureUnusedCapacity(n.gpa, held.len);
+    // Whole at once, so that no path moves as the next is copied.
+    try n.owner_paths.ensureUnusedCapacity(n.gpa, bytes);
+    for (held) |owner| {
+        const at = n.owner_paths.items.len;
+        n.owner_paths.appendSliceAssumeCapacity(owner.path);
+        n.owners.appendAssumeCapacity(.{ .watch = owner.watch, .path = n.owner_paths.items[at..] });
     }
-    return owners;
-}
-
-fn freeOwners(n: *const Inotify, owners: []Owner) void {
-    for (owners) |owner| n.gpa.free(owner.path);
-    n.gpa.free(owners);
+    return n.owners.items;
 }
 
 /// Releases every kernel watch of a watch whose root is no longer at its
