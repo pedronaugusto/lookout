@@ -855,16 +855,22 @@ pub fn rescanDirectory(
         }
         if (recursive and change.file_kind == .directory and change.kind == .removed) t.removeSubtree(io, watch, child);
     }
-    // A file this scan cannot yet call settled keeps its hold.
-    if (batch.held.count() != 0) for (next.entries.keys(), next.entries.values()) |name, meta| {
+    try t.keepUncertain(io, watch, dir_path, &next, batch);
+    if (put_off) try t.postpone(io, id, batch);
+    t.nodes.get(id).?.snapshot.accept(t.gpa, &next);
+    if (!put_off) _ = t.postponed.swapRemove(id);
+}
+
+/// Keeps the hold of each file of the listing `next`, of the directory at
+/// `dir_path`, that its scan cannot yet call settled.
+fn keepUncertain(t: *Tree, io: Io, watch: WatchId, dir_path: []const u8, next: *const Snapshot, batch: *Batch) Allocator.Error!void {
+    if (batch.held.count() == 0) return;
+    for (next.entries.keys(), next.entries.values()) |name, meta| {
         if (!meta.uncertain()) continue;
         const child = try std.Io.Dir.path.join(t.gpa, &.{ dir_path, name });
         defer t.gpa.free(child);
         batch.keep(io, watch, child);
-    };
-    if (put_off) try t.postpone(io, id, batch);
-    t.nodes.get(id).?.snapshot.accept(t.gpa, &next);
-    if (!put_off) _ = t.postponed.swapRemove(id);
+    }
 }
 
 /// Registers a directory that has appeared under a recursive watch, and

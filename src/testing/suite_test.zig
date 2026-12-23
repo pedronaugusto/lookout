@@ -3410,7 +3410,7 @@ test "two watchers in one process do not disturb each other" {
 /// The number the next descriptor opened would have, on a system that gives
 /// out the lowest free one. Zero on Windows, whose handles say nothing.
 fn nextDescriptor(io: std.Io) !usize {
-    if (builtin.os.tag == .windows) return 0;
+    if (builtin.target.os.tag == .windows) return 0;
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
     defer dir.close(io);
     return @intCast(dir.handle);
