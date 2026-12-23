@@ -26,15 +26,13 @@ const options: reactor.Runtime.Options = .{
     .max_tasks = 64,
 };
 
-/// Builds and starts a runtime, or skips where this system has no evented
+/// Starts a runtime, or skips where this system has no evented
 /// backend for it.
 fn start(runtime: *reactor.Runtime) !void {
     runtime.init(std.testing.allocator, options) catch |err| switch (err) {
         error.BackendUnavailable => return error.SkipZigTest,
         else => |e| return e,
     };
-    errdefer runtime.deinit();
-    try runtime.start();
 }
 
 /// Sleeps `millis` on the test I/O from a thread the test started, which

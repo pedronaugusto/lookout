@@ -115,7 +115,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Owned {
     // The names read borrow from the token's copy in the arena. A token is
     // bounded by its own length: every name in it is spelled there.
     const held = try arena.allocator().dupe(u8, text);
-    const wire = strand.json.parseLeaky(Wire.State, arena.allocator(), held, .{}, .{ .limits = .sized(text.len) }) catch |err| return switch (err) {
+    const wire = strand.json.parseLeaky(Wire.State, arena.allocator(), held, .{ .limits = .sized(text.len) }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidCheckpoint,
     };
