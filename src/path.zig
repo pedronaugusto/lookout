@@ -102,6 +102,31 @@ pub fn Set(comptime V: type) type {
     return std.array_hash_map.Custom([]const u8, V, ArrayMapContext, true);
 }
 
+/// `path`, absolute and as the kernel spells it, in the form in which Windows
+/// takes a name of any length: without the prefix, its own calls refuse one of
+/// 260 characters or more as a path that is not there. One already in that
+/// form, or a device's, stays. The caller owns the result.
+pub fn verbatim(gpa: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]u8 {
+    if (std.mem.startsWith(u8, path, "\\\\?\\") or std.mem.startsWith(u8, path, "\\\\.\\")) return gpa.dupe(u8, path);
+    // A share: `\\server\share` is `\\?\UNC\server\share`.
+    if (std.mem.startsWith(u8, path, "\\\\")) return std.mem.concat(gpa, u8, &.{ "\\\\?\\UNC\\", path[2..] });
+    return std.mem.concat(gpa, u8, &.{ "\\\\?\\", path });
+}
+
+test "a Windows path is put in the form that takes any length once" {
+    const gpa = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "C:\\a\\b", "\\\\?\\C:\\a\\b" },
+        .{ "\\\\server\\share\\a", "\\\\?\\UNC\\server\\share\\a" },
+        .{ "\\\\?\\C:\\a", "\\\\?\\C:\\a" },
+        .{ "\\\\.\\pipe", "\\\\.\\pipe" },
+    }) |pair| {
+        const got = try verbatim(gpa, pair[0]);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(pair[1], got);
+    }
+}
+
 test "canonical kernel paths retain case composition invalid bytes and boundaries" {
     const testing = std.testing;
     try testing.expect(!eql("/w/A", "/w/a"));

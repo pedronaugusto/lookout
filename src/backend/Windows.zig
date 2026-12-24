@@ -332,7 +332,9 @@ pub fn overflowForTest(w: *Windows, io: Io, id: WatchId) !void {
 
 /// Opens a directory for overlapped change notification.
 fn open(gpa: Allocator, path: []const u8) contract.AddError!windows.HANDLE {
-    const wide = std.unicode.wtf8ToWtf16LeAllocZ(gpa, path) catch |err| switch (err) {
+    const long = try path_cmp.verbatim(gpa, path);
+    defer gpa.free(long);
+    const wide = std.unicode.wtf8ToWtf16LeAllocZ(gpa, long) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidWtf8 => return error.BadPathName,
     };

@@ -316,3 +316,41 @@ test "a watch whose reads keep ending does not hold up the one added after it" {
     }
     try testing.expect(quiet);
 }
+
+test "a directory whose path is past the length Windows takes by default is watched, there or not yet" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]bool{ false, true }) |pending| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const part = "a-name-of-some-forty-characters-or-so-01";
+        const deep = part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part ++ "/" ++ part;
+        try tmp.dir.createDirPath(io, deep);
+        const above = try tmp.dir.realPathFileAlloc(io, deep, gpa);
+        defer gpa.free(above);
+        try testing.expect(above.len > 260);
+        const root = try std.Io.Dir.path.join(gpa, &.{ above, "watched" });
+        defer gpa.free(root);
+        const file = try std.Io.Dir.path.join(gpa, &.{ root, "made.txt" });
+        defer gpa.free(file);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+        defer watcher.deinit(io);
+        if (!pending) try tmp.dir.createDirPath(io, deep ++ "/watched");
+        _ = try watcher.add(io, root, .{ .pending = pending });
+        if (pending) try tmp.dir.createDirPath(io, deep ++ "/watched");
+        try wait.drain(&watcher, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = deep ++ "/watched/made.txt", .data = "x" });
+        var found = false;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(found)) {
+            for (try pace.poll(io, ms(200))) |event| {
+                if (event.kind == .created and std.mem.eql(u8, event.path, file)) found = true;
+            }
+        }
+        try wait.seen(&watcher, found);
+    }
+}
