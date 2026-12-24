@@ -378,7 +378,8 @@ the next wait one early return that the loop absorbs.
   change `settle` or `debounce` holds back is not waited for: the history is
   told its path as the file is seen, so `since` names it before `poll` does. A
   watch that loses changes or stops ends the wait, since the file may be among
-  what was lost, and no clock from before is answered.
+  what was lost, and no clock from before is answered for any watch the file is
+  under: another one may not have come as far as the file.
   The files are recognized by the epoch in their names and never handed out,
   even after a wait gave up. The history is read and written under a blocking
   lock, because the question comes from a thread that is not the poller's.

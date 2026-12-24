@@ -108,14 +108,17 @@ const State = struct {
     next_cookie: u64 = 0,
 
     /// Ends each wait for a file under `root`, whose watch lost changes or
-    /// answers for nothing any more: the file may be among what was lost,
-    /// and no clock from before the loss is answered, whatever comes.
-    fn endWaits(state: *State, root: []const u8) bool {
+    /// answers for nothing any more: the file may be among what was lost.
+    /// Another watch the file is under may not have come as far as the file
+    /// yet, and nothing says so any more: it forgets what is before `tick`
+    /// too, so no clock from before the wait ended is answered by either.
+    fn endWaits(state: *State, gpa: Allocator, root: []const u8, tick: u64) bool {
         var ended = false;
         for (state.cookies.values()) |*cookie| {
-            if (!cookie.under(root)) continue;
+            if (cookie.seen == .gone or !cookie.under(root)) continue;
             cookie.seen = .gone;
             ended = true;
+            for (state.watches.values()) |*w| if (cookie.under(w.root)) w.forget(gpa, state, tick);
         }
         return ended;
     }
@@ -242,16 +245,16 @@ fn cookiePrefix(h: *const ChangeLog, buffer: *[32]u8) []const u8 {
 /// Whether `event` is about one of `sync`'s files, whatever became of its
 /// wait: never handed out.
 pub fn discards(h: *const ChangeLog, event: Event) bool {
-    return h.cookieNumber(event) != null;
+    return h.cookieNumber(event.path) != null;
 }
 
-/// The number of the file of `sync`'s that `event` is about, or null for any
-/// other path. Its name says which it is, whatever its directory is spelled
-/// as: a watch spells it as the kernel does, and `sync`'s caller need not.
-fn cookieNumber(h: *const ChangeLog, event: Event) ?u64 {
+/// The number of the file of `sync`'s that `path` is, or null for any other
+/// path. Its name says which it is, whatever its directory is spelled as: a
+/// watch spells it as the kernel does, and `sync`'s caller need not.
+fn cookieNumber(h: *const ChangeLog, path: []const u8) ?u64 {
     var buffer: [32]u8 = undefined;
     const prefix = h.cookiePrefix(&buffer);
-    const name = std.Io.Dir.path.basename(event.path);
+    const name = std.Io.Dir.path.basename(path);
     if (!std.mem.startsWith(u8, name, prefix)) return null;
     return std.fmt.parseInt(u64, name[prefix.len..], 10) catch null;
 }
@@ -266,6 +269,8 @@ fn cookieNumber(h: *const ChangeLog, event: Event) ?u64 {
 /// well, and has not been handed out: where one of `sync`'s files is among
 /// `events`, each of those is kept too, before the wait ends, so that the
 /// answer `sync` promises names it. It is kept again when it is handed out.
+/// `sync`'s own files are held back like any other path, and are not kept
+/// from there either.
 pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch) void {
     var guard = h.state.acquireUncancelable(io);
     defer guard.deinit(io);
@@ -275,7 +280,7 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
     // Waiters see nothing of this before the guard is let go of.
     defer if (signal) h.seen.broadcast(io);
     for (events) |event| {
-        const number = h.cookieNumber(event) orelse {
+        const number = h.cookieNumber(event.path) orelse {
             changed = true;
             continue;
         };
@@ -296,13 +301,13 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
         switch (event.kind) {
             .overflow => {
                 w.forget(h.gpa, state, tick);
-                if (state.endWaits(w.root)) signal = true;
+                if (state.endWaits(h.gpa, w.root, tick)) signal = true;
                 continue;
             },
             .unwatched => {
                 w.forget(h.gpa, state, tick);
                 w.holed = true;
-                if (state.endWaits(w.root)) signal = true;
+                if (state.endWaits(h.gpa, w.root, tick)) signal = true;
                 continue;
             },
             else => {},
@@ -314,10 +319,11 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
         if ((event.kind == .removed or event.kind == .renamed) and std.mem.eql(u8, event.path, w.root)) {
             w.forget(h.gpa, state, tick);
             w.holed = true;
-            if (state.endWaits(w.root)) signal = true;
+            if (state.endWaits(h.gpa, w.root, tick)) signal = true;
         }
     }
     for (batch.held.keys()[0..held], batch.held.values()[0..held]) |key, entry| {
+        if (h.cookieNumber(key.path) != null) continue;
         const w = state.watches.getPtr(key.id) orelse continue;
         if (w.holed) continue;
         h.keep(state, w, key.path, entry.target, tick);
@@ -381,7 +387,7 @@ pub const SyncError = error{
 /// after the file was seen. A change `poll` still holds back is in the
 /// history by then all the same: see `record`. A watch that loses changes,
 /// or stops, ends the wait: what was lost may be the file, and `changes`
-/// answers null for every clock from before. Called from any thread but the
+/// answers null for every clock from before, for each watch `dir` is under. Called from any thread but the
 /// one that polls, which must be polling meanwhile. The file is never handed
 /// out.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
@@ -521,6 +527,39 @@ test "a watch answers for what it saw whole, and null for the rest" {
     try testing.expect(try h.changes(io, arena, a, h.clock(io)) == null);
 }
 
+test "a change held back is kept for the answer, and another wait's file is not" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const h = try ChangeLog.create(gpa, io, 100);
+    defer h.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const id: WatchId = .fromRaw(1);
+    try h.added(io, id, "/w");
+    const start = h.clock(io);
+    var buffers: [2][64]u8 = undefined;
+    var prefix: [32]u8 = undefined;
+    const mine = try std.mem.print(&buffers[0], "/w/{s}0", .{h.cookiePrefix(&prefix)});
+    const other = try std.mem.print(&buffers[1], "/w/{s}1", .{h.cookiePrefix(&prefix)});
+    {
+        var guard = h.state.acquireUncancelable(io);
+        defer guard.deinit(io);
+        for (0..2) |number| try guard.value().cookies.put(gpa, number, .{ .dir = "/w", .real = null });
+    }
+    // Far past what the test takes: both are held to its end.
+    var batch: Batch = .init(.{ .debounce = .fromSeconds(600) });
+    defer batch.deinit(gpa);
+    try batch.push(gpa, io, id, "/w/changed", .modified, .file);
+    try batch.push(gpa, io, id, other, .created, .file);
+    try expect.equal(@as(usize, 2), batch.held.count());
+
+    h.record(io, &.{.{ .id = id, .path = mine, .kind = .removed, .target = .file }}, &batch);
+    const answer = (try h.changes(io, arena_state.allocator(), id, start)).?;
+    try expect.equal(@as(usize, 1), answer.paths.len);
+    try testing.expectEqualStrings("/w/changed", answer.paths[0].path);
+}
+
 test "a wait ends at the file's removal, whichever watch says it, and at a loss" {
     const testing = std.testing;
     const io = testing.io;
@@ -563,8 +602,23 @@ test "a wait ends at the file's removal, whichever watch says it, and at a loss"
     try expect.equal(Cookie.Seen.there, seen(h, 1));
     try expect.equal(Cookie.Seen.no, seen(h, 2));
 
-    // What a watch lost may be the file.
+    // What a watch lost may be the file. The other watch it is under may
+    // not have come as far, so it answers for nothing before either; one the
+    // file is not under does.
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const c: WatchId = .fromRaw(3);
+    try h.added(io, c, "/apart");
+    const before = h.clock(io);
     h.record(io, &.{.{ .id = a, .path = "/real/w", .kind = .overflow, .target = .directory }}, &none);
+    try testing.expect(try h.changes(io, arena, a, before) == null);
+    try testing.expect(try h.changes(io, arena, b, before) == null);
+    try testing.expect(try h.changes(io, arena, c, before) != null);
+    // With no wait to end, a loss is the watch's own.
+    const after = h.clock(io);
+    h.record(io, &.{.{ .id = a, .path = "/real/w", .kind = .overflow, .target = .directory }}, &none);
+    try testing.expect(try h.changes(io, arena, b, after) != null);
     try expect.equal(Cookie.Seen.gone, seen(h, 1));
     try expect.equal(Cookie.Seen.gone, seen(h, 2));
     try expect.equal(Cookie.Seen.no, seen(h, 3));
