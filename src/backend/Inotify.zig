@@ -75,6 +75,11 @@ wds: std.array_hash_map.Auto(i32, Registration),
 /// `register`, `release` and `drop` alone change either, and each changes
 /// both or neither.
 places: Places,
+/// The directories that watched directories are in, by kernel descriptor, with
+/// the watches: a directory that is removed while a process has it open is
+/// told of by none of its own records. They are beside `wds`, where a descriptor
+/// can be as well: `letGo` asks both. See `listenAbove`.
+above: std.array_hash_map.Auto(i32, std.ArrayList(WatchId)) = .empty,
 /// How many entries each watched directory holds, against
 /// `@import("../options.zig").Options.max_dir_entries`.
 budget: Budget,
@@ -126,6 +131,8 @@ const Watch = struct {
     owed: bool = false,
     /// Whether the walk under way was refused one.
     put_off: bool = false,
+    /// The descriptor in `above` this watch is listed under.
+    above: ?i32 = null,
 };
 
 /// One half of a rename, waiting for the other.
@@ -180,6 +187,10 @@ const base_mask: u32 = linux.IN.CREATE | linux.IN.DELETE | linux.IN.MODIFY |
     linux.IN.DELETE_SELF | linux.IN.MOVE_SELF |
     linux.IN.EXCL_UNLINK | linux.IN.DONT_FOLLOW;
 
+/// What is asked of the directory a watched directory is in. Added to what is
+/// asked of it already, where it is itself watched.
+const above_mask: u32 = linux.IN.DELETE | linux.IN.ONLYDIR | linux.IN.DONT_FOLLOW;
+
 /// Big enough that a burst of renames in one directory is one read. The
 /// kernel refuses a read smaller than the next event, never a short one.
 const read_buffer_len = 8192;
@@ -221,6 +232,8 @@ pub fn deinit(n: *Inotify, io: Io) void {
     var places = n.places.all();
     while (places.next()) |place| place.value.?.deinit(n.gpa);
     n.places.deinit(n.gpa);
+    for (n.above.values()) |*ids| ids.deinit(n.gpa);
+    n.above.deinit(n.gpa);
     for (n.watches.values()) |*watch| {
         n.gpa.free(watch.root);
         watch.filter.deinit();
@@ -245,8 +258,8 @@ pub fn fd(n: *const Inotify) ?posix.fd_t {
     return n.ifd;
 }
 
-/// How many kernel watches this backend holds, which is what the
-/// per-user `max_user_watches` cap counts. See `lookout.Watcher.Stats`.
+/// How many paths have a kernel watch, which the per-user
+/// `max_user_watches` cap counts. See `lookout.Watcher.Stats`.
 pub fn registrationCount(n: *const Inotify) usize {
     return n.wds.count();
 }
@@ -279,7 +292,10 @@ pub fn add(
     errdefer n.removeWatchDescriptors(id, n.watches.getPtr(id).?);
 
     _ = try n.register(id, abs_path, .of(stat.kind));
-    if (stat.kind == .directory) try n.budget.seed(io, abs_path);
+    if (stat.kind == .directory) {
+        try n.listenAbove(id);
+        try n.budget.seed(io, abs_path);
+    }
     if (stat.kind != .directory or !options.recursive) return;
     try n.coverTree(io, id, abs_path, .uncounted, batch);
 }
@@ -723,6 +739,8 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         return;
     }
     if (event.mask & linux.IN.ISDIR != 0) n.names.forget();
+    if (event.mask & (linux.IN.DELETE_SELF | linux.IN.UNMOUNT | linux.IN.IGNORED) != 0) n.dropAbove(event.wd);
+    if (event.name) |name| if (event.mask & linux.IN.DELETE != 0) try n.unseat(io, event.wd, name, batch);
     // Copied: what a record says changes the registrations.
     const owners = try n.ownersOf(event.wd) orelse return;
 
@@ -760,8 +778,11 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
     if (event.mask & linux.IN.MOVE_SELF != 0) {
         for (owners) |owner| {
             const watch = n.rootedAt(owner) orelse continue;
-            try batch.push(n.gpa, io, owner.watch, owner.path, .renamed, watch.target);
-            n.retire(owner.watch);
+            // A file goes by every name it has, and it can be another of
+            // them that moved.
+            const stays = n.leadsTo(watch.root, event.wd);
+            try batch.push(n.gpa, io, owner.watch, owner.path, if (stays) .attributes else .renamed, watch.target);
+            if (!stays) n.retire(owner.watch);
         }
         return;
     }
@@ -784,11 +805,100 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         };
     }
     for (owners) |owner| {
+        if (try n.unlinked(io, event, owner, batch)) continue;
         const change = (try n.decode(io, event, owner)) orelse continue;
         const paired = try n.pair(io, &change, batch);
         try n.emit(io, change, paired, batch);
         try n.bookkeep(io, change, paired, batch);
     }
+}
+
+/// Ends the watch whose root the record is about where the record is of the
+/// name having gone, and answers whether it did.
+///
+/// `IN_DELETE_SELF` waits for the last process that has the file open. What
+/// the kernel says of a file at once is that its number of names changed.
+fn unlinked(n: *Inotify, io: Io, event: records.Record, owner: Owner, batch: *Batch) Batch.PushError!bool {
+    if (event.name != null or event.mask & linux.IN.ATTRIB == 0) return false;
+    const watch = n.rootedAt(owner) orelse return false;
+    if (n.leadsTo(watch.root, event.wd)) return false;
+    try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
+    n.retire(owner.watch);
+    return true;
+}
+
+/// Has the kernel say when the directory the watch `id` is on is removed from
+/// the directory it is in, which `IN_DELETE_SELF` does only once no process has
+/// it open. Where that one cannot be watched the later record is what there is.
+fn listenAbove(n: *Inotify, id: WatchId) contract.AddError!void {
+    const watch = n.watches.getPtr(id).?;
+    const dir = std.Io.Dir.path.dirname(watch.root) orelse return;
+    const wd = n.kernelWatch(dir, above_mask | linux.IN.MASK_ADD) catch return;
+    errdefer n.letGo(wd);
+    const slot = try n.above.getOrPut(n.gpa, wd);
+    if (!slot.found_existing) slot.value_ptr.* = .empty;
+    errdefer if (slot.value_ptr.items.len == 0) {
+        _ = n.above.swapRemove(wd);
+    };
+    try slot.value_ptr.append(n.gpa, id);
+    watch.above = wd;
+    // Removed before anybody was listening.
+    if (!n.leadsTo(watch.root, n.rootDescriptor(id).?)) return error.FileNotFound;
+}
+
+/// Ends each watch on the directory `name`, which was removed from the one
+/// that `wd` watches. One made again and watched since is another.
+fn unseat(n: *Inotify, io: Io, wd: i32, name: []const u8, batch: *Batch) Batch.PushError!void {
+    var i = (n.above.getPtr(wd) orelse return).items.len;
+    while (i > 0) {
+        i -= 1;
+        // Read each time: a watch that ends leaves the list, and the last
+        // takes the list with it.
+        const id = (n.above.getPtr(wd) orelse return).items[i];
+        const watch = n.watches.getPtr(id).?;
+        if (!std.mem.eql(u8, std.Io.Dir.path.basename(watch.root), name)) continue;
+        const held = n.rootDescriptor(id) orelse continue;
+        if (n.leadsTo(watch.root, held)) continue;
+        try batch.push(n.gpa, io, id, watch.root, .removed, watch.target);
+        n.retire(id);
+    }
+}
+
+/// Takes the watch `id` off the directory its root is in. See `listenAbove`.
+fn leaveAbove(n: *Inotify, id: WatchId, watch: *Watch) void {
+    const wd = watch.above orelse return;
+    watch.above = null;
+    const ids = n.above.getPtr(wd) orelse aegis.assert.never("a watch is listed where it says it is");
+    const at = std.mem.findScalar(WatchId, ids.items, id) orelse aegis.assert.never("a watch is listed where it says it is");
+    _ = ids.swapRemove(at);
+    if (ids.items.len != 0) return;
+    ids.deinit(n.gpa);
+    _ = n.above.swapRemove(wd);
+    n.letGo(wd);
+}
+
+/// Forgets a directory watches are in that the kernel has already let go of.
+fn dropAbove(n: *Inotify, wd: i32) void {
+    var entry = n.above.fetchSwapRemove(wd) orelse return;
+    for (entry.value.items) |id| n.watches.getPtr(id).?.above = null;
+    entry.value.deinit(n.gpa);
+}
+
+/// Takes `wd` off the kernel where nothing has it.
+fn letGo(n: *const Inotify, wd: i32) void {
+    if (n.wds.contains(wd) or n.above.contains(wd)) return;
+    _ = linux.inotify_rm_watch(n.ifd, wd);
+}
+
+/// Has the kernel say no more of `wd`, which no watch is on any longer, than
+/// the watches in it need: see `listenAbove`.
+fn narrow(n: *const Inotify, wd: i32) void {
+    const ids = n.above.getPtr(wd) orelse return;
+    const watch = n.watches.getPtr(ids.items[0]) orelse return;
+    const dir = std.Io.Dir.path.dirname(watch.root) orelse return;
+    const found = n.kernelWatch(dir, above_mask) catch return;
+    // Another directory by now, and nobody's.
+    if (found != wd) n.letGo(found);
 }
 
 /// Reads the flags, and answers everything that is over before an entry
@@ -1149,7 +1259,7 @@ fn register(n: *Inotify, id: WatchId, watched: []const u8, target: Target) contr
         return true;
     }
 
-    errdefer _ = linux.inotify_rm_watch(n.ifd, wd);
+    errdefer n.letGo(wd);
     var owners: std.ArrayList(Owner) = try .initCapacity(n.gpa, 1);
     errdefer owners.deinit(n.gpa);
     try n.wds.ensureUnusedCapacity(n.gpa, 1);
@@ -1212,7 +1322,7 @@ fn leadsTo(n: *const Inotify, subject: []const u8, wd: i32) bool {
         else => true,
     };
     // Asked about and not wanted: whoever wants it registers it.
-    if (!n.wds.contains(found)) _ = linux.inotify_rm_watch(n.ifd, found);
+    n.letGo(found);
     return found == wd;
 }
 
@@ -1232,8 +1342,10 @@ fn forgetSubtree(n: *Inotify, id: WatchId, root: []const u8) void {
 }
 
 /// Drops every kernel watch belonging to `watch`, one of the caller's, whose
-/// id is `id`: all of them are at its root or below it.
-fn removeWatchDescriptors(n: *Inotify, id: WatchId, watch: *const Watch) void {
+/// id is `id`: all of them are at its root or below it, but for the one on the
+/// directory the root is in.
+fn removeWatchDescriptors(n: *Inotify, id: WatchId, watch: *Watch) void {
+    n.leaveAbove(id, watch);
     if (watch.recursive) return n.forgetSubtree(id, watch.root);
     // What is below the root is other watches'.
     if (n.places.get(watch.root)) |place| n.releaseAt(place, id);
@@ -1262,9 +1374,10 @@ fn release(n: *Inotify, wd: i32, id: WatchId) void {
     const owner = registration.owners.orderedRemove(at);
     n.vacate(owner.path, .{ .watch = id, .wd = wd });
     if (registration.owners.items.len != 0) return;
-    _ = linux.inotify_rm_watch(n.ifd, wd);
     registration.owners.deinit(n.gpa);
     _ = n.wds.swapRemove(wd);
+    n.letGo(wd);
+    n.narrow(wd);
 }
 
 pub const test_access = if (builtin.is_test) struct {

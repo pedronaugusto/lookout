@@ -1995,7 +1995,8 @@ pub const Watcher = struct {
         /// watcher's behalf: one per kernel watch on `inotify`, one per
         /// open descriptor on `kqueue`, one per stream on `fsevents`, one
         /// per directory handle on `windows`, and one per path scanned
-        /// on `poll`.
+        /// on `poll`. For a watched directory `inotify` holds one more
+        /// kernel watch, not counted here, on the directory it is in.
         ///
         /// This is the number that runs into the limits — the per-user
         /// cap on `inotify` watches, the per-process cap on descriptors —

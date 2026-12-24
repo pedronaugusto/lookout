@@ -286,6 +286,58 @@ test "a recursive watch whose root is moved stops whole" {
     try expectOnly(&watcher, &nothing, &.{});
 }
 
+test "a watched path removed or replaced while it is held open is removed at once" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    for ([_]enum { file, replaced, directory }{ .file, .replaced, .directory }) |what| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const watched = try below(root, "held");
+        defer gpa.free(watched);
+        if (what == .directory)
+            try tmp.dir.createDir(io, "held", .default_dir)
+        else
+            try tmp.dir.writeFile(io, .{ .sub_path = "held", .data = "x" });
+        const held = try tmp.dir.openFile(io, "held", .{});
+        defer held.close(io);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, watched, .{});
+        // Another watch in the same directory, which goes on.
+        try tmp.dir.createDir(io, "beside", .default_dir);
+        const beside = try below(root, "beside");
+        defer gpa.free(beside);
+        const other = try watcher.add(io, beside, .{});
+        try wait.drain(&watcher, io);
+        switch (what) {
+            .file => try tmp.dir.deleteFile(io, "held"),
+            .replaced => {
+                try tmp.dir.writeFile(io, .{ .sub_path = "new", .data = "y" });
+                try tmp.dir.rename("new", tmp.dir, "held", io);
+            },
+            .directory => {
+                try tmp.dir.deleteDir(io, "held");
+                try tmp.dir.createDir(io, "held", .default_dir);
+            },
+        }
+        var removed = [_]Wanted{.{ .id = id, .kind = .removed, .path = watched }};
+        try expectOnly(&watcher, &removed, &.{});
+        try expect.equal(@as(usize, 1), watcher.stats().registrations);
+        try expectIndexed(&watcher);
+
+        try tmp.dir.deleteDir(io, "beside");
+        var both = [_]Wanted{.{ .id = other, .kind = .removed, .path = beside }};
+        try expectOnly(&watcher, &both, &.{});
+        try expect.equal(@as(usize, 0), watcher.stats().registrations);
+        try expect.equal(@as(usize, 0), watcher.impl.inotify.above.count());
+    }
+}
+
 test "a root found below its own old name still ends the watch" {
     // The refilter walks the directory now at the root's name and finds the
     // watched one inside it, before the records of its moves are read.
@@ -1291,6 +1343,14 @@ fn expectIndexed(watcher: *const lookout.Watcher) !void {
     }
     try expect.equal(owners, holders);
     try testing.expect(n.places.sound());
+    var listed: usize = 0;
+    for (n.above.keys(), n.above.values()) |wd, ids| {
+        try testing.expect(ids.items.len != 0);
+        listed += ids.items.len;
+        for (ids.items) |id| try expect.equal(@as(?i32, wd), (n.watches.get(id) orelse return error.ListedIsNoWatch).above);
+    }
+    for (n.watches.values()) |watch| listed -= @intFromBool(watch.above != null);
+    try expect.equal(@as(usize, 0), listed);
 }
 
 test "two registrations at one path, and two paths of one registration, are each let go of alone" {

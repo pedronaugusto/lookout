@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `kqueue`, a file that is gone again before it could be opened, as the temporary one of a save is, is no longer an `unwatched` path. It was, and with `Options.history` that made `since` answer null for the watch from then on.
 - On macOS, FreeBSD and the other BSDs, a named pipe that nobody has open for writing no longer holds up `add` and `poll`, itself watched or found through a link that is followed. The call waited for a writer, and neither `wake` nor a cancel ended it.
 - On Linux, two directories that exchange names (`mv --exchange`) are both watched afterwards. One of them was not, with everything below it, and nothing said so.
+- On Linux, a watched file or directory that is removed, or replaced by another, while a process has it open is `removed` at once. A file was `attributes` only, a directory was nothing, and `removed` came when the last process let go of it. A watched file whose other hard link is renamed stays watched. It was `renamed`, and the watch ended.
 
 ## [0.9.1] - 2026-12-23
 
