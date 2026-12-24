@@ -275,6 +275,8 @@ pub fn wait(
     wakeup: *reactor.Wake,
     timeout: Io.Timeout,
 ) contract.PollError!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     const before = batch.revision;
     const until = timeout.toDeadline(io);
 
@@ -283,7 +285,7 @@ pub fn wait(
         if (batch.revision != before) return;
         if (timing.expired(io, until)) return;
         const tick = timing.soonest(io, until, timing.within(p.interval_ms));
-        if (try timing.ready(io, &.{.{ .wake = wakeup }}, tick) != null) return;
+        if (try timing.ready(io, &.{.{ .wake = wakeup }}, tick, protection) != null) return;
     }
 }
 

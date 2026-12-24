@@ -580,13 +580,13 @@ pub fn wait(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
     // `timing.ready`.
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    try n.collect(io, batch, wakeup, timeout.toDeadline(io));
+    try n.collect(io, batch, wakeup, timeout.toDeadline(io), protection);
     // Whatever is still held when the wait is over never found its other
     // half, however many reads it waited through.
     try n.flushRenames(io, batch);
 }
 
-fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout) contract.PollError!void {
+fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout, protection: Io.CancelProtection) contract.PollError!void {
     const before = batch.revision;
     var patience: timing.Patience = .{};
 
@@ -594,20 +594,20 @@ fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
         // A half still held is of a wait that was canceled.
         if (n.read_len != 0 or n.pending_renames.count() != 0) {
             _ = try n.read(io, batch);
-            const woken = try n.awaitPartners(io, batch, wakeup);
+            const woken = try n.awaitPartners(io, batch, wakeup, protection);
             if (woken or batch.revision != before or n.pending_renames.count() != 0) return;
         }
         // A timeout already run out still gets one look.
-        const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, until) orelse return;
+        const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, until, protection) orelse return;
         const woken = member == 1;
         if (!woken and !try n.read(io, batch)) continue;
         // A half alone is something to report: the entry moved out of the
         // watch, and a wait with no deadline would keep that to itself.
         if (!woken and batch.revision == before and n.pending_renames.count() == 0) {
-            if (try patience.over(io, wakeup, until, .unblocked)) return;
+            if (try patience.over(io, wakeup, until, protection)) return;
             continue;
         }
-        _ = try n.awaitPartners(io, batch, wakeup);
+        _ = try n.awaitPartners(io, batch, wakeup, protection);
         return;
     }
 }
@@ -623,13 +623,13 @@ const grace_rounds = 4;
 /// turn a rename into a removal and a creation on a backend that says it
 /// pairs them. True when `wakeup` ended it, which the wait that saw it has
 /// consumed.
-fn awaitPartners(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake) contract.PollError!bool {
+fn awaitPartners(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, protection: Io.CancelProtection) contract.PollError!bool {
     var round: usize = 0;
     while (n.pending_renames.count() != 0) {
         if (try n.read(io, batch)) continue;
         if (round == grace_rounds) break;
         round += 1;
-        const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, timing.within(grace_ms)) orelse break;
+        const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, timing.within(grace_ms), protection) orelse break;
         if (member == 1) return true;
     }
     return false;

@@ -1165,13 +1165,13 @@ pub fn wait(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout:
     // record: see `Watcher.poll` and `timing.ready`.
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
-    try f.collect(io, batch, wakeup, timeout.toDeadline(io));
+    try f.collect(io, batch, wakeup, timeout.toDeadline(io), protection);
     // Whatever is still held when the wait is over never found its
     // partner, however many deliveries it waited through.
     try f.resolveHeld(io, batch);
 }
 
-fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout) contract.PollError!void {
+fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout, protection: Io.CancelProtection) contract.PollError!void {
     const before = batch.revision;
     var patience: timing.Patience = .{};
     var delivered = false;
@@ -1186,7 +1186,7 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
             var woken = false;
             var round: usize = 0;
             while (f.pairing.held != null and round < grace_rounds) : (round += 1) {
-                switch (try f.arrival(io, wakeup, timing.within(grace_ms))) {
+                switch (try f.arrival(io, wakeup, timing.within(grace_ms), protection)) {
                     .delivery => try f.drain(io, batch),
                     .quiet => break,
                     // The wake is consumed by the wait that saw it, so
@@ -1205,7 +1205,7 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
             try f.resolveHeld(io, batch);
             if (woken or batch.revision != before) return;
         }
-        if (delivered and try patience.over(io, wakeup, until, .unblocked)) return;
+        if (delivered and try patience.over(io, wakeup, until, protection)) return;
         delivered = false;
         // With nothing to report, a seeding walk takes a slice, and the
         // look for a delivery after it does not wait while there is more
@@ -1213,7 +1213,7 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
         // most, and a `poll` with a deadline walks until it.
         const walking = try f.seedSlice(io, batch);
         if (batch.revision != before) return;
-        switch (try f.arrival(io, wakeup, if (walking) timing.within(0) else until)) {
+        switch (try f.arrival(io, wakeup, if (walking) timing.within(0) else until, protection)) {
             .delivery => delivered = true,
             .woken => return,
             .quiet => if (!walking or timing.expired(io, until)) return,
@@ -1231,8 +1231,8 @@ const Arrival = enum {
     woken,
 };
 
-fn arrival(f: *FsEvents, io: Io, wakeup: *reactor.Wake, until: Io.Timeout) contract.PollError!Arrival {
-    const member = try timing.ready(io, &.{ .{ .wake = &f.sink.arrival }, .{ .wake = wakeup } }, until) orelse return .quiet;
+fn arrival(f: *FsEvents, io: Io, wakeup: *reactor.Wake, until: Io.Timeout, protection: Io.CancelProtection) contract.PollError!Arrival {
+    const member = try timing.ready(io, &.{ .{ .wake = &f.sink.arrival }, .{ .wake = wakeup } }, until, protection) orelse return .quiet;
     if (member == 1) return .woken;
     f.emptyArrival();
     return .delivery;

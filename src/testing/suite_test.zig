@@ -3377,6 +3377,27 @@ test "a cancellation ends a blocked poll without waiting for a change" {
     }
 }
 
+test "a poll made where cancellation is held back runs to its timeout" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        _ = try wait.add(&f.watcher, f.io, f.root, .{});
+        try f.settle();
+
+        const Poller = struct {
+            fn run(io: std.Io, watcher: *Watcher) Watcher.PollError!void {
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                _ = try watcher.poll(io, ms(200));
+            }
+        };
+        var future = std.testing.io.concurrent(Poller.run, .{ f.io, &f.watcher }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.SkipZigTest,
+        };
+        try future.cancel(std.testing.io);
+    }
+}
+
 test "a wake answered at the start of a poll leaves the next poll waiting normally" {
     for (backends) |backend| {
         var f = try Fixture.init(backend);

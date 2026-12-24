@@ -1394,7 +1394,8 @@ pub const Watcher = struct {
     /// backend waits for its descriptor to have something, and each time
     /// that wait comes back, and nowhere else — never half way through
     /// reading what the kernel reported, which runs under `std.Io`'s cancel
-    /// protection. So a cancellation costs no event: a `poll` that returns
+    /// protection. One the caller's own protection holds back ends nothing.
+    /// So a cancellation costs no event: a `poll` that returns
     /// an error has handed nothing out, and whatever it had gathered is
     /// returned by the next one.
     ///

@@ -8,9 +8,10 @@
 //!
 //! A backend runs its work under `std.Io`'s cancel protection, because an
 //! event the kernel handed over and lookout has not yet recorded would be
-//! lost to a cancellation. `ready` lifts that protection for exactly the
-//! wait, which takes nothing off any descriptor, so a cancellation ends the
-//! wait with the batch intact and the kernel's events still queued.
+//! lost to a cancellation. `ready` puts back the protection `poll` was called
+//! under for exactly the wait, which takes nothing off any descriptor, so a
+//! cancellation ends the wait with the batch intact and the kernel's events
+//! still queued, and one the caller holds back ends nothing.
 
 const std = @import("std");
 const aegis = @import("aegis");
@@ -54,10 +55,10 @@ pub const Error = Io.Cancelable || error{Unexpected};
 
 /// The index of the first member of `set` that is ready, or null when
 /// `timeout` ran out first. The one place a backend's wait may be
-/// canceled: see the top of this file.
-pub fn ready(io: Io, set: []const reactor.Waitable, timeout: Io.Timeout) Error!?usize {
-    const protection = io.swapCancelProtection(.unblocked);
-    defer _ = io.swapCancelProtection(protection);
+/// canceled, as `protection`, the caller's, says: see the top of this file.
+pub fn ready(io: Io, set: []const reactor.Waitable, timeout: Io.Timeout, protection: Io.CancelProtection) Error!?usize {
+    const own = io.swapCancelProtection(protection);
+    defer _ = io.swapCancelProtection(own);
     return reactor.waitAny(io, set, timeout) catch |err| switch (err) {
         error.Timeout => null,
         error.Canceled => error.Canceled,

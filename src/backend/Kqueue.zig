@@ -230,8 +230,8 @@ pub fn wait(k: *Kqueue, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: I
         const read = k.delivery_len != 0;
         try k.drain(io, batch);
         if (batch.revision != before) return;
-        if (read and try patience.over(io, wakeup, until, .unblocked)) return;
-        const member = try timing.ready(io, &.{ .{ .readable = k.kq }, .{ .wake = wakeup } }, until) orelse return;
+        if (read and try patience.over(io, wakeup, until, protection)) return;
+        const member = try timing.ready(io, &.{ .{ .readable = k.kq }, .{ .wake = wakeup } }, until, protection) orelse return;
         if (member == 1) return;
 
         // Readable: the events are there, so this call does not wait.
