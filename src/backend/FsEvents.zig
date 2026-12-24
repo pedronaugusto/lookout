@@ -1962,7 +1962,7 @@ fn joined(
         try f.identify(io, id, to);
         if (f.seeding.getPtr(id)) |seeding| {
             try seeding.walker.rename(f.gpa, from, to);
-            if (target == .directory) try seeding.walker.add(f.gpa, to);
+            if (target == .directory and stream.scope == .tree) try seeding.walker.add(f.gpa, to);
         }
         return;
     }
@@ -2212,8 +2212,9 @@ fn forgetWatch(f: *FsEvents, id: WatchId) void {
     }
 }
 
-/// Remembers what is at and below `root` anew, after the directory there was
-/// replaced. What could not be looked at is `passOver`'s, as in `adopt`.
+/// Remembers what is at and below `root` anew, as far as the watch goes, after
+/// the directory there was replaced. What could not be looked at is
+/// `passOver`'s, as in `adopt`.
 fn refreshKnown(
     f: *FsEvents,
     io: Io,
@@ -2225,6 +2226,7 @@ fn refreshKnown(
     f.forgetSubtree(id, root);
     try f.remember(id, root);
     try f.identify(io, id, root);
+    if (stream.scope != .tree and !path_cmp.eql(root, stream.root)) return;
 
     const Refreshing = struct {
         f: *FsEvents,
@@ -2238,7 +2240,7 @@ fn refreshKnown(
         fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
             if (try r.stream.filter.prunes(r.io, r.stream.root, entry.path)) return .over;
             try r.f.rememberObject(r.id, entry.path, entry.meta);
-            return .into;
+            return if (r.stream.scope == .tree) .into else .over;
         }
 
         fn hole(r: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
@@ -2840,6 +2842,55 @@ test "a folder renamed before the walk lists it is listed where it went" {
     try f.seedWhole(io, &batch);
     // Known under its new name, so a write to it is a change, not a creation.
     try testing.expect(f.known.get(.{ .id = id, .path = moved }).?.initial != null);
+}
+
+test "a watch that does not recurse knows nothing below a folder that is replaced or renamed" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]bool{ false, true }) |renamed| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "a");
+        try tmp.dir.writeFile(io, .{ .sub_path = "a/file", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const from = try std.Io.Dir.path.join(gpa, &.{ root, "a" });
+        defer gpa.free(from);
+        const to = try std.Io.Dir.path.join(gpa, &.{ root, "z" });
+        defer gpa.free(to);
+        const folder = if (renamed) to else from;
+        const inside = try std.Io.Dir.path.join(gpa, &.{ folder, "file" });
+        defer gpa.free(inside);
+
+        var f = try FsEvents.init(gpa, io, .{});
+        defer f.deinit(io);
+        var batch = Batch.init(.{});
+        defer batch.deinit(gpa);
+        const id: WatchId = .fromRaw(0);
+        try f.add(io, id, root, .{}, &batch);
+        const stream = f.streams.get(id).?;
+        if (renamed) {
+            // Before the root is listed, so the walk is still to come.
+            try tmp.dir.rename("a", tmp.dir, "z", io);
+            try synthesize(gpa, stream, &.{
+                .{ .path = from, .flags = flag.item_renamed | flag.item_is_dir },
+                .{ .path = to, .flags = flag.item_renamed | flag.item_is_dir },
+            });
+            try f.drain(io, &batch);
+        } else {
+            try f.seedWhole(io, &batch);
+            try tmp.dir.deleteTree(io, "a");
+            try tmp.dir.createDirPath(io, "a");
+            try tmp.dir.writeFile(io, .{ .sub_path = "a/file", .data = "x" });
+            try synthesize(gpa, stream, &.{.{ .path = from, .flags = flag.item_created | flag.item_removed | flag.item_is_dir }});
+            try f.drain(io, &batch);
+            try expect.equal(lookout.Kind.removed, kindAt(&batch, from).?);
+        }
+        try f.seedWhole(io, &batch);
+        try testing.expect(f.known.contains(.{ .id = id, .path = folder }));
+        try testing.expect(!f.known.contains(.{ .id = id, .path = inside }));
+    }
 }
 
 test "a file moved out and another moved in are not the halves of one rename" {
