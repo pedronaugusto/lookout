@@ -173,6 +173,54 @@ pub fn canonical(gpa: std.mem.Allocator, io: std.Io, requested: []const u8) Cano
     return gpa.dupe(u8, real);
 }
 
+/// The absolute path of something that is not there: canonical as far as it
+/// exists, and taken as written past that, because a name that does not
+/// exist has no symbolic links to resolve.
+pub fn absent(gpa: std.mem.Allocator, io: std.Io, requested: []const u8) CanonicalError![]u8 {
+    const lexical = lexical: {
+        if (std.Io.Dir.path.isAbsolute(requested)) break :lexical try std.Io.Dir.path.resolveAlloc(gpa, &.{requested});
+        const here = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(here);
+        break :lexical try std.Io.Dir.path.resolveAlloc(gpa, &.{ here, requested });
+    };
+    errdefer gpa.free(lexical);
+
+    const present = (try existingPrefix(io, lexical)) orelse return lexical;
+    const real = canonical(gpa, io, present) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |e| return e,
+        else => return lexical,
+    };
+    defer gpa.free(real);
+
+    var rest = lexical[present.len..];
+    while (rest.len != 0 and std.Io.Dir.path.isSep(rest[0])) rest = rest[1..];
+    const joined = if (rest.len == 0)
+        try gpa.dupe(u8, real)
+    else
+        try std.Io.Dir.path.join(gpa, &.{ real, rest });
+    gpa.free(lexical);
+    return joined;
+}
+
+/// The longest prefix of `path` that is there, as a slice of it.
+pub fn existingPrefix(io: std.Io, path: []const u8) std.Io.Cancelable!?[]const u8 {
+    var candidate = path;
+    while (true) {
+        if (try exists(io, candidate)) return candidate;
+        candidate = std.Io.Dir.path.dirname(candidate) orelse return null;
+    }
+}
+
+/// Whether `path` is there. Whatever stops a look at it is its absence, but
+/// a cancel, which is the caller's.
+pub fn exists(io: std.Io, path: []const u8) std.Io.Cancelable!bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    return true;
+}
+
 /// Nothing established by a look that failed with `err`.
 fn unmeasured(io: std.Io, err: std.Io.Dir.OpenError) Capabilities {
     if (err == error.Canceled) io.recancel();

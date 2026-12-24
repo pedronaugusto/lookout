@@ -523,6 +523,38 @@ test "a saved baseline reports changes since last run and replaces its file" {
     try expect.equal(@as(usize, 0), (try missing.diff(io)).len);
 }
 
+test "a saved baseline whose root is gone loads by the name it was seeded with" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/tree");
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(parent);
+    const real = try std.Io.Dir.path.join(gpa, &.{ parent, "real" });
+    defer gpa.free(real);
+    tmp.dir.symLink(io, real, "alias", .{ .is_directory = true }) catch |err| {
+        // Windows asks for a privilege to make a symbolic link.
+        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    const named = try std.Io.Dir.path.join(gpa, &.{ parent, "alias", "tree" });
+    defer gpa.free(named);
+    const file = try std.Io.Dir.path.join(gpa, &.{ parent, "baseline" });
+    defer gpa.free(file);
+    {
+        var base = try Baseline.seed(gpa, io, named, .{});
+        defer base.deinit();
+        try base.save(io, file, .{});
+    }
+    try tmp.dir.deleteTree(io, "real/tree");
+    var loaded = try Baseline.load(gpa, io, file, named, .{});
+    defer loaded.deinit();
+    const changes = try loaded.diff(io);
+    try expect.equal(@as(usize, 1), changes.len);
+    try expect.equal(Kind.removed, changes[0].kind);
+}
+
 test "a cancel that lands on a saved baseline's length is load's Canceled" {
     const gpa = testing.allocator;
     var tmp = testing.tmpDir(.{ .iterate = true });

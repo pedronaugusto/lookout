@@ -745,12 +745,12 @@ pub const Watcher = struct {
     /// Takes a watch on a path that is not there, parks it on the nearest
     /// existing ancestor, and issues its id. See `AddOptions.pending`.
     fn addPending(w: *Watcher, io: Io, requested: []const u8, options: AddOptions) AddError!WatchId {
-        const target = try w.absentPath(io, requested);
+        const target = try identity.absent(w.gpa, io, requested);
         var owns_target = true;
         defer if (owns_target) w.gpa.free(target);
         // It may have appeared while its name was being spelled, in which
         // case there is nothing to wait for.
-        if (try exists(io, target)) {
+        if (try identity.exists(io, target)) {
             return w.register(io, target, options);
         }
 
@@ -793,51 +793,6 @@ pub const Watcher = struct {
         return id;
     }
 
-    /// The absolute path of something that is not there: canonical as far
-    /// as it exists, and taken as written past that, because a name that
-    /// does not exist has no symbolic links to resolve.
-    fn absentPath(w: *Watcher, io: Io, requested: []const u8) AddError![]u8 {
-        const lexical = lexical: {
-            if (std.Io.Dir.path.isAbsolute(requested)) break :lexical try std.Io.Dir.path.resolveAlloc(w.gpa, &.{requested});
-            const here = try Io.Dir.cwd().realPathFileAlloc(io, ".", w.gpa);
-            defer w.gpa.free(here);
-            break :lexical try std.Io.Dir.path.resolveAlloc(w.gpa, &.{ here, requested });
-        };
-        errdefer w.gpa.free(lexical);
-
-        const present = (try existingPrefix(io, lexical)) orelse return lexical;
-        const real = identity.canonical(w.gpa, io, present) catch return lexical;
-        defer w.gpa.free(real);
-
-        var rest = lexical[present.len..];
-        while (rest.len != 0 and std.Io.Dir.path.isSep(rest[0])) rest = rest[1..];
-        const joined = if (rest.len == 0)
-            try w.gpa.dupe(u8, real)
-        else
-            try std.Io.Dir.path.join(w.gpa, &.{ real, rest });
-        w.gpa.free(lexical);
-        return joined;
-    }
-
-    /// The longest prefix of `path` that is there, as a slice of it.
-    fn existingPrefix(io: Io, requested: []const u8) Io.Cancelable!?[]const u8 {
-        var candidate = requested;
-        while (true) {
-            if (try exists(io, candidate)) return candidate;
-            candidate = std.Io.Dir.path.dirname(candidate) orelse return null;
-        }
-    }
-
-    /// Whether `requested` is there. Whatever stops a look at it is its
-    /// absence, but a cancel, which is the caller's.
-    fn exists(io: Io, requested: []const u8) Io.Cancelable!bool {
-        _ = Io.Dir.cwd().statFile(io, requested, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return false,
-        };
-        return true;
-    }
-
     /// Puts the watch on the nearest existing ancestor of a path that is
     /// not there yet, narrowed to the one entry that leads to it.
     ///
@@ -857,7 +812,7 @@ pub const Watcher = struct {
     /// stands. A refusal, a cancel or a failure leaves the watch parked
     /// where it was.
     fn anchorPending(w: *Watcher, io: Io, p: *Pending, ids: *@FieldType(Watcher, "ids")) AddError!void {
-        const present = (try existingPrefix(io, p.target)) orelse return w.dropAnchor(io, p);
+        const present = (try identity.existingPrefix(io, p.target)) orelse return w.dropAnchor(io, p);
         // The path itself is there: the promotion takes the watch off the
         // ancestor once the real watch stands.
         if (present.len == p.target.len) return;
@@ -1021,7 +976,7 @@ pub const Watcher = struct {
                     _ = w.pending.orderedRemove(i);
                     continue;
                 }
-            } else if (p.refused != .waiting and (p.unseated or try exists(io, p.next) or !try anchorStands(io, p))) {
+            } else if (p.refused != .waiting and (p.unseated or try identity.exists(io, p.next) or !try anchorStands(io, p))) {
                 // Something appeared on the way down, or the ancestor the
                 // watch was parked on is itself gone, whether or not
                 // another folder has its name. Either way the parking
@@ -1039,12 +994,12 @@ pub const Watcher = struct {
                 // again now: promoted if the path is there, moved again if
                 // another step is. A wait with no deadline would otherwise
                 // hold it parked on nothing until some other change.
-                if (try exists(io, p.target)) {
+                if (try identity.exists(io, p.target)) {
                     if (try w.promotePending(io, p)) {
                         _ = w.pending.orderedRemove(i);
                         continue;
                     }
-                } else if (p.refused != .waiting and p.anchor != null and try exists(io, p.next)) continue;
+                } else if (p.refused != .waiting and p.anchor != null and try identity.exists(io, p.next)) continue;
             }
             if (p.refused == .again) p.refused = .no;
             i += 1;
@@ -1064,7 +1019,7 @@ pub const Watcher = struct {
 
     fn anchorStands(io: Io, p: *const Pending) Io.Cancelable!bool {
         const anchor = p.anchor orelse return false;
-        return exists(io, anchor);
+        return identity.exists(io, anchor);
     }
 
     /// Swaps the ancestor watch for the real one and reports the path
@@ -1211,7 +1166,7 @@ pub const Watcher = struct {
         }
         const standing = switch (refused) {
             error.FileNotFound, error.NotDir, error.InvalidCheckpoint => false,
-            else => try exists(io, p.target),
+            else => try identity.exists(io, p.target),
         };
         const parked = if (standing) try w.abandonPending(io, p, .of(refused)) else try w.reanchorPending(io, p);
         if (parked) return false;

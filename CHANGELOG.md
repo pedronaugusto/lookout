@@ -54,6 +54,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `follow_symlinks`, a directory that cannot be listed, one whose path is too long among them, hides no link outside it. The links in every directory listed after it were not followed, and nothing said so.
 - A path added with `AddOptions.pending` whose content cannot be listed as it appears is an `overflow`, and what could be listed is reported. A directory refused for want of a descriptor or of memory ended the look at what the path already held, and nothing said that the rest was missed.
 - An `add` that fails reports nothing later. A subdirectory it could not read on its way was `unwatched` under the id of the next watch added, on `kqueue`, `inotify` and a polled watch.
+- `Baseline.load` answers for a root that is gone when it is named through a symbolic link, as `/tmp` is on macOS, or by a relative path. It was `ForeignBaseline` or `FileNotFound`, where the next `diff` is to say that the root was removed.
 
 ## [0.9.1] - 2026-12-23
 

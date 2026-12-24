@@ -236,7 +236,8 @@ pub fn load(gpa: Allocator, io: Io, filename: []const u8, root: []const u8, opti
     defer parsed.deinit();
     const state = parsed.value;
     const real = identity.canonical(gpa, io, root) catch |err| switch (err) {
-        error.FileNotFound => if (std.Io.Dir.path.isAbsolute(root)) try gpa.dupe(u8, root) else return err,
+        // Gone since the save, which its own diff is to say.
+        error.FileNotFound => try identity.absent(gpa, io, root),
         else => return err,
     };
     defer gpa.free(real);
