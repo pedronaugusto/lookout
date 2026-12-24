@@ -286,10 +286,17 @@ fn readListing(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max
             error.FileNotFound => continue,
             else => |e| return e,
         };
+        const was_racy = if (before.entries.get(entry.name)) |old| old.racy else false;
+        const meta = try capture(io, dir, entry.name, stat, taken, next.check_contents, was_racy);
+        // A name removed and made again while the directory is read may be
+        // listed twice: the later look is the truer one.
+        if (next.entries.getPtr(entry.name)) |seen| {
+            seen.* = meta;
+            continue;
+        }
         const name = try gpa.dupe(u8, entry.name);
         errdefer gpa.free(name);
-        const was_racy = if (before.entries.get(entry.name)) |old| old.racy else false;
-        try next.entries.put(gpa, name, try capture(io, dir, entry.name, stat, taken, next.check_contents, was_racy));
+        try next.entries.put(gpa, name, meta);
     }
     // A listing holds at most its budget, and is cut short only there.
     aegis.assert.invariant(next.entries.count() <= max_entries, "a listing holds at most its budget");
@@ -586,4 +593,39 @@ test "what is remembered of a directory always past its budget does not add up" 
         try std.testing.expect(remembered.entries.count() <= kept_least);
     }
     try expect.equal(@as(usize, kept_least), remembered.entries.count());
+}
+
+test "a name listed twice is one entry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "twice", .data = "x" });
+    // The directory read once more after its end, as if the name had come back.
+    const Again = struct {
+        ends: usize = 0,
+
+        const L = shakedown.Layer(@This(), .{ .dirRead = readAgain });
+
+        fn readAgain(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+            const l = L.of(userdata);
+            const n = try reader.read(l.base, entries);
+            if (reader.state != .finished or l.state.ends != 0) return n;
+            l.state.ends += 1;
+            reader.reset();
+            return n;
+        }
+    };
+    var again: Again.L = .init(io, .{});
+    var snapshot: Snapshot = .empty;
+    defer snapshot.deinit(gpa);
+    var changes: std.ArrayList(Change) = .empty;
+    defer {
+        freeChanges(gpa, &changes);
+        changes.deinit(gpa);
+    }
+    try snapshot.refresh(gpa, again.io(), tmp.dir, 8, &changes);
+    try expect.equal(@as(usize, 1), again.state.ends);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(@as(usize, 1), snapshot.entries.count());
 }
