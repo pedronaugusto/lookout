@@ -37,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On a polled watch, a directory moved away while a file or a symbolic link takes its name is let go of. What changed in it was reported under the name it had left.
 - On `kqueue`, a directory that holds more than `max_dir_entries` when it is first watched, at `add` or as it appears below a recursive watch, is a `Kind.overflow` of the watch. It was said only once an entry came or went there, and until then a write to an entry past the limit was not reported and nothing said so.
 - On `kqueue`, what is made in a new directory while it is being taken into a recursive watch is reported. An entry made after the directory was listed and before it was registered was not, and nothing below a subdirectory among them was, until something else changed there.
+- On `kqueue`, a file that has another hard link stays watched when that other name is removed or renamed. The watched path was reported as `removed` or `renamed`, and nothing that happened to it afterwards was.
 
 ## [0.9.1] - 2026-12-23
 

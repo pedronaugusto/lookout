@@ -920,6 +920,33 @@ test "refilter reports writes to newly admitted files without recursion" {
     }
 }
 
+test "another name of a watched file taken away leaves the file watched" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    for (backends) |backend| {
+        // The file itself watched, and the directory it is in.
+        for ([_]bool{ false, true }) |direct| {
+            var f = try Fixture.init(backend);
+            defer f.deinit();
+            var other = std.testing.tmpDir(.{});
+            defer other.cleanup();
+            try f.write("a", "one");
+            try f.tmp.dir.hardLink("a", other.dir, "b", std.testing.io, .{});
+            const a = try f.path("a");
+            defer std.testing.allocator.free(a);
+            _ = try wait.add(&f.watcher, f.io, if (direct) a else f.root, .{});
+            try f.settle();
+            try other.dir.rename("b", other.dir, "c", std.testing.io);
+            try other.dir.deleteFile(std.testing.io, "c");
+            var ledger: Ledger = .{};
+            defer ledger.deinit();
+            try ledger.drain(&f);
+            for (ledger.seen.items) |key| try std.testing.expect(key.kind != .removed and key.kind != .renamed);
+            try f.overwrite("a", "one and two");
+            try f.expectEvent("a", .modified);
+        }
+    }
+}
+
 test "a write to a file the filter leaves out is not reported, though the file came after the watch" {
     for (backends) |backend| {
         var f = try Fixture.init(backend);

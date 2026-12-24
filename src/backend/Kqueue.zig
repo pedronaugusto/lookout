@@ -284,7 +284,7 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
         if (builtin.is_test) k.log.add(event.udata, event.fflags, "(no such node)", null, false);
         return;
     };
-    const flags = event.fflags;
+    var flags = event.fflags;
     if (builtin.is_test) k.log.add(event.udata, flags, node.path, null, false);
 
     // The path is copied first: reporting the disappearance of a node is
@@ -296,6 +296,12 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
         .directory => .directory,
         .file => .file,
     };
+
+    // A file goes by every name it has, and the kernel says so to whoever
+    // holds it when any one of them is taken away or changed.
+    const unnamed = std.c.NOTE.DELETE | std.c.NOTE.RENAME;
+    if (node.role == .file and flags & unnamed != 0 and flags & std.c.NOTE.REVOKE == 0 and try k.leadsTo(io, node_id, path))
+        flags = (flags & ~@as(u32, unnamed)) | std.c.NOTE.LINK;
 
     const gone: ?lookout.Kind = gone: {
         if (flags & (std.c.NOTE.DELETE | std.c.NOTE.REVOKE) != 0) break :gone .removed;
@@ -342,6 +348,22 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
             }
         },
     }
+}
+
+/// Whether `path` still names the file registered for the node `id`. The
+/// descriptor keeps the file, so no other can have its number.
+fn leadsTo(k: *const Kqueue, io: Io, id: Tree.NodeId, path: []const u8) Io.Cancelable!bool {
+    const registration = k.registrations.get(id) orelse return false;
+    const file: Io.File = .{ .handle = registration.fd, .flags = .{ .nonblocking = false } };
+    const held = file.stat(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    const named = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    return held.inode == named.inode;
 }
 
 /// Lists the directory node `id` again, reports what changed in it, and
