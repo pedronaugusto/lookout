@@ -339,6 +339,29 @@ test "a watched path removed or replaced while it is held open is removed at onc
     }
 }
 
+test "a watched file that is changed and then moved is renamed, though both are read after the move" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const watched = try below(root, "f");
+    defer gpa.free(watched);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, watched, .{});
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.setFilePermissions(io, "f", .fromMode(0o600), .{});
+    try tmp.dir.rename("f", tmp.dir, "g", io);
+    var moved = [_]Wanted{.{ .id = id, .kind = .renamed, .path = watched }};
+    try expectOnly(&watcher, &moved, &.{});
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
 test "a root found below its own old name still ends the watch" {
     // The refilter walks the directory now at the root's name and finds the
     // watched one inside it, before the records of its moves are read.

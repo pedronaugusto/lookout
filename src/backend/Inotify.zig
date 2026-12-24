@@ -689,7 +689,7 @@ fn consume(n: *Inotify, io: Io, bytes: []const u8, offset: *usize, batch: *Batch
             },
         }) orelse return;
         if (event.mask & linux.IN.Q_OVERFLOW != 0) lost = true;
-        try n.handle(io, event, batch);
+        try n.handle(io, event, it, batch);
         offset.* = it.offset;
     }
 }
@@ -731,8 +731,9 @@ const Change = struct {
 };
 
 /// Turns one kernel event into lookout events: read the flags, pair what
-/// can be paired, report, then keep the books.
-fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.PollError!void {
+/// can be paired, report, then keep the books. `rest` is what the read holds
+/// after it.
+fn handle(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, batch: *Batch) contract.PollError!void {
     if (event.mask & linux.IN.Q_OVERFLOW != 0) {
         // The kernel does not say what was lost, so every watch is suspect.
         for (n.watches.keys(), n.watches.values()) |id, watch| {
@@ -810,7 +811,7 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
         };
     }
     for (owners) |owner| {
-        if (try n.unlinked(io, event, owner, batch)) continue;
+        if (try n.unlinked(io, event, rest, owner, batch)) continue;
         const change = (try n.decode(io, event, owner)) orelse continue;
         const paired = try n.pair(io, &change, batch);
         try n.emit(io, change, paired, batch);
@@ -822,11 +823,17 @@ fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.Po
 /// name having gone, and answers whether it did.
 ///
 /// `IN_DELETE_SELF` waits for the last process that has the file open. What
-/// the kernel says of a file at once is that its number of names changed.
-fn unlinked(n: *Inotify, io: Io, event: records.Record, owner: Owner, batch: *Batch) Batch.PushError!bool {
+/// the kernel says of a file at once is that its number of names changed. The
+/// record is the same for its other metadata, and the name can have moved
+/// since: the move is then in `rest`, and is what the watch ends with.
+fn unlinked(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, owner: Owner, batch: *Batch) Batch.PushError!bool {
     if (event.name != null or event.mask & linux.IN.ATTRIB == 0) return false;
     const watch = n.rootedAt(owner) orelse return false;
     if (n.leadsTo(watch.root, event.wd)) return false;
+    var ahead = rest;
+    while (ahead.next() catch null) |later| {
+        if (later.wd == event.wd and later.mask & linux.IN.MOVE_SELF != 0) return false;
+    }
     try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
     n.retire(owner.watch);
     return true;
