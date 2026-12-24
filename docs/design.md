@@ -174,7 +174,13 @@ that the loop absorbs.
   after the stream started is a creation, changed since is a change, untouched
   since is history the stream replayed, gone is a removal. An entry the walk
   itself reads as changed since the stream started is left to that change's
-  record. The times are the filesystem's, against the system's real-time
+  record. A new filter has the tree walked again, and what was made between the
+  two, whose record the filter before may have told, dropped or not seen yet, is
+  known as there: its next record is its creation if the file is as the walk
+  found it, and otherwise what changed. A directory that cannot be listed is a
+  hole in the walk and an `overflow`; one refused only for the moment is put off,
+  what is in it still decided by the file, until a later `poll` lists it. The
+  times are the filesystem's, against the system's real-time
   clock, which APFS stamps in nanoseconds and never behind (measured); a volume
   with coarser stamps widens the window by its grain, so the doubt goes to
   reporting. A resumed watch is walked inside `add`, since the comparison with

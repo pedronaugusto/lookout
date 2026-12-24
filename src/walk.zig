@@ -115,9 +115,11 @@ pub const Refused = Io.Dir.OpenError || Io.Dir.Iterator.Error;
 /// it.
 ///
 /// The path is the walk's, valid for the duration of the call. `root` can be
-/// a hole too, and the walk is then over.
+/// a hole too, and the walk is then over. `with_meta` is whether each entry's
+/// metadata is read with the listing, as `treeWithMeta` does.
 pub fn treeWithHoles(
     comptime Context: type,
+    comptime with_meta: bool,
     comptime visit: fn (Context, Entry) Ended!Step,
     comptime hole: fn (Context, []const u8, Refused) Ended!void,
     gpa: Allocator,
@@ -129,7 +131,7 @@ pub fn treeWithHoles(
     defer walker.deinit(gpa);
     walker.skips_unreadable = false;
     while (!walker.done()) {
-        if (walker.step(Context, false, visit, gpa, io, context)) |_| {} else |err| switch (err) {
+        if (walker.step(Context, with_meta, visit, gpa, io, context)) |_| {} else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => |refused| {
@@ -171,6 +173,9 @@ pub const Walker = struct {
     /// The directories from `next` on, by path, to answer `ahead`. Keys
     /// borrow `frontier`.
     unlisted: std.StringHashMapUnmanaged(void) = .empty,
+    /// The directories `postpone` put off, which no `step` lists until
+    /// `relist` asks for them. They are `unlisted` too. Owned.
+    postponed: std.ArrayList([]u8) = .empty,
     /// Whether a directory that is not ours to read is passed over, or
     /// fails the `step` that was to list it.
     skips_unreadable: bool = true,
@@ -186,11 +191,14 @@ pub const Walker = struct {
     pub fn deinit(w: *Walker, gpa: Allocator) void {
         for (w.frontier.items[w.next..]) |item| gpa.free(item);
         w.frontier.deinit(gpa);
+        for (w.postponed.items) |item| gpa.free(item);
+        w.postponed.deinit(gpa);
         w.unlisted.deinit(gpa);
         w.* = undefined;
     }
 
-    /// Whether every directory the walk stepped into has been listed.
+    /// Whether every directory the walk stepped into has been listed, or
+    /// put off.
     pub fn done(w: *const Walker) bool {
         return w.next == w.frontier.items.len;
     }
@@ -213,25 +221,33 @@ pub const Walker = struct {
     /// what it was to list under the new name has gone with whatever the
     /// rename replaced.
     pub fn rename(w: *Walker, gpa: Allocator, from: []const u8, to: []const u8) Allocator.Error!void {
-        var i = w.next;
-        while (i < w.frontier.items.len) {
-            const item = w.frontier.items[i];
-            if (!under(to, item)) {
+        w.drop(gpa, &w.frontier, w.next, to);
+        w.drop(gpa, &w.postponed, 0, to);
+        for ([_][][]u8{ w.frontier.items[w.next..], w.postponed.items }) |waiting| {
+            for (waiting) |*item| {
+                if (!under(from, item.*)) continue;
+                const moved = try std.mem.concat(gpa, u8, &.{ to, item.*[from.len..] });
+                errdefer gpa.free(moved);
+                try w.unlisted.ensureUnusedCapacity(gpa, 1);
+                aegis.assert.invariant(w.unlisted.remove(item.*), "w.unlisted.remove(item.*)");
+                w.unlisted.putAssumeCapacityNoClobber(moved, {});
+                gpa.free(item.*);
+                item.* = moved;
+            }
+        }
+    }
+
+    /// Takes out of `list`, from `first` on, what is at `dir` or below it.
+    fn drop(w: *Walker, gpa: Allocator, list: *std.ArrayList([]u8), first: usize, dir: []const u8) void {
+        var i = first;
+        while (i < list.items.len) {
+            const item = list.items[i];
+            if (!under(dir, item)) {
                 i += 1;
                 continue;
             }
             aegis.assert.invariant(w.unlisted.remove(item), "w.unlisted.remove(item)");
-            gpa.free(w.frontier.orderedRemove(i));
-        }
-        for (w.frontier.items[w.next..]) |*item| {
-            if (!under(from, item.*)) continue;
-            const moved = try std.mem.concat(gpa, u8, &.{ to, item.*[from.len..] });
-            errdefer gpa.free(moved);
-            try w.unlisted.ensureUnusedCapacity(gpa, 1);
-            aegis.assert.invariant(w.unlisted.remove(item.*), "w.unlisted.remove(item.*)");
-            w.unlisted.putAssumeCapacityNoClobber(moved, {});
-            gpa.free(item.*);
-            item.* = moved;
+            gpa.free(list.orderedRemove(i));
         }
     }
 
@@ -245,19 +261,34 @@ pub const Walker = struct {
     /// the walk was still to list below it. After a `step` that failed.
     pub fn abandon(w: *Walker, gpa: Allocator) void {
         const current = w.frontier.items[w.next];
-        var i = w.next + 1;
-        while (i < w.frontier.items.len) {
-            const item = w.frontier.items[i];
-            if (!under(current, item)) {
-                i += 1;
-                continue;
-            }
-            aegis.assert.invariant(w.unlisted.remove(item), "w.unlisted.remove(item)");
-            gpa.free(w.frontier.orderedRemove(i));
-        }
+        w.drop(gpa, &w.frontier, w.next + 1, current);
         aegis.assert.invariant(w.unlisted.remove(current), "w.unlisted.remove(current)");
         gpa.free(current);
         w.next += 1;
+    }
+
+    /// Puts off the directory the next `step` would list, after a `step`
+    /// that the system refused only for the moment. The walk goes on with
+    /// the rest, and what is in the directory stays `ahead` of it.
+    pub fn postpone(w: *Walker, gpa: Allocator) Allocator.Error!void {
+        try w.postponed.append(gpa, w.frontier.items[w.next]);
+        w.next += 1;
+    }
+
+    /// `add`, of a directory that was just refused: it is put off.
+    pub fn addPostponed(w: *Walker, gpa: Allocator, dir: []const u8) Allocator.Error!void {
+        if (w.unlisted.contains(dir)) return;
+        const owned = try gpa.dupe(u8, dir);
+        errdefer gpa.free(owned);
+        try w.postponed.ensureUnusedCapacity(gpa, 1);
+        try w.unlisted.put(gpa, owned, {});
+        w.postponed.appendAssumeCapacity(owned);
+    }
+
+    /// Has the next steps list what was put off.
+    pub fn relist(w: *Walker, gpa: Allocator) Allocator.Error!void {
+        try w.frontier.appendSlice(gpa, w.postponed.items);
+        w.postponed.clearRetainingCapacity();
     }
 
     /// Whether `path` is `dir` or below it.
@@ -696,7 +727,7 @@ test "a walk with holes says which directory it could not list, and lists the re
         for ([_]shakedown.FaultIo.IoPlan.At{ opening, reading }, [_]usize{ 4, 5 }) |at, seen| {
             try fio.setPlan(&.{.{ .at = at, .fault = .{ .fail = failure }, .times = 0 }});
             var holes: Holes = .{ .lost = shut, .why = failure };
-            try treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes);
+            try treeWithHoles(*Holes, false, Holes.visit, Holes.hole, gpa, io, root, &holes);
             try expect.equal(@as(usize, 1), holes.holes);
             // `shut`, and everything in `open`; `shut/below` where it was read.
             try expect.equal(seen, holes.seen);
@@ -705,12 +736,12 @@ test "a walk with holes says which directory it could not list, and lists the re
     // The root is one like any other, and the end of the walk.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.SystemResources } }});
     var holes: Holes = .{ .lost = root, .why = error.SystemResources };
-    try treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes);
+    try treeWithHoles(*Holes, false, Holes.visit, Holes.hole, gpa, io, root, &holes);
     try expect.equal(@as(usize, 1), holes.holes);
     try expect.equal(@as(usize, 0), holes.seen);
     // A cancel is no answer about a directory.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 2 } }, .fault = .{ .fail = error.Canceled } }});
-    try expect.failure(error.Canceled, treeWithHoles(*Holes, Holes.visit, Holes.hole, gpa, io, root, &holes));
+    try expect.failure(error.Canceled, treeWithHoles(*Holes, false, Holes.visit, Holes.hole, gpa, io, root, &holes));
 }
 
 test "a walker follows a rename of what it has yet to list, and drops what the rename replaced" {
@@ -731,4 +762,49 @@ test "a walker follows a rename of what it has yet to list, and drops what the r
     try testing.expectEqualStrings("/w/ab", walker.frontier.items[3]);
     try testing.expect(walker.ahead("/w/z/b/file"));
     try testing.expect(!walker.ahead("/elsewhere/file"));
+}
+
+test "a directory put off is ahead of the walk until it is listed, by the name it has then" {
+    const gpa = testing.allocator;
+    const fio = try shakedown.FaultIo.init(gpa, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "shut/below");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    const shut = try std.Io.Dir.path.join(gpa, &.{ root, "shut" });
+    defer gpa.free(shut);
+    const moved = try std.Io.Dir.path.join(gpa, &.{ root, "moved" });
+    defer gpa.free(moved);
+    const inside = try std.Io.Dir.path.join(gpa, &.{ moved, "below" });
+    defer gpa.free(inside);
+
+    const Count = struct {
+        seen: usize = 0,
+        fn visit(c: *@This(), _: Entry) !Step {
+            c.seen += 1;
+            return .into;
+        }
+    };
+    var count: Count = .{};
+    var walker = try Walker.init(gpa, root);
+    defer walker.deinit(gpa);
+    try testing.expect(try walker.step(*Count, false, Count.visit, gpa, io, &count));
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.SystemResources } }});
+    try expect.failure(error.SystemResources, walker.step(*Count, false, Count.visit, gpa, io, &count));
+    try walker.postpone(gpa);
+    try testing.expect(walker.done());
+    // Put off already, it is not put off twice.
+    try walker.addPostponed(gpa, shut);
+    try expect.equal(@as(usize, 1), walker.postponed.items.len);
+
+    try tmp.dir.rename("shut", tmp.dir, "moved", testing.io);
+    try walker.rename(gpa, shut, moved);
+    try testing.expect(walker.ahead(inside));
+    try walker.relist(gpa);
+    while (try walker.step(*Count, false, Count.visit, gpa, io, &count)) {}
+    try expect.equal(@as(usize, 2), count.seen);
+    try testing.expect(!walker.ahead(inside));
 }

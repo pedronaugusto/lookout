@@ -139,15 +139,27 @@ const Awake = aegis.units.Instant(.awake, .nanosecond, i96);
 /// A watch's seeding walk, while it is under way.
 const Seeding = struct {
     walker: walk.Walker,
-    /// When the watch's filter was replaced, for the walk that follows it.
-    /// Null for the walk behind a new stream. Until then the filter of the
-    /// day decided what was told, so what was made since the stream started
-    /// may have had its record told, dropped or not read yet: see
-    /// `Ahead.perhaps`.
-    refiltered: ?stamp.Stamp = null,
+    /// When the walk was asked for, where that was after the stream started:
+    /// by a filter replaced, or by a directory that arrived and could not be
+    /// listed. Null for the walk behind a new stream. What was made there
+    /// before then may have had its record told, dropped or not read yet, or
+    /// have none: see `Ahead.perhaps`.
+    late: ?stamp.Stamp = null,
     /// The first directory the walk found on another device, owned. See
     /// `seedSlice`.
     mount: ?[]u8 = null,
+    /// Whether `overflow` was said for a directory the walk could not list.
+    told: bool = false,
+    /// Whether one was refused only for the moment. The walk goes on past
+    /// it and lists it when `retry` says so, and says `overflow` once more
+    /// when it is whole: what changed there meanwhile may not have been told
+    /// for what it was.
+    owes: bool = false,
+
+    /// Whether all that is left of the walk is what `retry` is to ask for.
+    fn waits(s: *const Seeding) bool {
+        return s.walker.done() and s.walker.postponed.items.len != 0;
+    }
 
     fn deinit(s: *Seeding, gpa: Allocator) void {
         s.walker.deinit(gpa);
@@ -916,16 +928,19 @@ fn crossMount(f: *FsEvents, io: Io, id: WatchId, at: []const u8, batch: *Batch) 
     return true;
 }
 
-/// Whether a stream that would see past a mount was refused in passing, and
-/// is to be asked for again: `retry`.
+/// Whether a stream that would see past a mount, or a directory a walk was to
+/// list, was refused in passing and is to be asked for again: `retry`.
 pub fn owes(f: *const FsEvents) bool {
     for (f.streams.values()) |stream| if (stream.mount != null) return true;
+    for (f.seeding.values()) |*seeding| if (seeding.owes) return true;
     return false;
 }
 
 /// Asks again for each stream refused in passing. One that starts says
 /// `overflow` once more: nothing told what changed past the mount before.
+/// The directories refused are listed by the next slices of their walks.
 pub fn retry(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
+    for (f.seeding.values()) |*seeding| try seeding.walker.relist(f.gpa);
     // A stream takes the place of the one it follows: no entry moves.
     for (f.streams.keys()) |id| {
         const before = f.streams.get(id).?;
@@ -1001,7 +1016,7 @@ fn withoutStream(bytes: []u8, id: WatchId) usize {
 pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: *Batch) contract.RefilterError!void {
     const stream = f.streams.get(id) orelse return error.UnknownWatch;
     const replacement = try CompiledFilter.compilePolicy(f.gpa, next, stream.filter.policy);
-    const refiltered = realNow();
+    const late = realNow();
     var previous = stream.filter;
     stream.filter = replacement;
     errdefer {
@@ -1046,11 +1061,14 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
     };
     f.budget.reread(NewlyReached, NewlyReached.includes, io, .{ .reached = &reached });
     if (walker) |fresh| {
+        // What the walk before owed this one does.
+        var owed = false;
         if (f.seeding.fetchOrderedRemove(id)) |old| {
             var stale = old.value;
+            owed = stale.owes;
             stale.deinit(f.gpa);
         }
-        f.seeding.putAssumeCapacity(id, .{ .walker = fresh, .refiltered = refiltered });
+        f.seeding.putAssumeCapacity(id, .{ .walker = fresh, .late = late, .told = owed, .owes = owed });
     }
     _ = batch;
     previous.deinit();
@@ -1732,7 +1750,7 @@ fn priorOf(f: *FsEvents, record: Record, stream: *const Stream) Allocator.Error!
     // A path the seeding walk has not reached is not known yet whether it
     // was there before the watch or not, and the file says.
     if (!f.aheadOfWalk(record.id, record.path)) return .unknown;
-    return switch (judgeAhead(f.gpa, stream, f.seeding.getPtr(record.id).?.refiltered, record.path)) {
+    return switch (judgeAhead(f.gpa, stream, f.seeding.getPtr(record.id).?.late, record.path)) {
         .created, .perhaps => .unknown,
         .existed => {
             try f.remember(record.id, record.path);
@@ -1754,13 +1772,13 @@ fn aheadOfWalk(f: *const FsEvents, id: WatchId, subject: []const u8) bool {
 /// What a path ahead of the seeding walk was, read from its own times
 /// against the moment its stream started, since nothing remembered says.
 const Ahead = enum {
-    /// Made since the stream started, and since the filter was last
-    /// replaced: its creation.
+    /// Made since the stream started, and since the walk was asked for: its
+    /// creation.
     created,
-    /// Made since the stream started and untouched since the filter was
-    /// replaced. The filter before may have let its creation be told or
-    /// dropped it, or the record of it is still to come, and nothing says
-    /// which. The walk remembers it as there, which a removal or a write is
+    /// Made since the stream started and untouched since the walk was asked
+    /// for (`Seeding.late`). Its creation was told or dropped by the filter
+    /// of the day, or it was made elsewhere and moved here, or the record of
+    /// it is still to come, and nothing says which. The walk remembers it as there, which a removal or a write is
     /// then told against, and a record that finds it as the walk did is
     /// taken for its creation.
     perhaps,
@@ -1780,7 +1798,7 @@ const Ahead = enum {
 /// A file born a stamp's slack before its stream started or later reads as
 /// made since, and one whose status changed within that slack as changed:
 /// on a volume with coarse stamps, the doubt goes to reporting it.
-fn judgeAhead(gpa: Allocator, stream: *const Stream, refiltered: ?stamp.Stamp, subject: []const u8) Ahead {
+fn judgeAhead(gpa: Allocator, stream: *const Stream, late: ?stamp.Stamp, subject: []const u8) Ahead {
     const name = gpa.dupeSentinel(u8, subject, 0) catch return .unknown;
     defer gpa.free(name);
     var st: std.c.Stat = undefined;
@@ -1793,7 +1811,7 @@ fn judgeAhead(gpa: Allocator, stream: *const Stream, refiltered: ?stamp.Stamp, s
     const since = stream.since();
     const born = stampOf(st.birthtime());
     if (born.compare(since) != .lt) {
-        const from = refiltered orelse return .created;
+        const from = late orelse return .created;
         if (born.compare(from) != .lt) return .created;
         return if (stampOf(st.ctime()).compare(from) != .lt) .existed else .perhaps;
     }
@@ -1821,7 +1839,7 @@ fn wasReplaced(flags: u32) bool {
 
 /// Reports everything inside a directory that has just appeared, and
 /// remembers it. What could not be looked at there is a loss of this
-/// watch's, `incomplete`, and no failure of the delivery.
+/// watch's, `passOver`, and no failure of the delivery.
 fn adopt(
     f: *FsEvents,
     io: Io,
@@ -1841,7 +1859,7 @@ fn adopt(
 
         const Self = @This();
 
-        fn visit(a: *Self, entry: walk.Entry) !walk.Step {
+        fn visit(a: *Self, entry: walk.Entry) walk.Ended!walk.Step {
             try a.f.budget.found(entry.dir, entry.name);
             if (try a.stream.filter.prunes(a.io, a.stream.root, entry.path)) return .over;
             // Counted again from this walk only where the walk goes in.
@@ -1853,17 +1871,35 @@ fn adopt(
             try a.f.rememberObject(a.id, entry.path, entry.meta);
             return .into;
         }
+
+        fn hole(a: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+            try a.f.passOver(a.io, a.batch, a.stream, dir, refused);
+        }
     };
     var adopting: Adopting = .{ .f = f, .io = io, .batch = batch, .id = id, .stream = stream };
-    walk.treeWithMeta(*Adopting, Adopting.visit, f.gpa, io, root, &adopting) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => {
-            // Counted in part: counted from disk at their next change.
-            f.budget.forget(root);
-            try f.incomplete(io, batch, stream);
-        },
-    };
+    try walk.treeWithHoles(*Adopting, true, Adopting.visit, Adopting.hole, f.gpa, io, root, &adopting);
+}
+
+/// Goes on without `dir`, a directory in a tree that arrived and that could
+/// not be listed. One that is not ours to read has nothing in it to know. Any
+/// other is a loss of the watch's, and one refused only for the moment is
+/// left to the seeding walk, which `retry` has list it.
+fn passOver(f: *FsEvents, io: Io, batch: *Batch, stream: *const Stream, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+    switch (refused) {
+        error.AccessDenied, error.PermissionDenied => return,
+        else => {},
+    }
+    trace.log("fsevents passed over {s} err={s}", .{ dir, @errorName(refused) });
+    f.budget.partial(dir);
+    try f.incomplete(io, batch, stream);
+    if (refusal.lasts(refused)) return;
+    const held = try f.seeding.getOrPut(f.gpa, stream.id);
+    if (!held.found_existing) held.value_ptr.* = .{ .walker = .{} };
+    const seeding = held.value_ptr;
+    seeding.late = realNow();
+    seeding.told = true;
+    seeding.owes = true;
+    try seeding.walker.addPostponed(f.gpa, dir);
 }
 
 /// Reports one rename, whose two names are both in the watch's scope,
@@ -2026,21 +2062,22 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
 /// nothing to compare if it was there before (its record says what
 /// changed). The root is the watch's own, there when `add` was asked.
 ///
-/// `refiltered` is the walk's, `Seeding.refiltered`. A resumed stream's
-/// records say what the log holds, so nothing is compared with this walk
-/// until the log has been read back.
-fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, refiltered: ?stamp.Stamp, subject: []const u8, listed: ?Initial) !void {
-    if (stream.resumed and (refiltered == null or stream.before != null)) return f.rememberObject(stream.id, subject, listed);
+/// `late` is the walk's, `Seeding.late`. A resumed stream's records say what
+/// the log holds, so nothing is compared with a walk until the log has been
+/// read back.
+fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, late: ?stamp.Stamp, subject: []const u8, listed: ?Initial) !void {
+    if (stream.resumed and (late == null or stream.before != null)) return f.rememberObject(stream.id, subject, listed);
     const meta: Initial = listed orelse if (Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false })) |stat|
         .of(stat)
     else |err| switch (err) {
         // Gone already: nothing to remember.
         error.FileNotFound, error.NotDir => return,
-        else => return err,
+        // There, and never to be compared with: it is known by its name.
+        else => if (refusal.lasts(err)) return f.rememberObject(stream.id, subject, null) else return err,
     };
     const is_root = path_cmp.eql(subject, stream.root);
     var perhaps = false;
-    if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, refiltered, subject)) {
+    if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, late, subject)) {
         .created, .gone => return,
         .existed, .untouched, .unknown => return f.rememberObject(stream.id, subject, meta),
         .perhaps => perhaps = true,
@@ -2160,7 +2197,7 @@ fn forgetWatch(f: *FsEvents, id: WatchId) void {
 }
 
 /// Remembers what is at and below `root` anew, after the directory there was
-/// replaced. What could not be looked at is `incomplete`, as in `adopt`.
+/// replaced. What could not be looked at is `passOver`'s, as in `adopt`.
 fn refreshKnown(
     f: *FsEvents,
     io: Io,
@@ -2176,23 +2213,24 @@ fn refreshKnown(
     const Refreshing = struct {
         f: *FsEvents,
         io: Io,
+        batch: *Batch,
         id: WatchId,
         stream: *const Stream,
 
         const Self = @This();
 
-        fn visit(r: *Self, entry: walk.Entry) !walk.Step {
+        fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
             if (try r.stream.filter.prunes(r.io, r.stream.root, entry.path)) return .over;
             try r.f.rememberObject(r.id, entry.path, entry.meta);
             return .into;
         }
+
+        fn hole(r: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+            try r.f.passOver(r.io, r.batch, r.stream, dir, refused);
+        }
     };
-    var refreshing: Refreshing = .{ .f = f, .io = io, .id = id, .stream = stream };
-    walk.treeWithMeta(*Refreshing, Refreshing.visit, f.gpa, io, root, &refreshing) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => try f.incomplete(io, batch, stream),
-    };
+    var refreshing: Refreshing = .{ .f = f, .io = io, .batch = batch, .id = id, .stream = stream };
+    try walk.treeWithHoles(*Refreshing, true, Refreshing.visit, Refreshing.hole, f.gpa, io, root, &refreshing);
 }
 
 /// Moves everything remembered under `old` to sit under `new`, which is
@@ -2257,7 +2295,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
         f: *FsEvents,
         io: Io,
         stream: *const Stream,
-        refiltered: ?stamp.Stamp,
+        late: ?stamp.Stamp,
         mount: *?[]u8,
 
         const Self = @This();
@@ -2281,7 +2319,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
                 if (device) |on| if (on != s.stream.volume.device) try s.crosses(entry.path);
             }
             trace.log("fsevents seed remembered {s}", .{entry.path});
-            try s.f.rememberInitial(s.io, s.stream, s.refiltered, entry.path, entry.meta);
+            try s.f.rememberInitial(s.io, s.stream, s.late, entry.path, entry.meta);
             return if (s.stream.scope == .tree) .into else .over;
         }
 
@@ -2297,55 +2335,52 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
     if (walker.done()) return false;
     try f.budget.begin(walker.frontier.items[walker.next]);
     defer f.budget.end();
-    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .refiltered = seeding.refiltered, .mount = &seeding.mount };
+    // A listing that ends early counted a part of the folder.
+    errdefer f.budget.partial(walker.frontier.items[walker.next]);
+    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .late = seeding.late, .mount = &seeding.mount };
     return walker.step(*const Seeding_, true, Seeding_.visit, f.gpa, io, &seeder);
 }
 
 /// Walks a slice of every seeding walk under way, and answers whether
-/// any is left. A walk that ends is done with here: one that found a
-/// directory on another device takes the stream that sees across devices,
-/// with an `overflow` for what that stream could not see before it ran.
+/// any has more to list now. A walk that ends is done with here: one that
+/// found a directory on another device takes the stream that sees across
+/// devices, with an `overflow` for what that stream could not see before it
+/// ran.
 ///
-/// One walk at a time, the oldest first. A walk that fails for anything
-/// but memory says `overflow` and stops, which is what it is: what it did
-/// not reach is not known, and the caller is told to look again.
+/// One walk at a time, the oldest first. A directory that cannot be listed
+/// is an `overflow` and not the end of the walk: what is in it is not known,
+/// and the caller is told to look again. One refused only for the moment is
+/// listed again by `retry`, and the walk stays until it is whole.
 fn seedSlice(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!bool {
     return f.seed(io, batch, false);
 }
 
 /// Walks every seeding walk under way to its end, as `wait` would over as
-/// many slices as it takes.
+/// many slices as it takes, or to what `retry` is to ask for.
 pub fn seedWhole(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     const left = try f.seed(io, batch, true);
     assert(!left, "!left");
 }
 
+/// The oldest watch whose seeding walk has more to do now.
+fn seedingNext(f: *const FsEvents) ?WatchId {
+    for (f.seeding.keys(), f.seeding.values()) |id, *seeding| if (!seeding.waits()) return id;
+    return null;
+}
+
 fn seed(f: *FsEvents, io: Io, batch: *Batch, whole: bool) contract.PollError!bool {
-    if (f.seeding.count() == 0) return false;
+    if (f.seedingNext() == null) return false;
     const until = Awake.fromTimestamp(Io.Timestamp.now(io, .awake), .exact).saturatingAdd(seed_slice);
     var dirs: usize = 0;
-    while (f.seeding.count() != 0) {
-        const id = f.seeding.keys()[0];
+    while (f.seedingNext()) |id| {
         const more = f.seedStep(io, id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
-            else => fail: {
-                const stream = f.streams.get(id).?;
-                trace.log("fsevents seed failed root={s} err={s}", .{ stream.root, @errorName(err) });
-                try batch.push(f.gpa, io, id, stream.root, .overflow, stream.rootTarget());
-                break :fail false;
-            },
+            else => |refused| try f.seedPast(io, batch, id, refused),
         };
         dirs += 1;
         if (!more) {
-            var seeding = f.seeding.fetchOrderedRemove(id).?.value;
-            defer seeding.deinit(f.gpa);
-            const stream = f.streams.get(id).?;
-            trace.log("fsevents seeded watch={d} known={d}", .{ id.raw(), f.known.count() });
-            if (seeding.mount) |mount| {
-                try batch.push(f.gpa, io, id, stream.root, .overflow, stream.rootTarget());
-                _ = try f.crossMount(io, id, mount, batch);
-            }
+            try f.seedOver(io, batch, id);
             continue;
         }
         if (whole) continue;
@@ -2353,7 +2388,42 @@ fn seed(f: *FsEvents, io: Io, batch: *Batch, whole: bool) contract.PollError!boo
             if (dirs >= limit) break;
         } else if (Awake.fromTimestamp(Io.Timestamp.now(io, .awake), .exact).compare(until) != .lt) break;
     }
-    return f.seeding.count() != 0;
+    return f.seedingNext() != null;
+}
+
+/// Takes the seeding walk of watch `id` past the directory it could not
+/// list, and answers whether there is more after it.
+fn seedPast(f: *FsEvents, io: Io, batch: *Batch, id: WatchId, refused: anyerror) contract.PollError!bool {
+    const stream = f.streams.get(id).?;
+    const seeding = f.seeding.getPtr(id).?;
+    trace.log("fsevents seed passed over a directory root={s} err={s}", .{ stream.root, @errorName(refused) });
+    const passes = !refusal.lasts(refused);
+    // The first that passes is always told: it is what ends a `poll` with no
+    // timeout, whose next wait is bounded by the time to ask again.
+    if (!seeding.told or (passes and !seeding.owes)) try f.incomplete(io, batch, stream);
+    seeding.told = true;
+    if (passes) {
+        try seeding.walker.postpone(f.gpa);
+        seeding.owes = true;
+    } else seeding.walker.abandon(f.gpa);
+    return !seeding.walker.done();
+}
+
+/// Done with the seeding walk of watch `id`, which has listed all it could:
+/// for good, unless `retry` is to ask for the rest.
+fn seedOver(f: *FsEvents, io: Io, batch: *Batch, id: WatchId) contract.PollError!void {
+    const seeding = f.seeding.getPtr(id).?;
+    trace.log("fsevents seeded watch={d} known={d}", .{ id.raw(), f.known.count() });
+    if (seeding.mount) |mount| {
+        try f.incomplete(io, batch, f.streams.get(id).?);
+        _ = try f.crossMount(io, id, mount, batch);
+        f.gpa.free(mount);
+        seeding.mount = null;
+    }
+    if (seeding.waits()) return;
+    if (seeding.owes) try f.incomplete(io, batch, f.streams.get(id).?);
+    var done = f.seeding.fetchOrderedRemove(id).?.value;
+    done.deinit(f.gpa);
 }
 
 /// The system's real-time clock: the clock a file's times are stamped

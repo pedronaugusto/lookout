@@ -131,6 +131,18 @@ test "what FSEvents names and lookout cannot look into is told of its watch, and
         try expectTold(&watcher, id, .overflow, root);
         watcher.batch.reset(gpa);
     }
+    // Refused only for the moment, it is asked for again, and what is in it
+    // is then known.
+    const inside = try std.Io.Dir.path.join(gpa, &.{ made, "inside" });
+    defer gpa.free(inside);
+    try testing.expect(!f.known.contains(.{ .id = id, .path = inside }));
+    try testing.expect(f.owes());
+    try f.retry(io, &watcher.batch);
+    try f.seedWhole(io, &watcher.batch);
+    try testing.expect(f.known.contains(.{ .id = id, .path = inside }));
+    try testing.expect(!f.owes());
+    try expectTold(&watcher, id, .overflow, root);
+    watcher.batch.reset(gpa);
 
     // A mount the stream does not see past, where no stream that would can
     // be made: the watch goes on, and the mount is a hole in it when that is
@@ -166,6 +178,79 @@ test "what FSEvents names and lookout cannot look into is told of its watch, and
     try testing.expect(!f.owes());
     try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
     try expectTold(&watcher, id, .overflow, root);
+}
+
+test "a directory the first walk was refused is a hole in it, listed again later, and the rest is known" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |name| try tmp.dir.createDirPath(io, name);
+    for ([_][]const u8{ "a/old", "a/kept", "b/old", "c/old" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var paths: [5][]u8 = undefined;
+    for (&paths, [_][]const u8{ "a", "a/old", "a/kept", "b/old", "c/old" }) |*path, sub| path.* = try std.Io.Dir.path.join(gpa, &.{ root, sub });
+    defer for (paths) |path| gpa.free(path);
+    const shut, const in_shut, const kept, const removed, const written = paths;
+
+    for ([_]anyerror{ error.ProcessFdQuotaExceeded, error.NameTooLong }) |failure| {
+        const passes = failure == error.ProcessFdQuotaExceeded;
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        stopDeliveries(f, stream);
+        const refusing = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .exact = shut } } },
+            .fault = .{ .fail = failure },
+            .times = 0,
+        }} });
+        defer refusing.deinit();
+        try f.seedWhole(refusing.io(), &watcher.batch);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expectTold(&watcher, id, .overflow, root);
+        try expect.equal(passes, f.owes());
+        for ([_][]const u8{ shut, removed, written }) |path| try testing.expect(f.known.contains(.{ .id = id, .path = path }));
+        try testing.expect(!f.known.contains(.{ .id = id, .path = kept }));
+        watcher.batch.reset(gpa);
+
+        if (passes) {
+            // Refused again, it has been told. A change in it meanwhile is
+            // read from the file's own times.
+            try f.retry(io, &watcher.batch);
+            try f.seedWhole(refusing.io(), &watcher.batch);
+            try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+            try testing.expect(f.owes());
+            try tmp.dir.writeFile(io, .{ .sub_path = "a/old", .data = "changed" });
+            try synthesize(gpa, stream, &.{.{ .path = in_shut, .flags = flag.item_modified }});
+            try access.drain(f, io, &watcher.batch);
+            try expectTold(&watcher, id, .modified, in_shut);
+            watcher.batch.reset(gpa);
+
+            // Listed at last, the tree is whole, which is told once.
+            try f.retry(io, &watcher.batch);
+            try f.seedWhole(io, &watcher.batch);
+            try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+            try expectTold(&watcher, id, .overflow, root);
+            try testing.expect(!f.owes());
+            try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
+            watcher.batch.reset(gpa);
+        }
+
+        try tmp.dir.deleteFile(io, "b/old");
+        try tmp.dir.writeFile(io, .{ .sub_path = "c/old", .data = "changed" });
+        try synthesize(gpa, stream, &.{
+            .{ .path = removed, .flags = flag.item_removed },
+            .{ .path = written, .flags = flag.item_modified },
+        });
+        try access.drain(f, io, &watcher.batch);
+        try expectTold(&watcher, id, .removed, removed);
+        try expectTold(&watcher, id, .modified, written);
+        try tmp.dir.writeFile(io, .{ .sub_path = "b/old", .data = "x" });
+    }
 }
 
 /// Deletes the folder `gone` at the call it is planned for.

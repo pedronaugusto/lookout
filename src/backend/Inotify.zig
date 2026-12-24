@@ -355,7 +355,7 @@ fn coverTree(
     defer n.budget.end();
     errdefer n.budget.abandon();
     var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .counted = counting == .counted, .batch = batch };
-    try walk.treeWithHoles(*Registering, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
+    try walk.treeWithHoles(*Registering, false, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
     if (registering.root_refused) |refused| return refused;
 }
 
@@ -1169,7 +1169,7 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
         }
     };
     var adopting: Adopting = .{ .n = n, .io = io, .id = id, .batch = batch };
-    try walk.treeWithHoles(*Adopting, Adopting.visit, Adopting.hole, n.gpa, io, root, &adopting);
+    try walk.treeWithHoles(*Adopting, false, Adopting.visit, Adopting.hole, n.gpa, io, root, &adopting);
 }
 
 /// Registers what is at `subject`, a name a directory was moved from, where

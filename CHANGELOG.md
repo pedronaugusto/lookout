@@ -49,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows, a watched file is `removed` once. When the directory it was in went too, it was `removed` again, as a directory. That is `unwatched` with the refusal `gone`, and says that the watch is over. An `overflow` of a watch on a file has the target `file`.
 - On Linux, `.auto` polls CephFS, Lustre, GPFS, OCFS2, GFS2, OrangeFS and the shared folders of VirtualBox and VMware, and `capabilities` says `network` for them. They were taken for local, and what another machine or the host changed was never reported.
 - On FSEvents, a file made after `add` while the filter left it out, and let in by a later `Watcher.refilter` or a changed ignore file, is known to be there: its removal is `removed` and a write to it `modified`. Its removal was not reported, and its next write was `created`.
+- On FSEvents, a directory that cannot be listed while the watch learns what is there, at `add`, after a `Watcher.refilter` or as a tree arrives, is a hole in what it knows and no longer the end of it. Out of descriptors or memory for the moment, one refusal left the rest of the tree unknown for as long as the watch: a removal there was not reported, and a write was `created`. The directory is listed again by a later `poll`, and `overflow` said once more when the tree is whole.
 
 ## [0.9.1] - 2026-12-23
 
