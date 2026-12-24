@@ -382,14 +382,14 @@ pub const SyncError = error{
 
 /// Writes a file of the history's own in `dir`, and waits until `poll` has
 /// handed it out, and then its removal: by then `poll` has handed out every
-/// change the watch reported before it, on the backends whose kernel
-/// reports in order, and, on a polling registration, a whole scan begun
-/// after the file was seen. A change `poll` still holds back is in the
-/// history by then all the same: see `record`. A watch that loses changes,
-/// or stops, ends the wait: what was lost may be the file, and `changes`
-/// answers null for every clock from before, for each watch `dir` is under. Called from any thread but the
-/// one that polls, which must be polling meanwhile. The file is never handed
-/// out.
+/// change the watch reported before it, on the backends whose kernel reports
+/// in order, and, on a polling registration, a whole scan begun after the file
+/// was seen. A change `poll` still holds back is in the history by then all
+/// the same: see `record`. A watch that loses changes, or stops, ends the
+/// wait: what was lost may be the file, and `changes` answers null for every
+/// clock from before, for each watch `dir` is under. Called from any thread
+/// but the one that polls, which must be polling meanwhile. The file is never
+/// handed out.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
     if (!std.Io.Dir.path.isAbsolute(dir)) return error.RelativePath;
     const deadline = timeout.toDeadline(io);

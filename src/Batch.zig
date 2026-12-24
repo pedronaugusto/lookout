@@ -1055,13 +1055,13 @@ pub const test_access = if (builtin.is_test) struct {
 /// never say (a file stamped with a time to come) holds it for good.
 const pin_limit: Span = aegis.units.Duration(.second, u32).fromRaw(10).convert(.nanosecond, i96, .exact);
 
-/// Keeps a held path held until a change to it is pushed: not due however
-/// long it is quiet, for at most `pin_limit` from the first time this is
-/// asked after a change. Nothing is recorded and `revision` does not move. For a backend that cannot yet
-/// say whether a path it reported has stopped changing (the poll backend's
-/// racy entry past the hash cap, `Snapshot.Meta.uncertain`), which pushes a
-/// change once it can say: that change merges into the same event. A
-/// path not held is left alone.
+/// Keeps a held path held until a change to it is pushed: not due however long
+/// it is quiet, for at most `pin_limit` from the first time this is asked
+/// after a change. Nothing is recorded and `revision` does not move. For a
+/// backend that cannot yet say whether a path it reported has stopped changing
+/// (the poll backend's racy entry past the hash cap,
+/// `Snapshot.Meta.uncertain`), which pushes a change once it can say: that
+/// change merges into the same event. A path not held is left alone.
 ///
 /// A path below a followed link is held as its watch's, spelled under the
 /// link, and is looked for as that. One too long for any path the system

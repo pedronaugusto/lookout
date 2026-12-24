@@ -85,10 +85,10 @@ pub const Change = struct {
     /// Absolute path, owned by the baseline until the next `diff`.
     path: []const u8,
     /// `created`, `modified`, `attributes` or `removed` for a path, and
-    /// `overflow` against the root when a directory was too large to
-    /// compare, now or at the last look. Never `renamed`: a comparison of listings cannot tell a
-    /// rename from a removal and a creation, which is the same thing
-    /// `lookout.pairsRenames` says about the backends that work this
+    /// `overflow` against the root when a directory was too large to compare,
+    /// now or at the last look. Never `renamed`: a comparison of listings
+    /// cannot tell a rename from a removal and a creation, which is the same
+    /// thing `lookout.pairsRenames` says about the backends that work this
     /// way. Never `closed` either: a listing is not told about a writer
     /// finishing.
     kind: Kind,
@@ -196,11 +196,11 @@ pub const SaveOptions = struct {
 pub const temp_prefix = ".lookout-";
 
 /// Atomically replaces the caller-named file with this baseline, without
-/// walking again: readers see the old file or the new one. Keep it outside
-/// the watched tree. Predicate filters cannot be serialized and return
-/// UnsupportedBaselineFilter; one that would take more than the 256 MiB
-/// `load` reads is `error.BaselineTooLarge`. A failure before the replacement leaves the
-/// old file as it was; `error.PublishedNotDurable` means the new file is
+/// walking again: readers see the old file or the new one. Keep it outside the
+/// watched tree. Predicate filters cannot be serialized and return
+/// UnsupportedBaselineFilter; one that would take more than the 256 MiB `load`
+/// reads is `error.BaselineTooLarge`. A failure before the replacement leaves
+/// the old file as it was; `error.PublishedNotDurable` means the new file is
 /// in place and its directory's sync failed.
 pub fn save(b: *const Baseline, io: Io, filename: []const u8, options: SaveOptions) Baseline.SaveError!void {
     if (b.filter.allow != null) return error.UnsupportedBaselineFilter;

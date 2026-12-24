@@ -1792,11 +1792,11 @@ const Ahead = enum {
     /// creation.
     created,
     /// Made since the stream started and untouched since the walk was asked
-    /// for (`Seeding.late`). Its creation was told or dropped by the filter
-    /// of the day, or it was made elsewhere and moved here, or the record of
-    /// it is still to come, and nothing says which. The walk remembers it as there, which a removal or a write is
-    /// then told against, and a record that finds it as the walk did is
-    /// taken for its creation.
+    /// for (`Seeding.late`). Its creation was told or dropped by the filter of
+    /// the day, or it was made elsewhere and moved here, or the record of it
+    /// is still to come, and nothing says which. The walk remembers it as
+    /// there, which a removal or a write is then told against, and a record
+    /// that finds it as the walk did is taken for its creation.
     perhaps,
     /// There before, and changed since: a change to a known path.
     existed,

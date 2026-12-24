@@ -1394,10 +1394,10 @@ pub const Watcher = struct {
     /// backend waits for its descriptor to have something, and each time
     /// that wait comes back, and nowhere else — never half way through
     /// reading what the kernel reported, which runs under `std.Io`'s cancel
-    /// protection. One the caller's own protection holds back ends nothing.
-    /// So a cancellation costs no event: a `poll` that returns
-    /// an error has handed nothing out, and whatever it had gathered is
-    /// returned by the next one.
+    /// protection. One the caller's own protection holds back ends nothing. So
+    /// a cancellation costs no event: a `poll` that returns an error has
+    /// handed nothing out, and whatever it had gathered is returned by the
+    /// next one.
     ///
     /// The wait is reactor's `waitAny` on the backend's descriptor and the
     /// watcher's `Wake`. On a reactor runtime it is an operation of the
@@ -1679,11 +1679,11 @@ pub const Watcher = struct {
     /// thread.
     ///
     /// Beside `clock`, `since` and `sync`, this is the one thing a `Watcher`
-    /// will take from a thread that is not its own. Everything else about
-    /// it belongs to one thread; this is how that thread is let go of, so that a program
-    /// shutting down, or one that has decided it wants to watch
-    /// something else, does not have to have left itself a timeout to
-    /// discover it through.
+    /// will take from a thread that is not its own. Everything else about it
+    /// belongs to one thread; this is how that thread is let go of, so that a
+    /// program shutting down, or one that has decided it wants to watch
+    /// something else, does not have to have left itself a timeout to discover
+    /// it through.
     ///
     /// The `poll` returns whatever it had, which is usually nothing. It
     /// is not a cancellation: the watcher is still good and the next
