@@ -1222,7 +1222,9 @@ pub const Watcher = struct {
     /// new folder are one breath. Only what the watch would report: its
     /// filter, and below the first level only when it recurses. The batch
     /// keeps one event per path, so a backend that reports the same entry
-    /// itself reports it once.
+    /// itself reports it once. A directory that cannot be listed is an
+    /// `overflow`, and the rest is reported all the same: what is in it was
+    /// there as the watch began, and nothing else would say so.
     fn reportMade(w: *Watcher, io: Io, p: *const Pending) PollError!void {
         const Made = struct {
             w: *Watcher,
@@ -1231,7 +1233,7 @@ pub const Watcher = struct {
 
             const Self = @This();
 
-            fn visit(m: Self, entry: walk.Entry) !walk.Step {
+            fn visit(m: Self, entry: walk.Entry) walk.Ended!walk.Step {
                 const parent = Io.Dir.path.dirname(entry.path) orelse m.p.target;
                 const policy = if (m.p.filter.isEmpty()) m.p.filter.policy else identity.read(m.io, parent).policy(m.p.identity_override);
                 if (try m.p.filter.prunesPolicy(m.io, policy, m.p.target, entry.path)) return .over;
@@ -1240,13 +1242,16 @@ pub const Watcher = struct {
                 }
                 return if (entry.kind == .directory and m.p.recursive) .into else .over;
             }
+
+            fn hole(m: Self, _: []const u8, refused: walk.Refused) walk.Ended!void {
+                switch (refused) {
+                    // Not ours to read: the watch taken on it says so.
+                    error.AccessDenied, error.PermissionDenied => {},
+                    else => try m.w.batch.push(m.w.gpa, m.io, m.p.id, m.p.target, .overflow, .directory),
+                }
+            }
         };
-        walk.tree(Made, Made.visit, w.gpa, io, p.target, Made{ .w = w, .io = io, .p = p }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            // gone again, or not ours to read: the watch says the rest
-            else => {},
-        };
+        try walk.treeWithHoles(Made, false, Made.visit, Made.hole, w.gpa, io, p.target, .{ .w = w, .io = io, .p = p });
     }
 
     fn destroyPending(w: *Watcher, p: *Pending) void {
@@ -2408,6 +2413,54 @@ test "a pending path refused for the moment goes on being waited for, said once"
         try testing.expectEqualStrings(target, found[0].path);
         try expect.equal(@as(usize, 0), watcher.pending.items.len);
         try testing.expect(!watcher.owes());
+    }
+}
+
+test "what a pending path holds as it appears is reported, or said to be missed" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const wait = @import("testing/timeout.zig");
+    const shakedown = @import("shakedown");
+    // Each directory opened in the path refused in its turn: by the watch
+    // taken on it, and by the look at what it held.
+    for (1..12) |nth| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const target = try std.Io.Dir.path.join(gpa, &.{ root, "later" });
+        defer gpa.free(target);
+        const names = [_][]const u8{ "a", "b" };
+        var files: [names.len][]u8 = undefined;
+        for (&files, names) |*file, name| file.* = try std.Io.Dir.path.join(gpa, &.{ target, name, "file" });
+        defer for (files) |file| gpa.free(file);
+        var watcher = try Watcher.init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(1) });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, target, .{ .pending = true, .recursive = true });
+        for (names) |name| {
+            const sub = try std.Io.Dir.path.join(gpa, &.{ "later", name });
+            defer gpa.free(sub);
+            try tmp.dir.createDirPath(io, sub);
+            const file = try std.Io.Dir.path.join(gpa, &.{ sub, "file" });
+            defer gpa.free(file);
+            try tmp.dir.writeFile(io, .{ .sub_path = file, .data = "x" });
+        }
+
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirOpenDir, .n = @intCast(nth) } },
+            .fault = .{ .fail = error.SystemResources },
+        }} });
+        defer fio.deinit();
+        var told: usize = 0;
+        for (try watcher.poll(fio.io(), wait.ms(0))) |event| {
+            try expect.equal(id, event.id);
+            if (event.kind == .overflow) told = files.len;
+            for (files) |file| if (std.mem.eql(u8, event.path, file)) {
+                told += 1;
+            };
+        }
+        try testing.expect(told >= files.len);
     }
 }
 

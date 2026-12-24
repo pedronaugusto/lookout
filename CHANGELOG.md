@@ -52,6 +52,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a directory that cannot be listed while the watch learns what is there, at `add`, after a `Watcher.refilter` or as a tree arrives, is a hole in what it knows and no longer the end of it. Out of descriptors or memory for the moment, one refusal left the rest of the tree unknown for as long as the watch: a removal there was not reported, and a write was `created`. The directory is listed again by a later `poll`, and `overflow` said once more when the tree is whole.
 - On a filesystem whose directory listings do not say what an entry is, such as XFS made with `ftype=0`, a recursive watch on `inotify` covers the subdirectories, and `follow_symlinks` finds the links on every backend. The watch covered its root alone, and nothing said so.
 - With `follow_symlinks`, a directory that cannot be listed, one whose path is too long among them, hides no link outside it. The links in every directory listed after it were not followed, and nothing said so.
+- A path added with `AddOptions.pending` whose content cannot be listed as it appears is an `overflow`, and what could be listed is reported. A directory refused for want of a descriptor or of memory ended the look at what the path already held, and nothing said that the rest was missed.
 
 ## [0.9.1] - 2026-12-23
 
