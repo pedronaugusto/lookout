@@ -26,6 +26,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 const Batch = @import("Batch.zig");
+const identity = @import("identity.zig");
+const path_cmp = @import("path.zig");
 const types = @import("types.zig");
 const Event = types.Event;
 const Target = types.Target;
@@ -101,10 +103,43 @@ const State = struct {
     /// Paths kept across every watch.
     count: usize = 0,
     watches: std.array_hash_map.Auto(WatchId, Watch) = .empty,
-    /// The files `sync` is waiting for, by path (owned here), and how many
-    /// times `poll` has handed one out.
-    cookies: std.array_hash_map.String(u8) = .empty,
+    /// The files `sync` is waiting for, by number.
+    cookies: std.array_hash_map.Auto(u64, Cookie) = .empty,
     next_cookie: u64 = 0,
+
+    /// Ends each wait for a file under `root`, whose watch lost changes or
+    /// answers for nothing any more: the file may be among what was lost,
+    /// and no clock from before the loss is answered, whatever comes.
+    fn endWaits(state: *State, root: []const u8) bool {
+        var ended = false;
+        for (state.cookies.values()) |*cookie| {
+            if (!cookie.under(root)) continue;
+            cookie.seen = .gone;
+            ended = true;
+        }
+        return ended;
+    }
+};
+
+/// A file `sync` waits for. Its paths are borrowed from the `sync` that
+/// waits, which takes it out before it frees them.
+const Cookie = struct {
+    /// The directory it is in, as the caller spelled it.
+    dir: []const u8,
+    /// The same directory as the kernel spells it, which is how a watch
+    /// does; null where it could not be asked.
+    real: ?[]const u8,
+    seen: Seen = .no,
+
+    /// How far `poll` has come with the file. A watch that says it is there
+    /// says nothing of its removal, however many watches say so.
+    const Seen = enum { no, there, gone };
+
+    /// Either spelling: below a followed link a watch keeps the link's.
+    fn under(c: *const Cookie, root: []const u8) bool {
+        if (path_cmp.within(root, c.dir)) return true;
+        return path_cmp.within(root, c.real orelse return false);
+    }
 };
 
 const Watch = struct {
@@ -152,7 +187,6 @@ pub fn destroy(h: *ChangeLog) void {
     const state = h.state.teardown();
     for (state.watches.values()) |*w| w.deinit(h.gpa, state);
     state.watches.deinit(h.gpa);
-    for (state.cookies.keys()) |p| h.gpa.free(p);
     state.cookies.deinit(h.gpa);
     h.gpa.destroy(h);
 }
@@ -198,9 +232,18 @@ fn cookiePrefix(h: *const ChangeLog, buffer: *[32]u8) []const u8 {
 /// Whether `event` is about one of `sync`'s files, whatever became of its
 /// wait: never handed out.
 pub fn discards(h: *const ChangeLog, event: Event) bool {
+    return h.cookieNumber(event) != null;
+}
+
+/// The number of the file of `sync`'s that `event` is about, or null for any
+/// other path. Its name says which it is, whatever its directory is spelled
+/// as: a watch spells it as the kernel does, and `sync`'s caller need not.
+fn cookieNumber(h: *const ChangeLog, event: Event) ?u64 {
     var buffer: [32]u8 = undefined;
     const prefix = h.cookiePrefix(&buffer);
-    return std.mem.startsWith(u8, std.Io.Dir.path.basename(event.path), prefix);
+    const name = std.Io.Dir.path.basename(event.path);
+    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    return std.fmt.parseInt(u64, name[prefix.len..], 10) catch null;
 }
 
 /// What `poll` is about to hand out, `events`: each path is kept with the
@@ -219,17 +262,19 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
     const state = guard.value();
     var signal = false;
     var changed = false;
+    // Waiters see nothing of this before the guard is let go of.
+    defer if (signal) h.seen.broadcast(io);
     for (events) |event| {
-        if (!h.discards(event)) {
+        const number = h.cookieNumber(event) orelse {
             changed = true;
             continue;
-        }
-        if (state.cookies.getPtr(event.path)) |sightings| {
-            sightings.* +|= 1;
-            signal = true;
-        }
+        };
+        const cookie = state.cookies.getPtr(number) orelse continue;
+        if (event.kind == .removed) {
+            cookie.seen = .gone;
+        } else if (cookie.seen == .no) cookie.seen = .there;
+        signal = true;
     }
-    if (signal) h.seen.broadcast(io);
     const held = if (signal) batch.held.count() else 0;
     if (!changed and held == 0) return;
     state.tick += 1;
@@ -241,11 +286,13 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
         switch (event.kind) {
             .overflow => {
                 w.forget(h.gpa, state, tick);
+                if (state.endWaits(w.root)) signal = true;
                 continue;
             },
             .unwatched => {
                 w.forget(h.gpa, state, tick);
                 w.holed = true;
+                if (state.endWaits(w.root)) signal = true;
                 continue;
             },
             else => {},
@@ -257,6 +304,7 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
         if ((event.kind == .removed or event.kind == .renamed) and std.mem.eql(u8, event.path, w.root)) {
             w.forget(h.gpa, state, tick);
             w.holed = true;
+            if (state.endWaits(w.root)) signal = true;
         }
     }
     for (batch.held.keys()[0..held], batch.held.values()[0..held]) |key, entry| {
@@ -321,48 +369,55 @@ pub const SyncError = error{
 /// change the watch reported before it, on the backends whose kernel
 /// reports in order, and, on a polling registration, a whole scan begun
 /// after the file was seen. A change `poll` still holds back is in the
-/// history by then all the same: see `record`. Called from any thread but
-/// the one that polls, which must be polling meanwhile. The file is never
-/// handed out.
+/// history by then all the same: see `record`. A watch that loses changes,
+/// or stops, ends the wait: what was lost may be the file, and `changes`
+/// answers null for every clock from before. Called from any thread but the
+/// one that polls, which must be polling meanwhile. The file is never handed
+/// out.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
     if (!std.Io.Dir.path.isAbsolute(dir)) return error.RelativePath;
     const deadline = timeout.toDeadline(io);
     var buffer: [32]u8 = undefined;
     const prefix = h.cookiePrefix(&buffer);
-    const path = path: {
+    const real: ?[]const u8 = identity.canonical(h.gpa, io, dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // Where it is not there, creating the file says so.
+        else => null,
+    };
+    defer if (real) |spelled| h.gpa.free(spelled);
+    const number = number: {
         var guard = try h.state.acquire(io);
         defer guard.deinit(io);
         const state = guard.value();
-        const number = state.next_cookie;
-        state.next_cookie += 1;
-        var name_buffer: [64]u8 = undefined;
-        const name = std.mem.print(&name_buffer, "{s}{d}", .{ prefix, number }) catch aegis.assert.never("the 30-byte prefix and a u64's 20 digits fit in 64 bytes");
-        const owned = try std.Io.Dir.path.join(h.gpa, &.{ dir, name });
-        errdefer h.gpa.free(owned);
-        try state.cookies.put(h.gpa, owned, 0);
-        break :path owned;
+        try state.cookies.put(h.gpa, state.next_cookie, .{ .dir = dir, .real = real });
+        defer state.next_cookie += 1;
+        break :number state.next_cookie;
     };
     defer {
         var guard = h.state.acquireUncancelable(io);
-        _ = guard.value().cookies.swapRemove(path);
+        _ = guard.value().cookies.swapRemove(number);
         guard.deinit(io);
-        h.gpa.free(path);
     }
+    var name_buffer: [64]u8 = undefined;
+    const name = std.mem.print(&name_buffer, "{s}{d}", .{ prefix, number }) catch aegis.assert.never("the 30-byte prefix and a u64's 20 digits fit in 64 bytes");
+    const path = try std.Io.Dir.path.join(h.gpa, &.{ dir, name });
+    defer h.gpa.free(path);
     const file = try Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
     file.close(io);
     // The cookie is deleted whether its creation was seen or not; a wait that failed is
     // returned before a delete that failed.
-    const created = h.waitFor(io, path, 1, deadline);
+    const created = h.waitFor(io, number, .there, deadline);
     const deleted = Io.Dir.cwd().deleteFile(io, path);
     try created;
     try deleted;
-    try h.waitFor(io, path, 2, deadline);
+    try h.waitFor(io, number, .gone, deadline);
 }
 
-fn waitFor(h: *ChangeLog, io: Io, path: []const u8, sightings: u8, deadline: Io.Timeout) SyncError!void {
+fn waitFor(h: *ChangeLog, io: Io, number: u64, wanted: Cookie.Seen, deadline: Io.Timeout) SyncError!void {
     var guard = try h.state.acquire(io);
     defer guard.deinit(io);
-    while (guard.value().cookies.get(path).? < sightings) {
+    while (@backingInt(guard.value().cookies.get(number).?.seen) < @backingInt(wanted)) {
         guard.wait(&h.seen, io, deadline) catch |err| switch (err) {
             error.Timeout => return error.SyncTimeout,
             else => |e| return e,
@@ -454,4 +509,53 @@ test "a watch answers for what it saw whole, and null for the rest" {
 
     h.removed(io, a);
     try testing.expect(try h.changes(io, arena, a, h.clock(io)) == null);
+}
+
+test "a wait ends at the file's removal, whichever watch says it, and at a loss" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const h = try ChangeLog.create(gpa, io, 100);
+    defer h.destroy();
+    var none: Batch = .init(.{});
+    defer none.deinit(gpa);
+    const a: WatchId = .fromRaw(1);
+    const b: WatchId = .fromRaw(2);
+    try h.added(io, a, "/real/w");
+    try h.added(io, b, "/real/w/sub");
+    const seen = struct {
+        fn of(log: *ChangeLog, number: u64) Cookie.Seen {
+            var guard = log.state.acquireUncancelable(testing.io);
+            defer guard.deinit(testing.io);
+            return guard.value().cookies.get(number).?.seen;
+        }
+    }.of;
+    {
+        var guard = h.state.acquireUncancelable(io);
+        defer guard.deinit(io);
+        for (0..3) |number| try guard.value().cookies.put(gpa, number, .{ .dir = "/w/sub", .real = "/real/w/sub" });
+        try guard.value().cookies.put(gpa, 3, .{ .dir = "/elsewhere", .real = null });
+    }
+    var buffers: [2][64]u8 = undefined;
+    var prefix: [32]u8 = undefined;
+    const first = try std.mem.print(&buffers[0], "/real/w/sub/{s}0", .{h.cookiePrefix(&prefix)});
+    const second = try std.mem.print(&buffers[1], "/real/w/sub/{s}1", .{h.cookiePrefix(&prefix)});
+
+    // Two watches say one file is there: it is not gone.
+    h.record(io, &.{
+        .{ .id = a, .path = first, .kind = .created, .target = .file },
+        .{ .id = b, .path = first, .kind = .created, .target = .file },
+    }, &none);
+    try expect.equal(Cookie.Seen.there, seen(h, 0));
+    h.record(io, &.{.{ .id = b, .path = first, .kind = .removed, .target = .file }}, &none);
+    h.record(io, &.{.{ .id = a, .path = second, .kind = .created, .target = .file }}, &none);
+    try expect.equal(Cookie.Seen.gone, seen(h, 0));
+    try expect.equal(Cookie.Seen.there, seen(h, 1));
+    try expect.equal(Cookie.Seen.no, seen(h, 2));
+
+    // What a watch lost may be the file.
+    h.record(io, &.{.{ .id = a, .path = "/real/w", .kind = .overflow, .target = .directory }}, &none);
+    try expect.equal(Cookie.Seen.gone, seen(h, 1));
+    try expect.equal(Cookie.Seen.gone, seen(h, 2));
+    try expect.equal(Cookie.Seen.no, seen(h, 3));
 }

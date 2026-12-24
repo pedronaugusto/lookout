@@ -144,6 +144,46 @@ test "since names a change that settle still holds back when sync returns" {
     }
 }
 
+test "sync reaches a watch through any spelling of a directory in it" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for (shared.backends) |backend| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "real/sub");
+        try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+        const top = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(top);
+        const link = try Io.Dir.path.join(gpa, &.{ top, "link" });
+        defer gpa.free(link);
+        var watcher = try Watcher.init(gpa, io, .{
+            .backend = backend,
+            .history = 1000,
+            .latency = .fromMilliseconds(5),
+            .poll_interval = .fromMilliseconds(20),
+        });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, link, .{ .recursive = true });
+        try shared.drain(&watcher, io);
+        const start = watcher.clock(io).?;
+
+        var poller: Poller = .{ .watcher = &watcher };
+        const thread = try std.Thread.spawn(.{}, Poller.run, .{&poller});
+        defer poller.stop(thread);
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "real/sub/a.txt", .data = "a" });
+        try watcher.sync(io, try Io.Dir.path.join(arena, &.{ link, "sub" }), .none);
+        const changes = (try watcher.since(io, arena, id, start)).?;
+        try testing.expect(holds(changes, try Io.Dir.path.join(arena, &.{ top, "real", "sub", "a.txt" })));
+    }
+}
+
 test "a sync no poll answers times out and leaves no file behind" {
     const testing = std.testing;
     const io = testing.io;

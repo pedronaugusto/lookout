@@ -1774,7 +1774,10 @@ pub const Watcher = struct {
     /// begun after the file was seen. A change `Options.settle` or
     /// `Options.debounce` still holds back is not waited for: `since` names
     /// its path all the same, now and again once `poll` hands it out. It
-    /// vouches for the watch `dir` is in.
+    /// vouches for the watch `dir` is in, however `dir` is spelled, and
+    /// where several watches take it in, for the first that says so. A
+    /// watch that loses changes or stops meanwhile ends the wait: `since`
+    /// then answers null for every clock from before.
     ///
     /// Called from any thread but the polling one, which must be polling
     /// meanwhile; `error.SyncTimeout` when nothing was handed out by
