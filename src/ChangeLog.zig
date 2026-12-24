@@ -204,6 +204,16 @@ pub fn added(h: *ChangeLog, io: Io, id: WatchId, root: []const u8) Allocator.Err
     state.watches.putAssumeCapacity(id, .{ .root = owned, .from = state.tick });
 }
 
+/// The watch `id`, which waited for its path, found it at `root`, which is
+/// how its events are spelled from now on. Takes `root`, of `h.gpa`.
+pub fn rerooted(h: *ChangeLog, io: Io, id: WatchId, root: []u8) void {
+    var guard = h.state.acquireUncancelable(io);
+    defer guard.deinit(io);
+    const w = guard.value().watches.getPtr(id) orelse return h.gpa.free(root);
+    h.gpa.free(w.root);
+    w.root = root;
+}
+
 /// `Watcher.remove` let `id` go.
 pub fn removed(h: *ChangeLog, io: Io, id: WatchId) void {
     var guard = h.state.acquireUncancelable(io);

@@ -1092,12 +1092,10 @@ pub const Watcher = struct {
         const policy = identity.read(io, canonical).policy(p.identity_override);
         if (w.claimedBesides(canonical, p.id)) {
             // The watch ends here, spelled as the path it found.
-            const spelled = try w.gpa.dupe(u8, canonical);
-            errdefer w.gpa.free(spelled);
+            const root = try w.reroot(canonical);
+            errdefer root.deinit(w.gpa);
             try w.batch.unwatched(w.gpa, io, p.id, canonical, .already_watched, .unknown);
-            const held = w.table.getPtr(p.id).?;
-            w.gpa.free(held.path);
-            held.path = spelled;
+            w.takeRoot(io, p.id, root);
             w.dropAnchor(io, p);
             w.destroyPending(p);
             return true;
@@ -1113,9 +1111,9 @@ pub const Watcher = struct {
         const mirror = try w.gpa.dupe(u8, canonical);
         var owns_mirror = true;
         defer if (owns_mirror) w.gpa.free(mirror);
-        const held_path: ?[]u8 = if (std.mem.eql(u8, canonical, p.target)) null else try w.gpa.dupe(u8, canonical);
-        var owns_held_path = held_path != null;
-        defer if (owns_held_path) w.gpa.free(held_path.?);
+        const root: ?Rerooted = if (std.mem.eql(u8, canonical, p.target)) null else try w.reroot(canonical);
+        var owns_root = root != null;
+        defer if (owns_root) root.?.deinit(w.gpa);
         // What the real watch is made with, as it will be: its policy is
         // the path's, which `reportMade` reads. Put back if it falls.
         const policy_before = p.filter.policy;
@@ -1152,18 +1150,45 @@ pub const Watcher = struct {
 
         // The real watch stands: the ancestor goes, and the watch is it.
         w.dropAnchor(io, p);
-        const held = w.table.getPtr(p.id).?;
-        if (held_path) |spelled| {
-            w.gpa.free(held.path);
-            held.path = spelled;
-            owns_held_path = false;
+        if (root) |spelled| {
+            w.takeRoot(io, p.id, spelled);
+            owns_root = false;
         }
+        const held = w.table.getPtr(p.id).?;
         if (held.registered) |registered| w.gpa.free(registered);
         held.registered = mirror;
         owns_mirror = false;
         held.target = target;
         w.destroyPending(p);
         return true;
+    }
+
+    /// The path a watch that waited turned out to be at, once for each who
+    /// keeps it: made before anything changes, so that `takeRoot` cannot
+    /// fail.
+    const Rerooted = struct {
+        held: []u8,
+        history: ?[]u8,
+
+        fn deinit(r: Rerooted, gpa: Allocator) void {
+            gpa.free(r.held);
+            if (r.history) |copy| gpa.free(copy);
+        }
+    };
+
+    fn reroot(w: *Watcher, canonical: []const u8) Allocator.Error!Rerooted {
+        const held = try w.gpa.dupe(u8, canonical);
+        errdefer w.gpa.free(held);
+        return .{ .held = held, .history = if (w.history != null) try w.gpa.dupe(u8, canonical) else null };
+    }
+
+    /// Gives the watch `id` its path as the kernel spells it, and tells the
+    /// history, which has to know its root when it goes.
+    fn takeRoot(w: *Watcher, io: Io, id: WatchId, root: Rerooted) void {
+        const held = w.table.getPtr(id).?;
+        w.gpa.free(held.path);
+        held.path = root.held;
+        if (root.history) |copy| w.history.?.rerooted(io, id, copy);
     }
 
     /// Settles a pending watch whose path appeared and was refused, and

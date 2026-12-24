@@ -184,6 +184,56 @@ test "sync reaches a watch through any spelling of a directory in it" {
     }
 }
 
+test "since is null once a watch that waited for its path through a link has stopped" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for (shared.backends) |backend| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "real/dir");
+        const top = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(top);
+        const asked = try Io.Dir.path.join(gpa, &.{ top, "link", "dir" });
+        defer gpa.free(asked);
+        const found = try Io.Dir.path.join(gpa, &.{ top, "real", "dir" });
+        defer gpa.free(found);
+        var watcher = try Watcher.init(gpa, io, .{
+            .backend = backend,
+            .history = 1000,
+            .poll_interval = .fromMilliseconds(20),
+        });
+        defer watcher.deinit(io);
+        const id = try shared.add(&watcher, io, asked, .{ .pending = true });
+        try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+        try awaitKind(&watcher, .created, found);
+        try shared.drain(&watcher, io);
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const standing = watcher.clock(io).?;
+        try testing.expect(try watcher.since(io, arena, id, standing) != null);
+        try tmp.dir.deleteDir(io, "real/dir");
+        try awaitKind(&watcher, .removed, found);
+        try testing.expect(try watcher.since(io, arena, id, standing) == null);
+        try testing.expect(try watcher.since(io, arena, id, watcher.clock(io).?) == null);
+    }
+}
+
+fn awaitKind(watcher: *Watcher, kind: lookout.Kind, path: []const u8) !void {
+    var seen = false;
+    var pace: shared.Pace = try .start(watcher);
+    defer pace.end();
+    while (try pace.until(seen)) {
+        for (try pace.poll(std.testing.io, ms(200))) |event| {
+            if (event.kind == kind and std.mem.eql(u8, event.path, path)) seen = true;
+        }
+    }
+    try shared.seen(watcher, seen);
+}
+
 test "a sync no poll answers times out and leaves no file behind" {
     const testing = std.testing;
     const io = testing.io;

@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Watcher.sync` returns for a directory named through a symbolic link, as `/tmp` is on macOS. The watch reports its file under the kernel's spelling, which was not taken for the same file, so the call timed out.
 - `Watcher.sync` waits for the removal of its file where two watches take the directory in. Both saying that the file was there ended the wait early.
 - `Watcher.sync` returns when the watch loses changes, or stops, while it waits. Its file could be among what was lost, and the call then waited out its timeout, or for ever without one. `Watcher.since` answers null for a clock from before.
+- `Watcher.since` answers null once a watch taken with `AddOptions.pending` has stopped, where its path turned out to be reached through a symbolic link. It went on answering that nothing had changed.
 
 ## [0.9.1] - 2026-12-23
 
