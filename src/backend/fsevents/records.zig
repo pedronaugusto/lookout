@@ -5,7 +5,7 @@
 //! may not allocate and may not run lookout's logic, so it copies each
 //! path and its flags into a flat buffer -- `fsevents.Sink` -- and the
 //! polling thread reads the buffer back. Both ends of that are here:
-//! `encode` writes a record, `Iterator` walks them, and `partnerOf`
+//! `encode` writes a record, `Iterator` walks them, and `Halves`
 //! answers which two of them are one rename.
 //!
 //! It lives in a file of its own, compiled on every target rather than
@@ -14,6 +14,7 @@
 //! a decoder that exists only on macOS can only be fuzzed there.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const assert = aegis.assert.invariant;
 
@@ -177,12 +178,13 @@ fn encodeHeader(out: []u8, id: WatchId, flags: u32, event: u64, length: usize) v
 /// the other: one file moved out of the watch and another moved in leave
 /// the same two records.
 ///
-/// `ctx` answers four questions: `wanted(id, path)`, whether a path is
+/// `ctx` answers five questions: `wanted(id, path)`, whether a path is
 /// inside that watch's scope, `exists(path)`, whether the file system has it
-/// now, `same(id, gone, there)`, whether the object at `there` may be
-/// the one that was at `gone`, true when nothing says, and
-/// `respells(old, new)`, whether what is found at `old` is the entry its
-/// directory spells `new`. Scope and not the watch's filter: a name the
+/// now, `object(path)`, which object that is, `was(id, path)`, which was last
+/// seen there, each null when nothing says, and `respells(old, new)`, whether
+/// what is found at both is one object and the entry its directory spells
+/// `new`. Of one path `exists` and `object` answer the same for a whole
+/// delivery. Scope and not the watch's filter: a name the
 /// filter excludes is still the other half of a rename, and which half the
 /// caller hears about is decided on the pair.
 ///
@@ -208,7 +210,16 @@ fn pairsKnowing(a: Record, there: bool, b: Record, ctx: anytype) Io.Cancelable!b
     const other = try ctx.exists(b.path) orelse return false;
     if (there and other) return try respelled(a, b, ctx) or try respelled(b, a, ctx);
     if (there == other) return false;
-    return if (there) ctx.same(a.id, b.path, a.path) else ctx.same(a.id, a.path, b.path);
+    return if (there) same(a.id, b.path, a.path, ctx) else same(a.id, a.path, b.path, ctx);
+}
+
+/// Whether the object at `there` may be the one that was at `gone`. A record
+/// carries no identity, so what was last seen there answers; with nothing
+/// known on either side, it may.
+fn same(id: WatchId, gone: []const u8, there: []const u8, ctx: anytype) Io.Cancelable!bool {
+    const was = ctx.was(id, gone) orelse return true;
+    const now = try ctx.object(there) orelse return true;
+    return was == now;
 }
 
 /// Whether `old` and `new`, both found, are a rename that changed how a name
@@ -221,7 +232,7 @@ fn pairsKnowing(a: Record, there: bool, b: Record, ctx: anytype) Io.Cancelable!b
 fn respelled(old: Record, new: Record, ctx: anytype) Io.Cancelable!bool {
     if (old.event > new.event) return false;
     if (!try ctx.respells(old.path, new.path)) return false;
-    return ctx.same(old.id, old.path, new.path);
+    return same(old.id, old.path, new.path, ctx);
 }
 
 /// Whether `half` is the name a rename went to, `other` being the half it
@@ -232,32 +243,114 @@ pub fn arrived(half: Record, other: Record, ctx: anytype) Io.Cancelable!?bool {
     return !try respelled(half, other, ctx);
 }
 
-/// Where in `records` the other half of `subject` is, at or after
-/// `from`, if it is there at all.
-///
-/// Anywhere in the delivery and not only next door: FSEvents can name
-/// the directory the two names are in between them.
-///
-/// A half with no partner is held against every one after it, so asked of
-/// each half of a delivery this asks `ctx` about a path once for each half
-/// before it: a `ctx` whose answer costs a `stat` keeps it.
-pub fn partnerOf(
-    subject: Record,
+/// The halves of renames in one delivery, kept by what each can be the other
+/// half of: by whether its name is there, and, where it is, by the object
+/// there. A file moved out of the watch or into it leaves a half with no
+/// partner, and held against every half after it, ten thousand of them cost
+/// fifty million questions.
+pub const Halves = struct {
     records: []const Record,
+    /// Which records a pairing has already spoken for. The caller strikes
+    /// them off.
     used: []const bool,
-    from: usize,
-    ctx: anytype,
-) Io.Cancelable!?usize {
-    assert(used.len == records.len, "used.len == records.len");
-    assert(from <= records.len, "from <= records.len");
-    if (!isHalf(subject, ctx)) return null;
-    const there = try ctx.exists(subject.path) orelse return null;
-    for (records[from..], from..) |record, at| {
-        if (used[at]) continue;
-        if (try pairsKnowing(subject, there, record, ctx)) return at;
+    /// The half after each in the list it is in, or `none`: of its watch's
+    /// that are there or are gone, and of its watch's with its object.
+    beside: []u32,
+    alike: []u32,
+    groups: std.AutoHashMapUnmanaged(Group, u32) = .empty,
+    objects: std.AutoHashMapUnmanaged(Object, u32) = .empty,
+
+    const none = std.math.maxInt(u32);
+    const Group = struct { id: WatchId, there: bool };
+    const Object = struct { id: WatchId, object: ?Io.File.INode };
+
+    /// Asks `ctx` about each half in `records`, once. Both slices are
+    /// borrowed.
+    pub fn init(gpa: Allocator, records: []const Record, used: []const bool, ctx: anytype) (Allocator.Error || Io.Cancelable)!Halves {
+        assert(used.len == records.len, "used.len == records.len");
+        // A record takes twenty bytes of a buffer of at most 64 MiB.
+        assert(records.len < none, "records.len < none");
+        const beside = try gpa.alloc(u32, records.len);
+        errdefer gpa.free(beside);
+        const alike = try gpa.alloc(u32, records.len);
+        errdefer gpa.free(alike);
+        var h: Halves = .{ .records = records, .used = used, .beside = beside, .alike = alike };
+        errdefer h.groups.deinit(gpa);
+        errdefer h.objects.deinit(gpa);
+        // From the last, so that each list runs in the delivery's order.
+        var at = records.len;
+        while (at > 0) {
+            at -= 1;
+            const record = records[at];
+            if (!isHalf(record, ctx)) continue;
+            const there = try ctx.exists(record.path) orelse continue;
+            const group = try h.groups.getOrPut(gpa, .{ .id = record.id, .there = there });
+            beside[at] = if (group.found_existing) group.value_ptr.* else none;
+            group.value_ptr.* = @intCast(at);
+            if (!there) continue;
+            const object = try h.objects.getOrPut(gpa, .{ .id = record.id, .object = try ctx.object(record.path) });
+            alike[at] = if (object.found_existing) object.value_ptr.* else none;
+            object.value_ptr.* = @intCast(at);
+        }
+        return h;
     }
-    return null;
-}
+
+    pub fn deinit(h: *Halves, gpa: Allocator) void {
+        h.groups.deinit(gpa);
+        h.objects.deinit(gpa);
+        gpa.free(h.beside);
+        gpa.free(h.alike);
+        h.* = undefined;
+    }
+
+    /// Where the other half of `subject` is, at or after `from`, if it is
+    /// there at all: the first that `pairs` with it and is not spoken for.
+    /// Asked from the start of a delivery to its end: `from` never goes back.
+    ///
+    /// Anywhere in the delivery and not only next door: FSEvents can name
+    /// the directory the two names are in between them.
+    pub fn partnerOf(h: *Halves, subject: Record, from: usize, ctx: anytype) Io.Cancelable!?usize {
+        assert(from <= h.records.len, "from <= h.records.len");
+        if (!isHalf(subject, ctx)) return null;
+        const there = try ctx.exists(subject.path) orelse return null;
+        // A name that is gone went to one that is there, with the object it
+        // had. One that is there came from one that is gone, or from
+        // another spelling of itself.
+        if (!there) return h.withObject(ctx.was(subject.id, subject.path), subject, there, from, ctx);
+        return earlier(
+            try h.firstOf(h.groups.getPtr(.{ .id = subject.id, .there = false }), h.beside, subject, there, from, ctx),
+            try h.withObject(try ctx.object(subject.path), subject, there, from, ctx),
+        );
+    }
+
+    /// The partner among the halves that are there and may be `object`.
+    fn withObject(h: *Halves, object: ?Io.File.INode, subject: Record, there: bool, from: usize, ctx: anytype) Io.Cancelable!?usize {
+        const id = subject.id;
+        const known = object orelse
+            return h.firstOf(h.groups.getPtr(.{ .id = id, .there = true }), h.beside, subject, there, from, ctx);
+        return earlier(
+            try h.firstOf(h.objects.getPtr(.{ .id = id, .object = known }), h.alike, subject, there, from, ctx),
+            try h.firstOf(h.objects.getPtr(.{ .id = id, .object = null }), h.alike, subject, there, from, ctx),
+        );
+    }
+
+    /// The first partner in one list. Its front, spoken for or behind
+    /// `from`, is let go of, so that nothing is passed over twice.
+    fn firstOf(h: *const Halves, front: ?*u32, after: []const u32, subject: Record, there: bool, from: usize, ctx: anytype) Io.Cancelable!?usize {
+        const first = front orelse return null;
+        while (first.* != none and (first.* < from or h.used[first.*])) first.* = after[first.*];
+        var at = first.*;
+        while (at != none) : (at = after[at]) {
+            if (h.used[at]) continue;
+            if (try pairsKnowing(subject, there, h.records[at], ctx)) return at;
+        }
+        return null;
+    }
+
+    fn earlier(a: ?usize, b: ?usize) ?usize {
+        return @min(a orelse return b, b orelse return a);
+    }
+};
 
 /// The half of a rename that carries from one delivery to the next.
 pub const Half = struct {
@@ -302,9 +395,10 @@ pub const Pairing = struct {
     /// The half comes back either way, because the caller has it to
     /// report and its path to free. A cancel while looking leaves the half
     /// held and nothing struck off.
-    pub fn take(p: *Pairing, records: []const Record, used: []bool, ctx: anytype) Io.Cancelable!?Taken {
+    pub fn take(p: *Pairing, halves: *Halves, used: []bool, ctx: anytype) Io.Cancelable!?Taken {
         const half = p.held orelse return null;
-        const partner = try partnerOf(half.record(), records, used, 0, ctx);
+        assert(halves.used.ptr == used.ptr, "halves.used.ptr == used.ptr");
+        const partner = try halves.partnerOf(half.record(), 0, ctx);
         p.held = null;
         const at = partner orelse return .{ .half = half, .partner = null };
         used[at] = true;
@@ -346,9 +440,14 @@ const Fake = struct {
         return false;
     }
 
-    fn same(f: Fake, _: WatchId, gone: []const u8, _: []const u8) Io.Cancelable!bool {
-        for (f.elsewhere) |p| if (std.mem.eql(u8, p, gone)) return false;
-        return true;
+    /// Every object there is the one.
+    fn object(_: Fake, _: []const u8) Io.Cancelable!?Io.File.INode {
+        return 1;
+    }
+
+    fn was(f: Fake, _: WatchId, gone: []const u8) ?Io.File.INode {
+        for (f.elsewhere) |p| if (std.mem.eql(u8, p, gone)) return 2;
+        return null;
     }
 
     fn respells(f: Fake, old: []const u8, new: []const u8) Io.Cancelable!bool {
@@ -356,6 +455,16 @@ const Fake = struct {
         return false;
     }
 };
+
+/// The partner of one half of `records`, none of them spoken for.
+fn partnerIn(records: []const Record, subject: Record, from: usize, ctx: anytype) !?usize {
+    const used = try testing.allocator.alloc(bool, records.len);
+    defer testing.allocator.free(used);
+    @memset(used, false);
+    var halves: Halves = try .init(testing.allocator, records, used, ctx);
+    defer halves.deinit(testing.allocator);
+    return halves.partnerOf(subject, from, ctx);
+}
 
 fn made(id: u32, flags: u32, path: []const u8) Record {
     return .{ .id = .fromRaw(id), .flags = flags, .event = 0, .path = path };
@@ -393,9 +502,8 @@ test "a half pairs with the name its own object went to, and with no other" {
     try testing.expect(!try pairs(out, in, fake));
     try testing.expect(!try pairs(in, out, fake));
     const delivered = [_]Record{ out, in, old };
-    const used = [_]bool{ false, false, false };
-    try expect.equal(@as(?usize, null), try partnerOf(out, &delivered, &used, 1, fake));
-    try expect.equal(@as(?usize, 2), try partnerOf(in, &delivered, &used, 2, fake));
+    try expect.equal(@as(?usize, null), try partnerIn(&delivered, out, 1, fake));
+    try expect.equal(@as(?usize, 2), try partnerIn(&delivered, in, 2, fake));
 }
 
 test "the halves of a rename are the two that disagree about existing" {
@@ -421,7 +529,7 @@ test "a name renamed to another spelling of itself pairs, though both are found"
     const folding: Fake = .{ .present = &.{ "/a/readme", "/a/README" }, .respellings = &.{.{ "/a/readme", "/a/README" }} };
     try testing.expect(try pairs(old, new, folding));
     try testing.expect(try pairs(new, old, folding));
-    try expect.equal(@as(?usize, 1), try partnerOf(old, &.{ old, new }, &.{ false, false }, 1, folding));
+    try expect.equal(@as(?usize, 1), try partnerIn(&.{ old, new }, old, 1, folding));
     try expect.equal(@as(?bool, true), try arrived(new, old, folding));
     try expect.equal(@as(?bool, false), try arrived(old, new, folding));
 
@@ -448,15 +556,67 @@ test "the file system is asked only about halves of renames in scope" {
     const written = made(1, flag.item_modified, "/a/written");
     const outside = made(1, flag.item_renamed, "!/outside");
     const delivered = [_]Record{ written, outside, new };
-    const used = [_]bool{ false, false, false };
     for ([_]Record{ written, outside }) |record| {
-        try expect.equal(@as(?usize, null), try partnerOf(record, &delivered, &used, 0, fake));
+        try expect.equal(@as(?usize, null), try partnerIn(delivered[0..2], record, 0, fake));
         try testing.expect(!try pairs(record, new, fake));
     }
     try expect.equal(@as(usize, 0), looks);
-    // The half itself, and neither of the two it is held against.
-    try expect.equal(@as(?usize, null), try partnerOf(new, &delivered, &used, 0, fake));
-    try expect.equal(@as(usize, 1), looks);
+    // The half itself, as one of the delivery's and as the one asked about,
+    // and neither of the two beside it.
+    try expect.equal(@as(?usize, null), try partnerIn(&delivered, new, 0, fake));
+    try expect.equal(@as(usize, 2), looks);
+}
+
+/// A move of as many files out of the watch, or into it: each its own object,
+/// known by its path, and every question counted.
+const Moved = struct {
+    there: bool,
+    asked: *usize,
+
+    fn wanted(_: Moved, _: WatchId, _: []const u8) bool {
+        return true;
+    }
+
+    fn exists(m: Moved, _: []const u8) Io.Cancelable!?bool {
+        m.asked.* += 1;
+        return m.there;
+    }
+
+    fn object(m: Moved, path: []const u8) Io.Cancelable!?Io.File.INode {
+        m.asked.* += 1;
+        return @intCast(std.hash.Wyhash.hash(0, path) & 0xffff_ffff);
+    }
+
+    fn was(m: Moved, _: WatchId, path: []const u8) ?Io.File.INode {
+        m.asked.* += 1;
+        return if (m.there) null else @intCast(std.hash.Wyhash.hash(0, path) & 0xffff_ffff);
+    }
+
+    fn respells(m: Moved, _: []const u8, _: []const u8) Io.Cancelable!bool {
+        m.asked.* += 1;
+        return false;
+    }
+};
+
+test "four times as many files moved out, or in, ask four times as much" {
+    const gpa = testing.allocator;
+    for ([_]bool{ false, true }) |there| {
+        var asked: [2]usize = .{ 0, 0 };
+        for ([_]usize{ 250, 1000 }, &asked) |files, *count| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const delivered = try arena.allocator().alloc(Record, files);
+            for (delivered, 0..) |*record, i| record.* = made(1, flag.item_renamed, try std.fmt.allocPrint(arena.allocator(), "/a/{d}", .{i}));
+            const used = try arena.allocator().alloc(bool, files);
+            @memset(used, false);
+            const moved: Moved = .{ .there = there, .asked = count };
+            var halves: Halves = try .init(gpa, delivered, used, moved);
+            defer halves.deinit(gpa);
+            for (delivered, 1..) |record, from| try expect.equal(@as(?usize, null), try halves.partnerOf(record, from, moved));
+        }
+        try testing.expect(asked[0] > 0);
+        try testing.expect(asked[1] <= 4 * asked[0]);
+    }
 }
 
 test "a half waits for the delivery that brings its partner" {
@@ -473,11 +633,13 @@ test "a half waits for the delivery that brings its partner" {
 
     const records: []const Record = &.{made(1, flag.item_renamed, "/a/new")};
     var used = [_]bool{false};
-    const taken = (try pairing.take(records, &used, fake)).?;
+    var halves: Halves = try .init(testing.allocator, records, &used, fake);
+    defer halves.deinit(testing.allocator);
+    const taken = (try pairing.take(&halves, &used, fake)).?;
     try expect.equal(@as(?usize, 0), taken.partner);
     try testing.expect(used[0]);
     try expect.equal(@as(?Half, null), pairing.held);
-    try expect.equal(@as(?Pairing.Taken, null), try pairing.take(records, &used, fake));
+    try expect.equal(@as(?Pairing.Taken, null), try pairing.take(&halves, &used, fake));
 }
 
 test "a cancel while looking for a held half's partner leaves it held" {
@@ -487,7 +649,11 @@ test "a cancel while looking for a held half's partner leaves it held" {
 
     const records: []const Record = &.{made(1, flag.item_renamed, "/a/new")};
     var used = [_]bool{false};
-    try expect.failure(error.Canceled, pairing.take(records, &used, Fake{ .present = &.{"/a/new"}, .canceled = true }));
+    const canceled: Fake = .{ .present = &.{"/a/new"}, .canceled = true };
+    var halves: Halves = try .init(testing.allocator, records, &used, Fake{ .present = &.{"/a/new"} });
+    defer halves.deinit(testing.allocator);
+    try expect.failure(error.Canceled, Halves.init(testing.allocator, records, &used, canceled));
+    try expect.failure(error.Canceled, pairing.take(&halves, &used, canceled));
     try testing.expectEqualStrings("/a/old", pairing.held.?.path);
     try testing.expect(!used[0]);
     try expect.failure(error.Canceled, pairs(made(1, flag.item_renamed, "/a/old"), records[0], Fake{ .present = &.{}, .canceled = true }));
@@ -502,7 +668,9 @@ test "a half whose partner never comes is given back alone" {
 
     const records: []const Record = &.{made(1, flag.item_modified, "/a/other")};
     var used = [_]bool{false};
-    const taken = (try pairing.take(records, &used, fake)).?;
+    var halves: Halves = try .init(testing.allocator, records, &used, fake);
+    defer halves.deinit(testing.allocator);
+    const taken = (try pairing.take(&halves, &used, fake)).?;
     try expect.equal(@as(?usize, null), taken.partner);
     try testing.expectEqualStrings("/a/old", taken.half.path);
 }

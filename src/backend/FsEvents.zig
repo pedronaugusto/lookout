@@ -183,7 +183,7 @@ const Known = struct {
     /// See `Initial`. Null once the path has changed.
     initial: ?Initial = null,
     /// The object last seen at the path, which is what tells the two halves
-    /// of one rename from halves of two (`Asking.same`). Read again by every
+    /// of one rename from halves of two (`Asking.was`). Read again by every
     /// record that says another may have taken the name, and null when it
     /// is not known.
     inode: ?Io.File.INode = null,
@@ -1312,7 +1312,9 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     const asking: Asking = .{ .f = f, .io = io, .looked = &looked };
 
     // The half held from the last drain looks for its partner here.
-    try f.rejoin(io, batch, delivered.items, used, asking);
+    var pairable: Pairable = .{ .records = delivered.items, .used = used };
+    defer if (pairable.halves) |*made| made.deinit(f.gpa);
+    try f.rejoin(io, batch, &pairable, asking);
 
     // Where the system said it lost track, and of which watch. The paths
     // are slices of `staging`, which lives until the next drain.
@@ -1321,7 +1323,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 
     for (delivered.items, 0..) |_, i| {
         if (used[i]) continue;
-        try f.report(io, batch, delivered.items, used, i, &losses, asking);
+        try f.report(io, batch, &pairable, i, &losses, asking);
     }
     for (delivered.items) |record| {
         if (f.streams.get(record.id)) |stream| stream.cursor = @max(stream.cursor, record.event);
@@ -1379,15 +1381,31 @@ fn everyDirectory(_: void, _: []const u8) bool {
     return true;
 }
 
+/// One delivery's records, which of them a pairing has spoken for, and their
+/// halves once one is looked for: most deliveries hold no rename, and one that
+/// replays old ones may have nothing to pair.
+const Pairable = struct {
+    records: []const Record,
+    used: []bool,
+    halves: ?records.Halves = null,
+
+    fn sorted(p: *Pairable, gpa: Allocator, asking: Asking) (Allocator.Error || Io.Cancelable)!*records.Halves {
+        if (p.halves == null) p.halves = try .init(gpa, p.records, p.used, asking);
+        return &p.halves.?;
+    }
+};
+
 /// Joins the half held from the last drain to its partner in this one,
 /// or gives up on it.
-fn rejoin(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, used: []bool, asking: Asking) contract.PollError!void {
-    const taken = (try f.pairing.take(delivered, used, asking)) orelse return;
+fn rejoin(f: *FsEvents, io: Io, batch: *Batch, pairable: *Pairable, asking: Asking) contract.PollError!void {
+    if (f.pairing.held == null) return;
+    const halves = try pairable.sorted(f.gpa, asking);
+    const taken = (try f.pairing.take(halves, pairable.used, asking)).?;
     errdefer {
         f.pairing.held = taken.half;
-        if (taken.partner) |at| used[at] = false;
+        if (taken.partner) |at| pairable.used[at] = false;
     }
-    try f.reportTaken(io, batch, delivered, taken, asking);
+    try f.reportTaken(io, batch, pairable.records, taken, asking);
     asking.drop(taken.half.path);
     f.gpa.free(taken.half.path);
 }
@@ -1409,8 +1427,8 @@ fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, t
 
 /// What the matching in src/backend/fsevents/records.zig asks the
 /// watcher about a path: whether it is inside that watch's scope, whether
-/// the file system has it now, and whether two are one file's or one
-/// entry's.
+/// the file system has it now, which file is and was there, and whether two
+/// are one entry's.
 ///
 /// Scope and not the filter: a rename between a name the filter keeps
 /// and one it excludes is still one rename, and which half the caller
@@ -1450,14 +1468,13 @@ pub const Asking = struct {
         if (a.looked) |looked| _ = looked.swapRemove(subject);
     }
 
-    /// Whether what is at `there` may be what was last seen at `gone`. A
-    /// record carries no identity, so what was remembered answers; with
-    /// nothing remembered on either side, it may.
-    pub fn same(a: Asking, id: WatchId, gone: []const u8, there: []const u8) Io.Cancelable!bool {
-        const known = a.f.known.get(.{ .id = id, .path = gone }) orelse return true;
-        const was = known.inode orelse return true;
-        const now = (try a.find(there)).inode() orelse return true;
-        return was == now;
+    pub fn object(a: Asking, subject: []const u8) Io.Cancelable!?Io.File.INode {
+        return (try a.find(subject)).inode();
+    }
+
+    pub fn was(a: Asking, id: WatchId, subject: []const u8) ?Io.File.INode {
+        const known = a.f.known.get(.{ .id = id, .path = subject }) orelse return null;
+        return known.inode;
     }
 
     /// Whether `old` is found only as another spelling of the entry `new`,
@@ -1481,13 +1498,12 @@ fn report(
     f: *FsEvents,
     io: Io,
     batch: *Batch,
-    delivered: []const Record,
-    used: []bool,
+    pairable: *Pairable,
     at: usize,
     losses: *std.ArrayList(Loss),
     asking: Asking,
 ) contract.PollError!void {
-    const record = delivered[at];
+    const record = pairable.records[at];
     const stream = f.streams.get(record.id) orelse {
         trace.log("fsevents drop no-stream watch={d} path={s}", .{ record.id.raw(), record.path });
         return;
@@ -1547,9 +1563,10 @@ fn report(
     // A rename is paired before the filter is asked, because the filter
     // is about the two names and the pair is one change: see `joined`.
     if (record.renamed()) {
-        if (try records.partnerOf(record, delivered, used, at + 1, asking)) |partner_at| {
-            used[partner_at] = true;
-            const partner = delivered[partner_at];
+        const halves = try pairable.sorted(f.gpa, asking);
+        if (try halves.partnerOf(record, at + 1, asking)) |partner_at| {
+            pairable.used[partner_at] = true;
+            const partner = pairable.records[partner_at];
             const arrived = (try records.arrived(partner, record, asking)) orelse return f.incomplete(io, batch, stream);
             if (arrived) {
                 try f.joined(io, batch, stream, partner.path, record.path, partner.target());
@@ -3197,6 +3214,7 @@ test "a file stream accepts the replay sentinel outside its event scope" {
 // Integration fixtures use the adapter’s own callback and native declarations.
 pub const test_access = if (builtin.is_test) struct {
     pub const Asking = AskingFixture;
+    pub const Pairable = PairableFixture;
     pub const append = Delivery.append;
     pub const signal = Sink.signal;
     pub const c = cAccess;
@@ -3212,6 +3230,8 @@ pub const test_access = if (builtin.is_test) struct {
 const synthesizeFixture = synthesize;
 
 const AskingFixture = Asking;
+
+const PairableFixture = Pairable;
 
 const settledFixture = settled;
 

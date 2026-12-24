@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `settle` or `debounce`, a `poll` that wakes before anything held back is due looks at none of it. It went over all of it twice each time.
 - With `follow_symlinks`, a change costs the same however many links the tree holds that are not followed. Each change was compared with every one of them, and so was each link when the watch was added, as in a `node_modules` made of links.
 - A changed ignore file, or a `Watcher.refilter`, that leaves out many of the changes collected and not yet returned takes time in proportion to them. It moved all that followed for each one left out, so a `.gitignore` that names a folder with tens of thousands of changes in it held `poll` for seconds.
+- On FSEvents, a `poll` that finds many files moved out of the watch, or into it, takes time in proportion to them. Each was compared with every one after it to find the other half of its rename: ten thousand files moved out at once were fifty million comparisons, which neither the timeout nor `wake` ended.
 
 ### Fixed
 

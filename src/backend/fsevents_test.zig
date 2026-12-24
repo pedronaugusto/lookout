@@ -1309,11 +1309,11 @@ fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace, rejoin })
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = if (transfer == .replace) 1 else 0 });
     backend.gpa = failing.allocator();
     defer backend.gpa = testing.allocator;
-    var used: [0]bool = .{};
+    var pairable: access.Pairable = .{ .records = &.{}, .used = &.{} };
     const result = switch (transfer) {
         .resolve => access.resolveHeld(backend, io, &watcher.batch),
         .replace => access.hold(backend, io, &watcher.batch, record),
-        .rejoin => access.rejoin(backend, io, &watcher.batch, &.{}, &used, .{ .f = backend, .io = io }),
+        .rejoin => access.rejoin(backend, io, &watcher.batch, &pairable, .{ .f = backend, .io = io }),
     };
     try expect.failure(error.OutOfMemory, result);
     try testing.expect(backend.pairing.held != null);

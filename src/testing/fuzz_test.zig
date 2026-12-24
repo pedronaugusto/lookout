@@ -227,11 +227,16 @@ fn fuzzDelivery(_: void, c: *Case) !void {
             );
         }
     }
+    var halves: fsevents_records.Halves = try .init(gpa, delivered.items, used, fake);
+    defer halves.deinit(gpa);
     for (delivered.items, 0..) |record, at| {
-        const partner = (try fsevents_records.partnerOf(record, delivered.items, used, at + 1, fake)) orelse
-            continue;
-        try testing.expect(partner > at);
-        try testing.expect(try fsevents_records.pairs(record, delivered.items[partner], fake));
+        if (used[at]) continue;
+        // The first after it that pairs with it, and none passed over.
+        const first: ?usize = for (delivered.items[at + 1 ..], at + 1..) |other, i| {
+            if (!used[i] and try fsevents_records.pairs(record, other, fake)) break i;
+        } else null;
+        try expect.equal(first, try halves.partnerOf(record, at + 1, fake));
+        if (first) |partner| used[partner] = true;
     }
 }
 
@@ -274,7 +279,9 @@ fn fuzzCarry(_: void, c: *Case) !void {
         defer gpa.free(used);
         @memset(used, false);
 
-        if (try pairing.take(delivered.items, used, fake)) |taken| {
+        var halves: fsevents_records.Halves = try .init(gpa, delivered.items, used, fake);
+        defer halves.deinit(gpa);
+        if (try pairing.take(&halves, used, fake)) |taken| {
             defer gpa.free(taken.half.path);
             try expect.equal(@as(?fsevents_records.Half, null), pairing.held);
             if (taken.partner) |at| {
@@ -291,7 +298,7 @@ fn fuzzCarry(_: void, c: *Case) !void {
         for (delivered.items, 0..) |record, at| {
             if (used[at]) continue;
             if (!record.renamed() or !fake.wanted(record.id, record.path)) continue;
-            if ((try fsevents_records.partnerOf(record, delivered.items, used, at + 1, fake))) |partner| {
+            if ((try halves.partnerOf(record, at + 1, fake))) |partner| {
                 used[partner] = true;
                 continue;
             }
@@ -334,13 +341,21 @@ pub const Fake = struct {
         return f.bit(subject, 2) != 0;
     }
 
-    pub fn same(f: Fake, _: WatchId, gone: []const u8, there: []const u8) std.Io.Cancelable!bool {
+    /// One of two objects, or not known.
+    pub fn object(f: Fake, subject: []const u8) std.Io.Cancelable!?std.Io.File.INode {
         @disableInstrumentation();
-        return f.bit(gone, 4) == f.bit(there, 4);
+        return if (f.bit(subject, 16) != 0) null else @intCast(f.bit(subject, 4));
+    }
+
+    pub fn was(f: Fake, _: WatchId, subject: []const u8) ?std.Io.File.INode {
+        @disableInstrumentation();
+        return if (f.bit(subject, 32) != 0) null else @intCast(f.bit(subject, 4));
     }
 
     pub fn respells(f: Fake, old: []const u8, new: []const u8) std.Io.Cancelable!bool {
         @disableInstrumentation();
+        const one = try f.object(old) orelse return false;
+        if (one != try f.object(new) orelse return false) return false;
         return f.bit(old, 8) == 0 and f.bit(new, 8) != 0;
     }
 
