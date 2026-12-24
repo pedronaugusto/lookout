@@ -920,6 +920,46 @@ test "refilter reports writes to newly admitted files without recursion" {
     }
 }
 
+/// Makes a named pipe at `abs`, or skips where the system has none.
+fn makePipe(abs: []const u8) !void {
+    const name = try std.testing.allocator.dupeSentinel(u8, abs, 0);
+    defer std.testing.allocator.free(name);
+    const os = std.os.linux;
+    switch (builtin.target.os.tag) {
+        .windows => return error.SkipZigTest,
+        .linux => try expect.equal(os.E.SUCCESS, os.errno(os.mknod(name, os.S.IFIFO | 0o600, 0))),
+        else => {
+            // libc's mkfifo, declared as the system documents it
+            const c = struct {
+                extern "c" fn mkfifo([*:0]const u8, std.c.mode_t) c_int;
+            };
+            try expect.equal(@as(c_int, 0), c.mkfifo(name, 0o600));
+        },
+    }
+}
+
+test "a named pipe nobody writes to holds up neither add nor poll" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        const pipe = try f.path("pipe");
+        defer std.testing.allocator.free(pipe);
+        try makePipe(pipe);
+        try f.tmp.dir.symLink(std.testing.io, "pipe", "before", .{});
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true, .follow_symlinks = true });
+        // The kernel queue may have nothing to say of a pipe. Its answer is
+        // not the matter here, but that there is one.
+        const own: ?lookout.WatchId = f.watcher.add(f.io, pipe, .{}) catch |err| refused: {
+            try expect.equal(error.Unexpected, err);
+            break :refused null;
+        };
+        if (own) |id| f.watcher.remove(f.io, id);
+        try f.tmp.dir.symLink(std.testing.io, "pipe", "after", .{});
+        try f.write("file", "x");
+        try f.expectEvent("file", .created);
+    }
+}
+
 test "another name of a watched file taken away leaves the file watched" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for (backends) |backend| {

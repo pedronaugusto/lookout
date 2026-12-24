@@ -39,6 +39,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `kqueue`, what is made in a new directory while it is being taken into a recursive watch is reported. An entry made after the directory was listed and before it was registered was not, and nothing below a subdirectory among them was, until something else changed there.
 - On `kqueue`, a file that has another hard link stays watched when that other name is removed or renamed. The watched path was reported as `removed` or `renamed`, and nothing that happened to it afterwards was.
 - On `kqueue`, a file that is gone again before it could be opened, as the temporary one of a save is, is no longer an `unwatched` path. It was, and with `Options.history` that made `since` answer null for the watch from then on.
+- On macOS, FreeBSD and the other BSDs, a named pipe that nobody has open for writing no longer holds up `add` and `poll`, itself watched or found through a link that is followed. The call waited for a writer, and neither `wake` nor a cancel ended it.
 
 ## [0.9.1] - 2026-12-23
 

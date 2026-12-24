@@ -107,14 +107,16 @@ const events_per_call = 64;
 
 /// `O_EVTONLY` on Darwin opens a descriptor that does not count as a
 /// reference for unmounting, which is what a watcher wants. The other BSDs
-/// have no equivalent.
+/// have no equivalent. The descriptor is never read, and is opened without
+/// waiting: a named pipe would have the open wait for a writer.
 const file_open_flags: posix.O = switch (builtin.target.os.tag) {
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => .{
         .ACCMODE = .RDONLY,
         .EVTONLY = true,
+        .NONBLOCK = true,
         .CLOEXEC = true,
     },
-    else => .{ .ACCMODE = .RDONLY, .CLOEXEC = true },
+    else => .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true },
 };
 
 /// Creates the kernel queue.

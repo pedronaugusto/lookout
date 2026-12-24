@@ -160,13 +160,13 @@ pub fn canonical(gpa: std.mem.Allocator, io: std.Io, requested: []const u8) Cano
     const real = try std.Io.Dir.cwd().realPathFileAlloc(io, requested, gpa);
     defer gpa.free(real);
     if (builtin.target.os.tag.isDarwin()) {
-        const file = std.Io.Dir.cwd().openFile(io, real, .{}) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return gpa.dupe(u8, real),
-        };
-        defer file.close(io);
+        // Opened to be asked its name and nothing else, and without waiting:
+        // `Io` has no such open, and its own waits for a named pipe's writer.
+        const flags: std.posix.O = .{ .ACCMODE = .RDONLY, .EVTONLY = true, .NONBLOCK = true, .CLOEXEC = true };
+        const held = std.posix.openat(std.posix.AT.FDCWD, real, flags, 0) catch return gpa.dupe(u8, real);
+        defer _ = std.c.close(held);
         var buffer: [std.Io.Dir.max_path_bytes]u8 = @splat(0);
-        if (std.c.fcntl(file.handle, std.c.F.GETPATH, &buffer) != 0) return gpa.dupe(u8, real);
+        if (std.c.fcntl(held, std.c.F.GETPATH, &buffer) != 0) return gpa.dupe(u8, real);
         const spelling = std.mem.sliceTo(&buffer, 0);
         return gpa.dupe(u8, spelling);
     }
