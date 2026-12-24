@@ -32,6 +32,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  platform backends  FsEvents, Kqueue, Inotify, Windows, Poll, and which of them a target has
  operation contracts  the results watcher and backends share
  watch trees        Tree (a registration per node), Links (followed symbolic links)
+ history            ChangeLog: what `poll` handed out, for `since` and `sync`
  batching           Batch: the events of one window, coalescing, holds, the ceiling
  configuration      Options, AddOptions
  snapshots          Baseline, Checkpoint
@@ -72,23 +73,24 @@ see which. A comptime check holds `supported` equal to what the union contains.
 | The FSEvents delivery buffer | the delivery `Sink`, behind an aegis lock the system's thread and `poll` share |
 | The history an FSEvents checkpoint resumes from | `Checkpoint.History`, a shared revision a checkpoint leases rather than copies |
 | A tree as it was, for answering an overflow or a restart | `Baseline`, the caller's; its file is written through airlock |
-| How another thread ends a blocked `poll` | The watcher's `reactor.Wake`, made at `init` and only signaled after; on Windows also the completion port, fixed at `init` |
+| What `poll` handed out, for `since` and `sync` | `ChangeLog`, behind its own lock, made at `init` where `Options.history` is set |
+| How another thread ends a blocked `poll` | The watcher's `reactor.Wake`, made at `init` and only signaled after |
 | How a backend waits, and the arithmetic on timeouts around it | `timing`, over reactor's `waitAny`; the backends hold no clock arithmetic of their own |
 
 `Watcher` is not thread-safe, and only three of its fields are touched by
-another thread: the `woken` flag, the `Wake` and, on Windows, the port. `wake`
-never reads the backend's state, because reading any of it, even to learn which
-backend this is, races with the polling thread's writes. `woken` is the fact
-and the `Wake` only ends a sleep, so a wake that finds nothing waiting is kept
-by the flag, and the object it left set costs the next wait one early return
-that the loop absorbs.
+another thread: the `woken` flag and the `Wake`, by `wake`, and the history, by
+`clock`, `since` and `sync`. `wake` never reads the backend's state, because
+reading any of it, even to learn which backend this is, races with the polling
+thread's writes. `woken` is the fact and the `Wake` only ends a sleep, so a wake
+that finds nothing waiting is kept by the flag, and the object it left set costs
+the next wait one early return that the loop absorbs.
 
 ## What always holds
 
 - **lookout starts no thread and calls nothing back.** Everything happens on the
   thread that calls `poll`. On Apple targets the system delivers on a dispatch
   queue it owns; that thread copies each path and its flags into a fixed
-  buffer under a short lock and writes one byte to a pipe, and nothing else.
+  buffer under a short lock and signals a `reactor.Wake`, and nothing else.
   A test counts allocations made while that lock is held: there are none.
 - **`std.Io` is never stored.** `init`, `add`, `remove`, `refilter`, `poll` and
   `deinit` each take the `io` they go through; `init`'s only makes the object
@@ -207,6 +209,14 @@ that the loop absorbs.
   watcher's, and failing it would leave every record behind it unread. One
   refused only for the moment has the tree walked again later, and `overflow`
   said again once it is whole.
+- **On `inotify` a watched root's own name is asked about.** The kernel tells an
+  inode's watch that the inode was deleted once the last process that has it
+  open lets go of it, which can be never. What it says at once is that a file's
+  number of names changed, and, in the directory that held it, that a directory
+  was removed. So a watch on a file looks at its path at the one, and a watch on
+  a directory has the directory it is in watched too, for removals alone. A
+  file has as many names as links, and one of the others going or moving is
+  `attributes`.
 - **What `inotify` has registered is found by path without a pass over it.** A
   record names a descriptor, and what it means is about a path: the directories
   below one that moved, whether a watch still has the one an entry count is
@@ -217,20 +227,16 @@ that the loop absorbs.
   still there. Here a directory can go before what was below it is let go of,
   and a watch can have two descriptors at one path until a record is read, so
   the links are between paths and not between registrations.
-- **`ReadDirectoryChangesW` is read through a completion port** with one handle
-  per watch, opened with `FILE_SHARE_DELETE` so watching a directory does not
-  stop anyone deleting it. A completion port is not waitable by another loop,
-  so `fd` is null there. A read completed with zero bytes means the kernel's
+- **`ReadDirectoryChangesW` is one outstanding read per watch**, held through
+  reactor (`kernel.Overlapped`), on a handle opened with `FILE_SHARE_DELETE` so
+  watching a directory does not stop anyone deleting it. Every read signals one
+  `Wake` as it ends, so a `poll` waits on two whatever the number of watches,
+  and the reads and their buffers stay the watcher's: no timeout or cancellation
+  takes one back with its records in it. A wake is not a descriptor there, so
+  `fd` is null. A read completed with zero bytes means the kernel's
   buffer filled, and is `overflow`. A rename of the watched root happens in the
   parent, which the watch is not on, and is `silent`; the answer is a
   predicate, not a surprise.
-- **The port stays lookout's; only its wait is reactor's.** reactor's
-  `kernel.overlapped` issues one call from a task of its own runtime and
-  answers `Unsupported` on any other `Io`. A watcher keeps one read outstanding
-  per watch with no task to hold it, and runs on whatever `Io` its caller has,
-  so the reads, their buffers and the port are lookout's and the one call that
-  waits on the port goes through `reactor.blocking`. The port cannot be waited
-  on beside a `Wake`, which is why `wake` also posts to it.
 
 ### Events and waiting
 
@@ -251,20 +257,18 @@ that the loop absorbs.
   backend waits through `reactor.waitAny` on its descriptor and the watcher's
   `Wake`, which rounds up so a wait never ends before its deadline, and an
   expired timeout still gets one non-blocking look, so a zero duration makes a
-  check. Only the Windows port is waited on in milliseconds, which `timing`
-  rounds the same way.
+  check.
 - **Every wait is reactor's, and what a cancellation can do follows.** On a
   reactor runtime the wait is an operation of the task's own loop: it holds no
   thread and a cancellation ends it. On any other `std.Io` it is the calling
-  thread, looking for a cancellation every few milliseconds, which costs a
-  wakeup in each. Windows is the exception: its wait is a call on the
-  completion port that nothing interrupts, made through reactor's `blocking`
-  so that it holds up no worker, and a cancellation lands when it returns.
+  thread's: one wait through the `Io`'s concurrent batch where it has one, which
+  a cancellation ends too, and otherwise, and on Windows, a wait of a few
+  milliseconds at a time that looks for a cancellation between, which costs a
+  wakeup in each.
 - **`wake` is the one way to let go of a blocked `poll` from another thread.**
-  It sets a flag and signals the `Wake` every backend's wait includes, and on
-  Windows posts to the port; a wake that lands between two polls is kept for
-  the next, which is why a task stops with a flag it reads between polls plus a
-  `wake`, and not with either alone.
+  It sets a flag and signals the `Wake` every backend's wait includes; a wake
+  that lands between two polls is kept for the next, which is why a task stops
+  with a flag it reads between polls plus a `wake`, and not with either alone.
 - **A rename is `renamed` with `from` where the backend pairs it**, and
   `removed` plus `created` where it cannot. A name a filter excludes is
   treated exactly as a name outside the watch, so a file saved by writing an
@@ -289,7 +293,7 @@ that the loop absorbs.
   `max_followed_links` are followed; one past that is `unwatched`. A watch that
   follows links produces no checkpoint, since its history is not the log's.
 - **Patterns are git's, and matching is sweep's.** One grammar for every site
-  that matches a path in the family, so an exponential matcher is closed by
+  that matches a path, so an exponential matcher is closed by
   construction and `a**/c` means what git means. A pattern git refuses is
   `InvalidPattern`. A watch's patterns are compiled into sets that answer for a
   path in one pass over it, whatever their number. lookout keeps the
@@ -370,7 +374,11 @@ that the loop absorbs.
   coalescing window. `sync` writes a file of the watcher's own where the watch
   reports and waits, on a condition another thread signals, until `poll` has
   handed out its creation and then its removal: the kernel backends deliver in
-  order, and a polling registration scans whole after the creation was seen.
+  order, and a polling registration scans whole after the creation was seen. A
+  change `settle` or `debounce` holds back is not waited for: the history is
+  told its path as the file is seen, so `since` names it before `poll` does. A
+  watch that loses changes or stops ends the wait, since the file may be among
+  what was lost, and no clock from before is answered.
   The files are recognized by the epoch in their names and never handed out,
   even after a wait gave up. The history is read and written under a blocking
   lock, because the question comes from a thread that is not the poller's.
@@ -382,7 +390,7 @@ that the loop absorbs.
   on shakedown's clock, fault injection and counting allocator; the durable
   save's syncs are counted and failed through airlock's test seam.
 - **Parsers are fuzzed** from any host, because their files compile everywhere.
-- **Speed claims are ceilings, not rows.** `zig build bench` holds each claim
+- **Speed claims are ceilings, not rows.** `bay bench` holds each claim
   (a change reaching a blocked poll, a rename then delete, a cancel before a
   poll, a wake from a thread, stopping by flag) to its ceiling on every backend
   the target has, in ReleaseFast, on a quiet machine. CI runs each once with

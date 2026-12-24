@@ -254,14 +254,14 @@ pub const Change = ChangeLog.Change;
 /// `Watcher.since`'s answer.
 pub const Changes = ChangeLog.Changes;
 
+/// Whether `wake` was called since the last `poll` answered it.
+const Wakened = enum(u8) { quiet, woken };
+
 /// A set of watches and the events they have produced.
 ///
 /// Not thread-safe: one `Watcher` belongs to one thread, save `wake`,
 /// `clock`, `since` and `sync`, which any thread may call. Several may
 /// exist in one process.
-/// Whether `wake` was called since the last `poll` answered it.
-const Wakened = enum(u8) { quiet, woken };
-
 pub const Watcher = struct {
     /// How a `Watcher` behaves, fixed for its lifetime.
     pub const Options = options_mod.Options;
@@ -823,7 +823,7 @@ pub const Watcher = struct {
         const mirror = try w.gpa.dupe(u8, present);
         errdefer w.gpa.free(mirror);
         // The filter the new registration asks is the new step; the old
-        // one'"'"'s events are dropped whatever it asks.
+        // one's events are dropped whatever it asks.
         const before = p.next;
         p.next = p.target[0..nextStep(p.target, present.len)];
         assert(p.next.len > present.len, "p.next.len > present.len");
@@ -1401,14 +1401,12 @@ pub const Watcher = struct {
     /// The wait is reactor's `waitAny` on the backend's descriptor and the
     /// watcher's `Wake`. On a reactor runtime it is an operation of the
     /// task's own loop, which holds no thread and which a cancellation
-    /// ends at once. On any other `std.Io` the calling thread waits and
-    /// looks for a cancellation every few milliseconds. The one wait a
-    /// cancellation cannot end is Windows': a completion port is waited on
-    /// by a call nothing can interrupt, so there the cancellation is
-    /// reported when something happens, when the timeout runs out, or when
-    /// `wake` is called. `wake` is the one way to end a blocked poll from
-    /// another thread, on every backend; see it for how to stop a task
-    /// that is polling.
+    /// ends at once. On any other `std.Io` the calling thread waits: in
+    /// one wait of the `Io`'s own, which a cancellation ends, where it has
+    /// one for several descriptors at once, and otherwise, and on Windows,
+    /// a few milliseconds at a time, looking for a cancellation between.
+    /// `wake` ends a blocked poll from another thread, on every backend;
+    /// see it for how to stop a task that is polling.
     pub fn poll(w: *Watcher, io: Io, timeout: Io.Timeout) PollError![]const Event {
         // What the last `poll` handed out is the caller's until now. What a
         // `poll` that failed gathered was never handed out, and is this
@@ -1679,9 +1677,9 @@ pub const Watcher = struct {
     /// Makes a `poll` blocked on this watcher come back, from another
     /// thread.
     ///
-    /// This is the one thing a `Watcher` will take from a thread that is
-    /// not its own. Everything else about a watcher belongs to one
-    /// thread; this is how that thread is let go of, so that a program
+    /// Beside `clock`, `since` and `sync`, this is the one thing a `Watcher`
+    /// will take from a thread that is not its own. Everything else about
+    /// it belongs to one thread; this is how that thread is let go of, so that a program
     /// shutting down, or one that has decided it wants to watch
     /// something else, does not have to have left itself a timeout to
     /// discover it through.
@@ -1696,8 +1694,8 @@ pub const Watcher = struct {
     /// backend, the `poll` backend's sleep between scans included.
     ///
     /// A task that polls in a loop is stopped the same way on every
-    /// backend, with a flag it reads between polls, and a cancellation
-    /// works too wherever `poll` says it does:
+    /// backend, with a flag it reads between polls; a cancellation works
+    /// too:
     ///
     /// ```
     /// // The task.
@@ -2019,8 +2017,8 @@ pub const Watcher = struct {
     ///
     /// `null` where the backend has no descriptor to give: the `poll`
     /// backend, which has nothing to wait on, and the Windows backend,
-    /// which waits on an I/O completion port rather than on a handle
-    /// anything else can wait for. Such a watcher is driven by calling
+    /// whose reads end in an event of the system's and not in a descriptor
+    /// a wait loop can take. Such a watcher is driven by calling
     /// `poll`.
     ///
     /// A look the system refused in passing is made again by a `poll`, and

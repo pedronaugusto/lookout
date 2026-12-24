@@ -17,8 +17,8 @@
 //!
 //! The decoders are out of the backends, in files that compile on every
 //! target, so all four run on whatever host is in front of the change.
-//! They are shakedown `check` properties: `zig build test` runs seeded cases
-//! of each, and `zig build test --fuzz` searches.
+//! They are shakedown `check` properties: `bay test` runs seeded cases
+//! of each, and `bay hardened-fuzz` searches.
 
 const std = @import("std");
 const testing = std.testing;

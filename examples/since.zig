@@ -5,7 +5,7 @@
 //! of what changed: the checkpoint is an owned snapshot the program
 //! writes down, and `Options.checkpoint` takes it back.
 //!
-//! `zig build examples` builds AND runs this. On a target whose backend
+//! `bay examples` builds AND runs this. On a target whose backend
 //! cannot answer -- `tracksCheckpoint` says which -- it prints that and
 //! stops, because a program that pretends to resume is worse than one
 //! that says it cannot.

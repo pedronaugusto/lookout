@@ -21,11 +21,12 @@ pub const Backend = enum {
     /// open per watched file and per watched directory.
     kqueue,
     /// Linux `inotify`. One kernel watch descriptor is held per watched
-    /// file and per watched directory, and renames arrive paired.
+    /// file and per watched directory, and one for each directory that a
+    /// watched root directory is in. Renames arrive paired.
     inotify,
-    /// Windows `ReadDirectoryChangesW` with overlapped reads drained
-    /// through an I/O completion port. Recursive by flag, and renames
-    /// arrive paired.
+    /// Windows `ReadDirectoryChangesW`, one directory handle and one
+    /// overlapped read per watch. Recursive by flag, and renames arrive
+    /// paired.
     windows,
     /// Re-stat and re-list watched paths on a timer. Needs no notification
     /// queue, but holds a handle per watched directory, at the cost of

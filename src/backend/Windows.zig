@@ -22,10 +22,9 @@
 //! * The handle is opened with `FILE_SHARE_DELETE` so that watching a
 //!   directory does not stop anyone from deleting it.
 //!
-//! This file has never been executed on the machine it was written on;
-//! see README.md. It compiles for `x86_64-windows-gnu` and
-//! `x86_64-windows-msvc`, and the shared suite in src/testing/suite_test.zig is
-//! what runs it on a Windows host.
+//! It compiles for `x86_64-windows-gnu` and `x86_64-windows-msvc` from any
+//! host; the shared suite in src/testing/suite_test.zig is what runs it on
+//! a Windows one.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -566,11 +565,11 @@ const grace_ms = 25;
 const grace_rounds = 4;
 
 const Taken = enum {
-    /// A completion was taken and dealt with.
+    /// A read that ended was taken and dealt with.
     taken,
-    /// `timeout` passed with nothing on the port.
+    /// `until` passed with no read ended.
     quiet,
-    /// `wake` posted.
+    /// `wakeup` was set.
     woken,
 };
 
@@ -1118,9 +1117,10 @@ const Change = struct {
 /// The Win32 surface lookout uses, declared against `std.os.windows`'
 /// types.
 ///
-/// `std.os.windows` in Zig 0.17.0 declares neither `CreateFileW` nor
-/// `NtNotifyChangeDirectoryFile`, so they are written out here. Hand-written rather than `@cImport`ed, for the same
-/// reason as everywhere else in this package: no C compilation step.
+/// `std.os.windows` declares neither `CreateFileW` nor
+/// `NtNotifyChangeDirectoryFile`, so they are written out here, by hand and
+/// not through `@cImport` for the same reason as everywhere else in this
+/// package: no C compilation step.
 const c = struct {
     // Win32's names, in Zig's casing: `FILE_SHARE_READ` is
     // `file_share_read`. Functions keep

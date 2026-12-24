@@ -51,11 +51,8 @@ for (try watcher.poll(io, one_second)) |event| {
 always holds, and the reasons behind the decisions. What follows is what a user
 of the API needs to know.
 
-The watcher module uses Zig's standard library and three packages of the same family,
-[aegis](https://github.com/pedronaugusto/aegis) for typed ids, byte counts, limits and
-the lock beside the data the system's delivery thread shares,
-[airlock](https://github.com/pedronaugusto/airlock) for the baseline file and
-[sweep](https://github.com/pedronaugusto/sweep) for filter patterns. A watcher keeps
+The watcher module uses Zig's standard library and five packages, listed under
+[Built with](#built-with). A watcher keeps
 the allocator it is made with for watches, paths and event storage, and keeps no
 `std.Io`: `add`, `remove`, `refilter`, `poll` and `deinit` each take the `io` they go
 through. A returned event slice and its paths belong to the watcher until the next poll or
@@ -117,7 +114,8 @@ A seeded `Baseline` can diff the current tree after an overflow. A baseline does
 `save(io, filename, .{})` atomically replaces a versioned, SHA-256 checksummed file;
 `Baseline.load(gpa, io, filename, root, options)` restores it on every backend, and
 `diff(io)` answers what changed since the last run with one walk.
-Keep the file outside the watched tree. Corrupt files return `InvalidBaseline`,
+Keep the file outside the watched tree. A tree whose file would be past the 256 MiB
+`load` reads is not saved: `BaselineTooLarge`. Corrupt files return `InvalidBaseline`,
 old versions `UnsupportedBaselineVersion`, and mismatched platform, root, scope,
 budget or patterns `ForeignBaseline`. Predicate filters return
 `UnsupportedBaselineFilter`: executable predicates cannot be stored. `save` writes
@@ -143,18 +141,18 @@ stopped or has an unwatched hole. Null means look at everything. `sync(io, dir,
 timeout)` makes the answer reach a change made just before the question: it writes a
 file of the watcher's own in `dir`, a directory the watch reports, and waits for
 `poll` to hand out its creation and removal, as git's daemon does with its cookies;
-the file is never handed out. These three, like `wake`, may be called from any thread;
+the file is never handed out. A change that `settle` or `debounce` still holds back is in
+the answer too. These three, like `wake`, may be called from any thread;
 `sync` needs another thread polling.
 Each change carries its `target`, file or directory, from the listing that saw it, so a
 removed directory is known for one without a `stat`.
 
 `poll` takes a `std.Io.Timeout` and is a `std.Io` cancellation point. Cancellation preserves
-gathered events for a later poll. Every backend waits through reactor, so a cancellation
-ends a blocked `poll` on every backend but Windows, where the completion port is waited on
-by a call nothing can interrupt and the cancellation lands when it comes back. Under a
-reactor runtime the wait holds no thread and wakes for nothing; under any other `std.Io`
-the wait goes through the Io's own batch, which a cancellation or `wake` ends, so an idle `poll`
-costs about 0.1 ms of CPU every two seconds. `wake` ends a blocked wait from
+gathered events for a later poll. Every backend waits through reactor, and a cancellation
+ends a blocked `poll` on every one. Under a reactor runtime the wait holds no thread and
+wakes for nothing. Under any other `std.Io` it holds the calling thread: in one wait of the
+Io's own where the Io has concurrent batches, as `std.Io.Threaded` has outside Windows, and
+otherwise five milliseconds at a time, looking for a cancellation between. `wake` ends a blocked wait from
 another thread on every backend. `fd` returns a pollable descriptor where the backend
 provides one.
 
@@ -259,8 +257,10 @@ nothing about which of two comes first.
 - [airlock](https://github.com/pedronaugusto/airlock) writes the baseline file
   atomically and, on request, durably.
 - [reactor](https://github.com/pedronaugusto/reactor) waits for a backend's
-  descriptor and for `wake`, over any `std.Io`, and on Windows runs the wait on
-  the completion port off the runtime's workers.
+  descriptor and for `wake`, over any `std.Io`, and on Windows holds each watch's
+  outstanding read.
+- [strand](https://github.com/pedronaugusto/strand) writes and reads the JSON in
+  baselines and checkpoints.
 - [sweep](https://github.com/pedronaugusto/sweep) compiles and matches filter
   patterns.
 - [preflight](https://github.com/pedronaugusto/preflight) runs the source checks,
@@ -283,7 +283,7 @@ runs each once with `--smoke`, judging nothing. On FSEvents a test waits for the
 made itself, never for a later one, and fails as `FsEventsBackedUp` when fseventsd delivers
 nothing of it within a minute. CI also runs
 `bay lint`, which includes `bay check-consumer`: a project that depends
-on lookout by path, built with only aegis, airlock, reactor and sweep fetched.
+on lookout by path, built with only aegis, airlock, reactor, strand and sweep fetched.
 
 [CI](.github/workflows/ci.yml) has three tiers. The ci tier, on every push to main and every
 landing, runs the source checks, the documented snippets, and the Debug suite with the examples
@@ -295,8 +295,9 @@ cross compile job builds the library and the backend-bearing tests (`bay dev ins
 `x86_64-linux-gnu`, `aarch64-linux-gnu`, `x86_64-linux-musl`, `x86_64-windows-gnu`,
 `x86_64-windows-msvc`, `aarch64-windows-gnu`, `x86_64-freebsd` and `x86_64-netbsd`, without
 running them; Apple targets are built and run by the native macOS jobs. The nightly tier runs
-ReleaseFast on macOS and Windows, the Debug suite on `ubuntu-24.04-arm`, `windows-11-arm`,
-musl and MSVC, on riscv64 Linux under QEMU and on FreeBSD's own kernel under KVM, and
+the suite in ReleaseSafe on all three hosts and on `windows-11-arm`, in ReleaseFast on Ubuntu,
+in Debug on `ubuntu-24.04-arm`, musl and MSVC, on riscv64 Linux's kernel under QEMU
+(ReleaseSafe) and on FreeBSD's under KVM (Debug), and
 `bay hardened-fuzz` (the properties under Zig's fuzzer), `bay hardened-tsan` (the suite under
 ThreadSanitizer) and the fuzz job.
 

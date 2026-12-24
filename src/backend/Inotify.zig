@@ -5,7 +5,8 @@
 //! path it stands for, and one from path to descriptor beside it. A
 //! watched directory is one kernel watch; a recursive watch is one kernel
 //! watch per directory, registered by walking the tree at `add` time and
-//! extended as new directories appear.
+//! extended as new directories appear. The directory a watched root is in is
+//! watched beside it, for the removal of the root alone: see `listenAbove`.
 //!
 //! Two limits are worth knowing:
 //!

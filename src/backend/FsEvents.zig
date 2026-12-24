@@ -465,7 +465,7 @@ pub const Stream = struct {
 const lost_track: u32 = flag.must_scan_sub_dirs | flag.user_dropped | flag.kernel_dropped;
 
 /// Opens CoreServices, then creates the delivery queue, the buffer it
-/// fills, and the pipe the delivery thread tells the watcher a delivery has
+/// fills, and the wake the delivery thread tells the watcher a delivery has
 /// arrived through. `error.BackendUnavailable` when the system has no
 /// CoreServices to open.
 pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!FsEvents {
@@ -523,7 +523,7 @@ fn latencySeconds(ms: u32) f64 {
 }
 
 /// Stops every stream, waits for the delivery thread to be done with
-/// them, and closes the pipe.
+/// them, and closes the wake it signaled.
 pub fn deinit(f: *FsEvents, io: Io) void {
     for (f.streams.values()) |stream| f.destroy(stream);
     f.streams.deinit(f.gpa);
@@ -551,7 +551,7 @@ pub fn deinit(f: *FsEvents, io: Io) void {
     f.* = undefined;
 }
 
-/// The read end of the arrival pipe. Readable when a delivery has arrived
+/// The descriptor of the arrival wake. Readable when a delivery has arrived
 /// that `lookout.Watcher.poll` has not drained yet.
 pub fn fd(f: *const FsEvents) ?posix.fd_t {
     return f.sink.arrival.handle();
@@ -1156,13 +1156,13 @@ fn deliver(
     stream.sink.signal();
 }
 
-/// Waits on the arrival pipe until the drain produces something `batch`
+/// Waits on the arrival wake until the drain produces something `batch`
 /// did not already hold, `wakeup` is set, or `timeout` runs out.
 pub fn wait(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: Io.Timeout) contract.PollError!void {
     // A drain takes the delivery thread's records and decides what each
     // one was, asking the file system as it goes, so nothing in here is a
-    // place to stop but the wait for the pipe to be readable, which takes
-    // nothing: see `Watcher.poll` and `timing.ready`.
+    // place to stop but the wait for the wake to be set, which takes no
+    // record: see `Watcher.poll` and `timing.ready`.
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     try f.collect(io, batch, wakeup, timeout.toDeadline(io));
@@ -1221,9 +1221,9 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
     }
 }
 
-/// What ended a wait on the arrival pipe.
+/// What ended a wait on the arrival wake.
 const Arrival = enum {
-    /// The delivery thread wrote to the pipe, which is now empty.
+    /// The delivery thread signaled, which the wait has cleared.
     delivery,
     /// The timeout ran out. A timeout already run out still gets a look.
     quiet,
@@ -3106,7 +3106,7 @@ const c = struct {
     const stream_create_flag_watch_root: u32 = 0x00000004;
     const stream_create_flag_file_events: u32 = 0x00000010;
 
-    /// Darwin's `fcntl` commands and flags, for the delivery pipe.
+    /// Darwin's `fcntl` commands and flags, for the arrival wake's descriptor.
     const f_getfd: c_int = 1;
     const fd_cloexec: c_int = 1;
 };

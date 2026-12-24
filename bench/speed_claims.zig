@@ -1,8 +1,8 @@
 //! lookout's speed claims, each held to its ceiling on every backend this
-//! target was built with. `zig build bench` runs them in ReleaseFast; run it
+//! target was built with. `bay bench` runs them in ReleaseFast; run it
 //! on a quiet machine. A claim over its ceiling fails the run, once every
 //! claim has been measured, so one slow backend does not hide the others'
-//! numbers. `--smoke`, which `zig build test` runs, makes each claim once
+//! numbers. `--smoke`, which `bay test` runs, makes each claim once
 //! and judges none.
 //!
 //! Each row is `lookout <job>_<backend> <measure> <value> <unit>`,

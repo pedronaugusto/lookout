@@ -3,7 +3,7 @@ const std = @import("std");
 const airlock_build = @import("airlock");
 
 /// What a project that depends on lookout builds: the `lookout` module, on
-/// aegis, airlock, reactor and sweep.
+/// aegis, airlock, reactor, strand and sweep.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -11,9 +11,10 @@ pub fn build(b: *std.Build) void {
     //=====================================================================
     // The module.
     //
-    // Pure Zig over four packages of its own, aegis for the typed state
-    // and counts, airlock for the durable baseline file, reactor for the
-    // waits and sweep for the filter patterns, all std-only:
+    // Pure Zig over five packages, aegis for the typed state and counts,
+    // airlock for the durable baseline file, reactor for the waits, strand
+    // for the JSON in baselines and checkpoints and sweep for the filter
+    // patterns, none of which needs more than Zig's standard library:
     // which backend is compiled in is decided by `builtin.target.os.tag`
     // inside src/lookout.zig, so a consumer adds the import and nothing
     // else.
@@ -150,7 +151,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     // runs each once with `--smoke`, judging nothing.
     preflight.addCi(b, p, .{
         .tests = test_step,
-        // The release tier fuzzes the readers' properties and runs the suite
+        // The nightly tier fuzzes the readers' properties and runs the suite
         // under ThreadSanitizer. A watcher is handed its changes on a thread
         // the platform owns and reads them on the caller's, and the suite
         // writes to the tree from a thread of its own while it waits: whether
