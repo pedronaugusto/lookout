@@ -59,6 +59,10 @@ pool: std.heap.MemoryPool(Node) = .empty,
 /// made where another is -- the name now naming an object of another
 /// kind -- replaces it. See `insert`.
 index: std.array_hash_map.Custom(Key, NodeId, KeyContext, true),
+/// Told of each directory node once it is open and before it is listed, for a
+/// backend the kernel tells of changes: what comes after the listing is then
+/// the kernel's to report, and nothing falls between the two.
+opened: ?*const fn (*Tree, NodeId) Allocator.Error!void = null,
 /// Whether `dropped` is kept, for a backend that holds something per
 /// node -- `kqueue`'s file descriptors -- and must let go of it when
 /// the node goes.
@@ -333,8 +337,10 @@ fn createDirectory(t: *Tree, io: Io, watch: WatchId, parent: ?NodeId, path: []u8
         t.unlink(id, node);
         _ = t.nodes.swapRemove(id);
         t.release(io, node);
+        t.noteDropped(id);
     }
     t.next_node += 1;
+    if (t.opened) |opened_hook| try opened_hook(t, id);
 
     // The listing taken here is the baseline: the caller asked to be told
     // what changes from now on, not what already exists. It goes into a

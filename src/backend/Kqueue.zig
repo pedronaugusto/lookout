@@ -134,6 +134,7 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Kqueue {
     };
     // A file's descriptor is this backend's, and goes with its node.
     k.tree.keeps_dropped = true;
+    k.tree.opened = registerOpened;
     return k;
 }
 
@@ -204,9 +205,9 @@ pub fn remove(k: *Kqueue, io: Io, id: WatchId) void {
 pub fn refilter(k: *Kqueue, io: Io, id: WatchId, filter: lookout.Filter, batch: *Batch) contract.RefilterError!void {
     var added: std.ArrayList(Tree.NodeId) = .empty;
     defer added.deinit(k.gpa);
+    defer k.closeOrphanedRegistrations();
     try k.tree.refilter(io, id, filter, &added, batch);
     try k.register(io, added.items, batch);
-    k.closeOrphanedRegistrations();
 }
 
 /// Waits on the kernel queue until it reports something `batch` did not
@@ -348,8 +349,10 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
 fn rescan(k: *Kqueue, io: Io, id: Tree.NodeId, batch: *Batch) Tree.ScanError!void {
     var added: std.ArrayList(Tree.NodeId) = .empty;
     defer added.deinit(k.gpa);
-    try k.tree.rescanDirectory(io, id, batch, &added);
-    k.closeOrphanedRegistrations();
+    {
+        defer k.closeOrphanedRegistrations();
+        try k.tree.rescanDirectory(io, id, batch, &added);
+    }
     k.register(io, added.items, batch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Only a root is refused with an error, and a scan finds none.
@@ -358,7 +361,35 @@ fn rescan(k: *Kqueue, io: Io, id: Tree.NodeId, batch: *Batch) Tree.ScanError!voi
     };
 }
 
-/// Tells the kernel about newly created nodes.
+/// Registers the directory `id`, which is open and not listed yet: an entry
+/// made as it is listed is then either in the listing or an event. One the
+/// kernel refuses is left to `register`, which says so.
+fn registerOpened(t: *Tree, id: Tree.NodeId) Allocator.Error!void {
+    const k: *Kqueue = @alignCast(@fieldParentPtr("tree", t)); // safe: only a backend's own tree is given this function
+    const target = t.nodes.get(id).?.dir.borrow().handle;
+    try k.registrations.ensureUnusedCapacity(k.gpa, 1);
+    if (k.attach(id, target) == .SUCCESS)
+        k.registrations.putAssumeCapacity(id, .{ .fd = target, .owns_file = false });
+}
+
+/// Asks the kernel to report on the descriptor `target` as the node `id`.
+fn attach(k: *const Kqueue, id: Tree.NodeId, target: posix.fd_t) posix.E {
+    const change: posix.Kevent = .{
+        .ident = @intCast(target),
+        .filter = std.c.EVFILT.VNODE,
+        // EV_CLEAR: report the flags accumulated since the last read
+        // and then reset them, so a quiet file does not keep waking us.
+        .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+        .fflags = interest,
+        .data = 0,
+        // A C/OS boundary: the kernel hands this back with the event.
+        .udata = id.raw(),
+    };
+    return posix.errno(std.c.kevent(k.kq, (&change)[0..1], 1, undefined, 0, null));
+}
+
+/// Tells the kernel about newly created nodes, but for the directories it was
+/// told of as they were opened.
 ///
 /// One the system refuses is reported as `lookout.Kind.unwatched` and
 /// dropped, and the rest are registered. Refusing the path the caller named
@@ -397,20 +428,8 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
         defer if (role == .file and !installed) {
             _ = std.c.close(target);
         };
-        const change: posix.Kevent = .{
-            .ident = @intCast(target),
-            .filter = std.c.EVFILT.VNODE,
-            // EV_CLEAR: report the flags accumulated since the last read
-            // and then reset them, so a quiet file does not keep waking us.
-            .flags = std.c.EV.ADD | std.c.EV.CLEAR,
-            .fflags = interest,
-            .data = 0,
-            // A C/OS boundary: the kernel hands this back with the event.
-            .udata = id.raw(),
-        };
-        const rc = std.c.kevent(k.kq, (&change)[0..1], 1, undefined, 0, null);
-        if (rc < 0) {
-            const refused = posix.errno(rc);
+        const refused = k.attach(id, target);
+        if (refused != .SUCCESS) {
             if (refused == .NOENT or refused == .BADF) continue;
             if (std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch)))
                 return if (refused == .NOMEM) error.WatchLimitReached else error.Unexpected;
@@ -421,6 +440,9 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
         }
         k.registrations.putAssumeCapacity(id, .{ .fd = target, .owns_file = role == .file });
         installed = true;
+        // Refused as it was opened, and listed since: what was made in
+        // between is found by listing it again.
+        if (role == .directory) try k.tree.postpone(io, id, batch);
     }
 }
 
@@ -651,5 +673,41 @@ test "a file there is no descriptor for is said once, with why, and watched when
     try tmp.dir.writeFile(io, .{ .sub_path = "three", .data = "x" });
     batch.reset(gpa);
     try k.wait(io, &batch, &wakeup, timing.within(0));
+    try expect.equal(@as(usize, 4), k.registrationCount());
+}
+
+test "what is made in a new directory after it is listed is reported, and a directory among it watched" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var k = try Kqueue.init(gpa, io, .{});
+    defer k.deinit(io);
+    var wakeup: reactor.Wake = try .init(io);
+    defer wakeup.deinit(io);
+    var batch = Batch.init(.{});
+    defer batch.deinit(gpa);
+    try k.add(io, .fromRaw(0), root, .{ .recursive = true }, &batch);
+    try tmp.dir.createDirPath(io, "sub");
+    var added: std.ArrayList(Tree.NodeId) = .empty;
+    defer added.deinit(gpa);
+    try k.tree.rescanDirectory(io, k.tree.nodes.keys()[0], &batch, &added);
+    try expect.equal(@as(usize, 1), added.items.len);
+    try tmp.dir.createDirPath(io, "sub/late");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/file", .data = "x" });
+    try k.register(io, added.items, &batch);
+
+    // Two waits: the first can be for the root alone.
+    for (0..2) |_| try k.wait(io, &batch, &wakeup, timing.within(0));
+    var found: usize = 0;
+    for (batch.events.items) |event| {
+        const name = std.Io.Dir.path.basename(event.path);
+        if (event.kind == .created and (std.mem.eql(u8, name, "late") or std.mem.eql(u8, name, "file"))) found += 1;
+    }
+    try expect.equal(@as(usize, 2), found);
+    // The root, `sub`, `late` and the file.
     try expect.equal(@as(usize, 4), k.registrationCount());
 }
