@@ -233,7 +233,7 @@ differences that affect event handling.
 
 | Backend | Snapshot comparison |
 | --- | --- |
-| Polling | Entries whose mtime or ctime is not strictly older than their snapshot in a conservative two-second tick are checked by content until they age; hashes cover files up to 1 MiB. A larger or unreadable racy entry cannot be compared: it is reported once more as it leaves the racy window, up to about 4 s after it was written, and not on any scan before. Under `settle` its path stays held until then, so a write to it is one event, delivered only once it leaves the window. |
+| Polling | Entries whose mtime or ctime is not strictly older than their snapshot in a conservative two-second tick are checked by content until they age; hashes cover files up to 1 MiB. A larger or unreadable racy entry cannot be compared: it is reported once more as it leaves the racy window, up to about 4 s after it was written, and not on any scan before. Under `settle` its path stays held until then, so a write to it is one event, delivered only once it leaves the window. One stamped with a time to come, by a server whose clock is ahead or by whoever wrote it, never leaves it, and is reported after ten seconds. |
 
 A `Baseline` compares its listings the same way, so a rewrite that keeps a
 file's size within one tick of the file system's clock is a modification.

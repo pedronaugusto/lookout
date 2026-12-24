@@ -270,9 +270,9 @@ const Held = struct {
     /// How large the file was when it was last looked at, or `null` for
     /// a path `settle` does not measure this way. See `promote`.
     size: ?u64,
-    /// The backend said at its last look that it cannot yet tell whether
-    /// the path stopped changing (`keep`): not due until a change to it is
-    /// pushed, or `pin_limit` has passed with no `keep`.
+    /// The backend said since the last change that it cannot yet tell
+    /// whether the path stopped changing (`keep`): not due until another is
+    /// pushed, or `pin_limit` has passed since it first said so.
     pinned: bool = false,
 
     /// When it is reported, if nothing more happens to it.
@@ -1044,14 +1044,15 @@ pub const test_access = if (builtin.is_test) struct {
     pub threadlocal var held_looked_at: usize = 0;
 } else struct {};
 
-/// How long a pin outlives the last `keep`: past the poll backend's racy
-/// window (two two-second ticks), so a backend that stops looking at a
-/// path (a refilter, a removed node) never holds it for good.
+/// How long a pin lasts from the first `keep` after a change: past the poll
+/// backend's racy window (two two-second ticks), so that neither a backend
+/// that stops looking at a path (a refilter, a removed node) nor one that can
+/// never say (a file stamped with a time to come) holds it for good.
 const pin_limit: Span = aegis.units.Duration(.second, u32).fromRaw(10).convert(.nanosecond, i96, .exact);
 
 /// Keeps a held path held until a change to it is pushed: not due however
-/// long it is quiet, its window starting again from now. Nothing is
-/// recorded and `revision` does not move. For a backend that cannot yet
+/// long it is quiet, for at most `pin_limit` from the first time this is
+/// asked after a change. Nothing is recorded and `revision` does not move. For a backend that cannot yet
 /// say whether a path it reported has stopped changing (the poll backend's
 /// racy entry past the hash cap, `Snapshot.Meta.uncertain`), which pushes a
 /// change once it can say: that change merges into the same event. A
@@ -1067,6 +1068,7 @@ pub fn keep(b: *Batch, io: Io, id: WatchId, subject: []const u8) void {
     else
         .{ .id = id, .path = subject };
     const entry = b.held.getPtr(key) orelse return;
+    if (entry.pinned) return;
     entry.last = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
     entry.pinned = true;
     b.dueBy(entry.last.saturatingAdd(pin_limit));
@@ -1897,16 +1899,22 @@ test "a path kept by its backend is not due until a change to it, or until its p
     try b.promote(gpa, io);
     try expect.equal(@as(usize, 1), b.events.items.len);
 
-    // A pin no `keep` renews lapses: the path is reported, not held for good.
-    b.reset(gpa);
-    try b.push(gpa, io, .fromRaw(0), subject, .modified, .file);
-    b.keep(io, .fromRaw(0), subject);
-    clock.advance(.fromMilliseconds(9_000));
-    try b.promote(gpa, io);
-    try expect.equal(@as(usize, 0), b.events.items.len);
-    clock.advance(.fromMilliseconds(1_100));
-    try b.promote(gpa, io);
-    try expect.equal(@as(usize, 1), b.events.items.len);
+    // A pin lapses, whether or not the backend goes on asking for it: the
+    // path is reported, not held for good.
+    for ([_]bool{ false, true }) |asking| {
+        b.reset(gpa);
+        try b.push(gpa, io, .fromRaw(0), subject, .modified, .file);
+        b.keep(io, .fromRaw(0), subject);
+        for (0..9) |_| {
+            clock.advance(.fromMilliseconds(1_000));
+            if (asking) b.keep(io, .fromRaw(0), subject);
+            try b.promote(gpa, io);
+            try expect.equal(@as(usize, 0), b.events.items.len);
+        }
+        clock.advance(.fromMilliseconds(1_100));
+        try b.promote(gpa, io);
+        try expect.equal(@as(usize, 1), b.events.items.len);
+    }
     // A path not held is left alone.
     b.keep(io, .fromRaw(0), "/tmp/lookout-never-held");
     try expect.equal(@as(usize, 0), b.held.count());

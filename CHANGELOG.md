@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Watcher.sync` returns when the watch loses changes, or stops, while it waits. Its file could be among what was lost, and the call then waited out its timeout, or for ever without one. `Watcher.since` answers null for a clock from before.
 - `Watcher.since` answers null once a watch taken with `AddOptions.pending` has stopped, where its path turned out to be reached through a symbolic link. It went on answering that nothing had changed.
 - With `follow_symlinks` and `settle`, a write to a file over 1 MiB below a followed link is one event on a watch that is polled. It was reported when the window closed and again some four seconds later.
+- With `settle`, a file over 1 MiB on a polled watch whose modification time lies ahead of the clock is reported ten seconds after it was written. It was held until the clock reached that time.
 
 ## [0.9.1] - 2026-12-23
 
