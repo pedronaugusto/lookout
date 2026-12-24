@@ -1,14 +1,13 @@
 //! Walking a tree that somebody else made.
 //!
-//! Three places need the same walk: the Apple backend seeding what it
-//! knows is there, and the Linux backend both registering a tree at
-//! `add` and adopting one that has just appeared. Each wrote out the
-//! same loop, and each had to get the same two things right -- a
-//! frontier rather than recursion, because the depth of a tree an
-//! unrelated process created is not this library's to bound, and a
-//! directory that vanishes or is not ours to read being skipped rather
-//! than failing the walk. A caller that has to know what the walk could not
-//! look into asks for its holes: `treeWithHoles`.
+//! Several places need the same walk: the Apple and the Linux backend taking
+//! in a tree at `add` and one that has just appeared, the links to follow,
+//! and what a path waited for already holds as it comes. Each has to get the
+//! same two things right -- a frontier rather than recursion, because the
+//! depth of a tree an unrelated process created is not this library's to
+//! bound, and a directory that vanishes or is not ours to read being skipped
+//! rather than failing the walk. A caller that has to know what the walk could
+//! not look into asks for its holes: `treeWithHoles`.
 //!
 //! The backends that compare directory listings do not use this. They
 //! already hold a listing of every directory and descend through it, so
@@ -45,7 +44,9 @@ pub const Entry = struct {
     dir: []const u8,
     /// The entry's name inside it.
     name: []const u8,
-    /// What the entry is, as the listing reports it.
+    /// What the entry is: as the listing says, or, on a file system whose
+    /// listings do not, as a look at it did. `.unknown` where that is not
+    /// ours to take.
     kind: Io.File.Kind,
     /// The entry's absolute path. Owned by the walk and valid only for
     /// the duration of the call; copy anything kept.
@@ -69,7 +70,7 @@ pub const Step = enum {
 /// `visit`, a `fn (Context, Entry) E!Step`, is called once per entry and
 /// says whether to go in; the walk returns its errors, `E`, as they are,
 /// beside its own. The root itself is not visited: the caller already has
-/// it, and what it wants done with it differs at all three call sites.
+/// it, and what it wants done with it differs from one to the next.
 ///
 /// A directory that cannot be opened is skipped rather than failing the
 /// walk: it has gone again, or it is not ours to read, and either way
@@ -105,8 +106,9 @@ pub fn treeWithMeta(
 /// What ends a `treeWithHoles`, its visitor's failures among it.
 pub const Ended = error{ OutOfMemory, Canceled };
 
-/// What the system refuses to have a directory listed with.
-pub const Refused = Io.Dir.OpenError || Io.Dir.Iterator.Error;
+/// What the system refuses to have a directory listed with, or an entry of
+/// it looked at where the listing does not say what it is.
+pub const Refused = Io.Dir.OpenError || Io.Dir.Iterator.Error || Io.Dir.StatFileError;
 
 /// `tree`, for a caller that answers for everything below `root`: a
 /// directory that is there and cannot be listed, for whatever reason, is a
@@ -337,14 +339,26 @@ pub const Walker = struct {
                     error.FileNotFound, error.AccessDenied, error.PermissionDenied => null,
                     else => |e| return e,
                 };
+                const kind = if (listed.kind != .unknown)
+                    listed.kind
+                else if (meta) |read|
+                    read.kind
+                else if (dir.statFile(io, listed.name, .{ .follow_symlinks = false })) |stat|
+                    stat.kind
+                else |err| switch (err) {
+                    // Gone since the listing.
+                    error.FileNotFound => continue,
+                    error.AccessDenied, error.PermissionDenied => .unknown,
+                    else => |e| return e,
+                };
                 const step_into = try visit(context, .{
                     .dir = current,
                     .name = listed.name,
-                    .kind = listed.kind,
+                    .kind = kind,
                     .path = child,
                     .meta = meta,
                 });
-                if (step_into == .into and listed.kind == .directory and !w.unlisted.contains(child)) {
+                if (step_into == .into and kind == .directory and !w.unlisted.contains(child)) {
                     kept = true;
                     try w.enqueue(gpa, child);
                 }
@@ -807,4 +821,48 @@ test "a directory put off is ahead of the walk until it is listed, by the name i
     while (try walker.step(*Count, false, Count.visit, gpa, io, &count)) {}
     try expect.equal(@as(usize, 2), count.seen);
     try testing.expect(!walker.ahead(inside));
+}
+
+pub const test_access = if (builtin.is_test) struct {
+    /// An `Io` whose directory listings do not say what an entry is, as
+    /// those of a file system made without entry types: `L.init(base, .{})`,
+    /// then `io()`.
+    pub const Untyped = struct {
+        /// A layer's state has to have a size.
+        unused: u8 = 0,
+
+        pub const L = shakedown.Layer(@This(), .{ .dirRead = readUntyped });
+
+        fn readUntyped(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+            const n = try reader.read(L.of(userdata).base, entries);
+            for (entries[0..n]) |*entry| entry.kind = .unknown;
+            return n;
+        }
+    };
+} else struct {};
+
+test "a listing that does not say what an entry is has it looked at" {
+    const gpa = testing.allocator;
+    var untyped: test_access.Untyped.L = .init(testing.io, .{});
+    const io = untyped.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/file", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+
+    const Kinds = struct {
+        sub: ?Io.File.Kind = null,
+        file: ?Io.File.Kind = null,
+
+        fn visit(k: *@This(), entry: Entry) !Step {
+            if (std.mem.eql(u8, entry.name, "sub")) k.sub = entry.kind else k.file = entry.kind;
+            return .into;
+        }
+    };
+    var kinds: Kinds = .{};
+    try tree(*Kinds, Kinds.visit, gpa, io, root, &kinds);
+    try expect.equal(@as(?Io.File.Kind, .directory), kinds.sub);
+    try expect.equal(@as(?Io.File.Kind, .file), kinds.file);
 }

@@ -13,6 +13,7 @@ const identity = @import("../identity.zig");
 const gen = shakedown.gen;
 const Target = lookout.Target;
 const Inotify = @import("Inotify.zig");
+const walk = @import("../walk.zig");
 const read_buffer_len = 8192;
 
 test "the kernel's queue overflow record is an overflow against every watch" {
@@ -798,6 +799,26 @@ test "a queue overflow that cannot list one watch's root ends that watch, and th
     try tmp.dir.createDir(io, "kept/sub/inside", .default_dir);
     var created = [_]Wanted{.{ .id = other, .kind = .created, .path = inside }};
     try expectOnly(&watcher, &created, &.{});
+}
+
+test "a subdirectory whose listing does not say what it is is watched" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var untyped: walk.test_access.Untyped.L = .init(testing.io, .{});
+    const io = untyped.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .recursive = true });
+
+    try tmp.dir.createDirPath(testing.io, "sub/made");
+    var wanted = [_]Wanted{.{ .id = id, .path = try below(root, "sub/made"), .kind = .created }};
+    defer gpa.free(wanted[0].path);
+    try expectOnly(&watcher, &wanted, &.{});
 }
 
 test "a queue overflow that cannot list a directory below a root leaves a hole there and no other" {
