@@ -284,3 +284,35 @@ test "a next read refused with a code lookout has no name for ends the watch, an
     try expect.equal(@as(u32, 3), events[0].refusal.?.system.? >> 30);
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
+
+test "a watch whose reads keep ending does not hold up the one added after it" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "busy");
+    try tmp.dir.createDirPath(io, "quiet");
+    var ids: [2]lookout.WatchId = undefined;
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    for ([_][]const u8{ "busy", "quiet" }, &ids) |name, *id| {
+        const root = try tmp.dir.realPathFileAlloc(io, name, gpa);
+        defer gpa.free(root);
+        id.* = try watcher.add(io, root, .{});
+    }
+    try wait.drain(&watcher, io);
+    const w = &watcher.impl.windows;
+    w.turn = 0;
+    // Both have a read that ended, and the first another by each poll.
+    try w.overflowForTest(io, ids[1]);
+    var quiet = false;
+    for (0..2) |_| {
+        try w.overflowForTest(io, ids[0]);
+        for (try watcher.poll(io, ms(0))) |event| {
+            if (event.id == ids[1]) quiet = true;
+        }
+    }
+    try testing.expect(quiet);
+}

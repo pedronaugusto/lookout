@@ -59,6 +59,10 @@ gpa: Allocator,
 /// Signaled by every watch's read when it ends; a poll waits on it.
 changes: reactor.Wake,
 watches: std.array_hash_map.Auto(WatchId, *Watch),
+/// The place in `watches` after the one whose read was last taken, where the
+/// next look begins: a watch whose reads end as fast as they are posted would
+/// otherwise keep the ones behind it from ever being taken.
+turn: usize = 0,
 /// Watches whose handle is closed but whose buffer the kernel may not
 /// have finished with. An intrusive list so retiring a watch cannot fail
 /// for want of an allocation while overlapped I/O still references it.
@@ -591,12 +595,17 @@ fn take(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Tim
     while (true) {
         w.retireEnded();
         // A completion already taken is ready whether or not one ended since.
-        for (w.watches.values()) |watch| {
+        const count = w.watches.count();
+        for (0..count) |step| {
+            const at = (w.turn + step) % count;
+            const watch = w.watches.values()[at];
             // `retry` finishes that one.
             if (watch.unarmed) continue;
             if (watch.completion == null and watch.request.ended()) watch.completion = .of(watch.request.take());
             if (watch.completion != null) {
                 try w.complete(io, watch, batch);
+                // A watch that ended gave its place to another.
+                w.turn = if (w.watches.count() == count) at + 1 else at;
                 return .taken;
             }
         }
