@@ -518,6 +518,7 @@ fn flushRenames(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
 
 fn collect(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout, protection: Io.CancelProtection) contract.PollError!void {
     const before = batch.revision;
+    var patience: timing.Patience = .{};
 
     while (true) {
         // A timeout already run out still takes one look at the reads.
@@ -543,6 +544,7 @@ fn collect(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
         // deadline could make never.
         try w.resolveRemovals(io, batch);
         if (batch.revision != before) return;
+        if (try patience.over(io, wakeup, until, protection)) return;
     }
 }
 

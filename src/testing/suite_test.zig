@@ -960,6 +960,59 @@ test "a named pipe nobody writes to holds up neither add nor poll" {
     }
 }
 
+/// Writes to one file without pause until told to stop.
+const Busy = struct {
+    dir: std.Io.Dir,
+    name: []const u8,
+    stop: std.atomic.Value(bool) = .init(false),
+    refused: ?anyerror = null,
+
+    fn run(w: *Busy) void {
+        w.write() catch |err| {
+            w.refused = err;
+        };
+    }
+
+    fn write(w: *Busy) !void {
+        const io = std.testing.io;
+        const file = try w.dir.createFile(io, w.name, .{});
+        defer file.close(io);
+        while (!w.stop.load(.acquire)) try file.writePositionalAll(io, "xxxxxxxx", 0);
+    }
+};
+
+test "poll ends at its timeout and at a wake while only what the filter leaves out changes" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.write("busy.log", "x");
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .filter = .{ .ignore = &.{"*.log"} } });
+        try f.settle();
+        var writer: Busy = .{ .dir = f.tmp.dir, .name = "busy.log" };
+        {
+            const thread = try std.Thread.spawn(.{}, Busy.run, .{&writer});
+            defer thread.join();
+            defer writer.stop.store(true, .release);
+
+            // Each returns, or the test does not end: how soon is not asked, on a
+            // machine that may be busy.
+            for (0..3) |_| {
+                for (try f.watcher.poll(f.io, ms(50))) |event| try std.testing.expect(!std.mem.endsWith(u8, event.path, ".log"));
+            }
+            const Waker = struct {
+                fn run(watcher: *Watcher) void {
+                    std.testing.io.sleep(.fromMilliseconds(50), .awake) catch {};
+                    watcher.wake();
+                }
+            };
+            const waker = try std.Thread.spawn(.{}, Waker.run, .{&f.watcher});
+            defer waker.join();
+            _ = try f.watcher.poll(f.io, .none);
+        }
+        if (writer.refused) |err| return err;
+    }
+}
+
 test "another name of a watched file taken away leaves the file watched" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for (backends) |backend| {

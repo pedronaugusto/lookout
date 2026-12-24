@@ -1146,6 +1146,8 @@ pub fn wait(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout:
 
 fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout) contract.PollError!void {
     const before = batch.revision;
+    var patience: timing.Patience = .{};
+    var delivered = false;
 
     while (true) {
         try f.drain(io, batch);
@@ -1176,6 +1178,8 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
             try f.resolveHeld(io, batch);
             if (woken or batch.revision != before) return;
         }
+        if (delivered and try patience.over(io, wakeup, until, .unblocked)) return;
+        delivered = false;
         // With nothing to report, a seeding walk takes a slice, and the
         // look for a delivery after it does not wait while there is more
         // to walk: a change made meanwhile is reported a slice later at
@@ -1183,7 +1187,7 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
         const walking = try f.seedSlice(io, batch);
         if (batch.revision != before) return;
         switch (try f.arrival(io, wakeup, if (walking) timing.within(0) else until)) {
-            .delivery => {},
+            .delivery => delivered = true,
             .woken => return,
             .quiet => if (!walking or timing.expired(io, until)) return,
         }

@@ -587,6 +587,7 @@ pub fn wait(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
 
 fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout) contract.PollError!void {
     const before = batch.revision;
+    var patience: timing.Patience = .{};
 
     while (true) {
         // A half still held is of a wait that was canceled.
@@ -601,7 +602,10 @@ fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
         if (!woken and !try n.read(io, batch)) continue;
         // A half alone is something to report: the entry moved out of the
         // watch, and a wait with no deadline would keep that to itself.
-        if (!woken and batch.revision == before and n.pending_renames.count() == 0) continue;
+        if (!woken and batch.revision == before and n.pending_renames.count() == 0) {
+            if (try patience.over(io, wakeup, until, .unblocked)) return;
+            continue;
+        }
         _ = try n.awaitPartners(io, batch, wakeup);
         return;
     }

@@ -73,6 +73,38 @@ pub fn ready(io: Io, set: []const reactor.Waitable, timeout: Io.Timeout) Error!?
     };
 }
 
+/// What ends a wait whose descriptor never runs dry. A backend that read
+/// something and found nothing in it to report looks again at once, and where
+/// a program writes to a file the filter leaves out without pause there is
+/// always more: the descriptor comes before the wake in the set, and is ready
+/// however late it is. So a backend asks this after each such look.
+pub const Patience = struct {
+    /// Looks made since the timeout ran out.
+    late: u8 = 0,
+
+    /// How many are made: what was queued when a `poll` that does not wait was
+    /// called is mostly read by it, and one that waited is over in microseconds.
+    const most_late = 16;
+
+    /// Whether the wait is over: `timeout` has run out, or `wakeup` is set,
+    /// which this consumes as a wait does. A cancellation lands here as
+    /// `protection`, the caller's, says.
+    pub fn over(p: *Patience, io: Io, wakeup: *reactor.Wake, timeout: Io.Timeout, protection: Io.CancelProtection) Error!bool {
+        if (expired(io, timeout)) {
+            if (p.late == most_late) return true;
+            p.late += 1;
+        }
+        const own = io.swapCancelProtection(protection);
+        defer _ = io.swapCancelProtection(own);
+        _ = reactor.waitAny(io, &.{.{ .wake = wakeup }}, within(0)) catch |err| return switch (err) {
+            error.Timeout => false,
+            error.Canceled => error.Canceled,
+            error.Unsupported, error.Unexpected => error.Unexpected,
+        };
+        return true;
+    }
+};
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
@@ -112,4 +144,20 @@ test "the sooner of two timeouts, and a timeout that never ends gives way" {
     try expect.equal(short, soonest(io, long, short));
     try expect.equal(short, soonest(io, .none, short));
     try expect.equal(long, soonest(io, long, .none));
+}
+
+test "a wait that finds nothing to report ends at its wake, and soon after its timeout" {
+    const io = testing.io;
+    var wakeup: reactor.Wake = try .init(io);
+    defer wakeup.deinit(io);
+    var patience: Patience = .{};
+    for (0..100) |_| try testing.expect(!try patience.over(io, &wakeup, .none, .unblocked));
+    wakeup.signal();
+    try testing.expect(try patience.over(io, &wakeup, .none, .unblocked));
+    try testing.expect(!try patience.over(io, &wakeup, .none, .unblocked));
+
+    const spent = within(0).toDeadline(io);
+    var looks: usize = 0;
+    while (!try patience.over(io, &wakeup, spent, .unblocked)) looks += 1;
+    try expect.equal(@as(usize, Patience.most_late), looks);
 }

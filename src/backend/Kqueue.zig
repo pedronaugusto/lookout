@@ -224,10 +224,13 @@ pub fn wait(k: *Kqueue, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: I
     const before = batch.revision;
     if (k.retry_registration) try k.retryRegistrations(io, batch);
     const until = timeout.toDeadline(io);
+    var patience: timing.Patience = .{};
 
     while (true) {
+        const read = k.delivery_len != 0;
         try k.drain(io, batch);
         if (batch.revision != before) return;
+        if (read and try patience.over(io, wakeup, until, .unblocked)) return;
         const member = try timing.ready(io, &.{ .{ .readable = k.kq }, .{ .wake = wakeup } }, until) orelse return;
         if (member == 1) return;
 

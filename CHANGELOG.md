@@ -42,6 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On macOS, FreeBSD and the other BSDs, a named pipe that nobody has open for writing no longer holds up `add` and `poll`, itself watched or found through a link that is followed. The call waited for a writer, and neither `wake` nor a cancel ended it.
 - On Linux, two directories that exchange names (`mv --exchange`) are both watched afterwards. One of them was not, with everything below it, and nothing said so.
 - On Linux, a watched file or directory that is removed, or replaced by another, while a process has it open is `removed` at once. A file was `attributes` only, a directory was nothing, and `removed` came when the last process let go of it. A watched file whose other hard link is renamed stays watched. It was `renamed`, and the watch ended.
+- On every backend but polling, `poll` ends at its timeout, at `wake` and at a cancel while a program writes without pause to files the filter leaves out. It went on reading for as long as they came, and a path held by `settle` or `debounce` was not handed out either.
 
 ## [0.9.1] - 2026-12-23
 
