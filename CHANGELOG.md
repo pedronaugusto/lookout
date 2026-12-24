@@ -35,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `Baseline` seeded with a directory past `max_dir_entries` says `overflow` in the first diff that finds the directory within it. The diff named files as `created` that were there all along, and said nothing. On `kqueue` and on a polled watch such a directory is likewise an `overflow` once more when it is within the limit again.
 - On `kqueue`, a file that `only` leaves out and that appears after the watch was added is not reported when it is written to, and takes no descriptor.
 - On a polled watch, a directory moved away while a file or a symbolic link takes its name is let go of. What changed in it was reported under the name it had left.
+- On `kqueue`, a directory that holds more than `max_dir_entries` when it is first watched, at `add` or as it appears below a recursive watch, is a `Kind.overflow` of the watch. It was said only once an entry came or went there, and until then a write to an entry past the limit was not reported and nothing said so.
 
 ## [0.9.1] - 2026-12-23
 

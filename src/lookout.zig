@@ -882,6 +882,8 @@ pub const Watcher = struct {
                 else => |e| return e,
             }
         };
+        // What the registration queued is of the ancestor: nobody's news.
+        w.batch.discardFuture(w.gpa, anchor_id);
         w.dropAnchor(io, p);
         p.anchor_id = anchor_id;
         p.anchor = present;

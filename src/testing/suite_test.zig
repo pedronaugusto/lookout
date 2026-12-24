@@ -1474,6 +1474,61 @@ test "a directory past the entry limit reports overflow against the watch root" 
     }
 }
 
+test "a directory past the entry limit when it is watched says so, or says every write in it" {
+    // `kqueue` hears of a write only from a file it holds, and holds none
+    // past the limit. Nothing has the directory listed again for it.
+    for (backends) |backend| {
+        for ([_]bool{ false, true }) |later| {
+            var f = try Fixture.initOptions(.{
+                .backend = backend,
+                .poll_interval = .fromMilliseconds(20),
+                .max_dir_entries = 2,
+            });
+            defer f.deinit();
+            const make = struct {
+                fn full(on: *Fixture) !void {
+                    try on.tmp.dir.createDirPath(std.testing.io, "full");
+                    for (0..6) |i| {
+                        var name: [16]u8 = undefined;
+                        try on.write(try std.mem.print(&name, "full/f{d}", .{i}), "one");
+                    }
+                }
+            }.full;
+            // There at `add`, or made below a watch that recurses.
+            if (!later) try make(&f);
+            _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true });
+            if (later) try make(&f);
+            var ledger: Ledger = .{};
+            defer ledger.deinit();
+            try ledger.drain(&f);
+            for (0..6) |i| {
+                var name: [16]u8 = undefined;
+                try f.overwrite(try std.mem.print(&name, "full/f{d}", .{i}), "one and two");
+            }
+            var told = false;
+            var pace: wait.Pace = try .start(&f.watcher);
+            defer pace.end();
+            while (true) {
+                told = true;
+                for (0..6) |i| {
+                    var name: [16]u8 = undefined;
+                    var reported = false;
+                    const subject = try f.path(try std.mem.print(&name, "full/f{d}", .{i}));
+                    defer std.testing.allocator.free(subject);
+                    for (ledger.seen.items) |key| {
+                        if (key.kind == .overflow) reported = true;
+                        if (key.kind == .modified and std.mem.eql(u8, key.path, subject)) reported = true;
+                    }
+                    if (!reported) told = false;
+                }
+                if (!try pace.until(told)) break;
+                try ledger.note(try pace.poll(f.io, ms(200)));
+            }
+            try wait.seen(&f.watcher, told);
+        }
+    }
+}
+
 test "an overflow is returned before the debounce window closes" {
     var f = try Fixture.initOptions(.{
         .backend = .poll,

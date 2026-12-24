@@ -236,7 +236,7 @@ pub fn addWatch(
             _ = try t.createFile(io, id, null, node_path, try Snapshot.capture(io, .cwd(), abs_path, stat, taken, t.check_contents, false), added);
             return;
         }
-        _ = try t.createDirectory(io, id, null, node_path, added);
+        _ = try t.createDirectory(io, id, null, node_path, added, batch);
     }
     if (!recursive) return;
 
@@ -288,7 +288,7 @@ fn descend(t: *Tree, io: Io, parent_id: NodeId, added: *std.ArrayList(NodeId), b
             t.gpa.free(child_path);
             continue;
         }
-        _ = t.createDirectory(io, watch, parent_id, child_path, added) catch |err| switch (err) {
+        _ = t.createDirectory(io, watch, parent_id, child_path, added, batch) catch |err| switch (err) {
             // A subdirectory that vanished between the listing and the
             // open is not an error; the parent's next scan reports it.
             // One that is not ours to read is neither, and it is not
@@ -306,7 +306,11 @@ fn descend(t: *Tree, io: Io, parent_id: NodeId, added: *std.ArrayList(NodeId), b
     }
 }
 
-fn createDirectory(t: *Tree, io: Io, watch: WatchId, parent: ?NodeId, path: []u8, added: *std.ArrayList(NodeId)) AddError!NodeId {
+/// Registers the directory at `path` and takes its listing. One past the
+/// budget is said to be: an entry the listing did not come to has no node,
+/// and nothing that happens in it alone would have the directory listed
+/// again.
+fn createDirectory(t: *Tree, io: Io, watch: WatchId, parent: ?NodeId, path: []u8, added: *std.ArrayList(NodeId), batch: *Batch) AddError!NodeId {
     const opened = try Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
     const names = identity.read(io, path);
     const id: NodeId = .fromRaw(t.next_node);
@@ -354,6 +358,8 @@ fn createDirectory(t: *Tree, io: Io, watch: WatchId, parent: ?NodeId, path: []u8
         added.shrinkRetainingCapacity(start);
     }
     if (t.track_entries) try t.trackEntries(io, id, added);
+    if (node.snapshot.truncated)
+        try batch.deferChange(t.gpa, io, watch, t.watchRoot(watch), .overflow, null, t.watchRootTarget(watch));
     return id;
 }
 
@@ -934,7 +940,7 @@ fn adopt(
         const registered: ?NodeId = registering: {
             const owned = try t.gpa.dupe(u8, current);
             errdefer t.gpa.free(owned);
-            break :registering t.createDirectory(io, watch, above, owned, added) catch |err| switch (err) {
+            break :registering t.createDirectory(io, watch, above, owned, added, batch) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Canceled => return error.Canceled,
                 // Created and gone again, or not ours to open: reported
