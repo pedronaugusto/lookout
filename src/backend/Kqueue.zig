@@ -439,7 +439,10 @@ fn register(k: *Kqueue, io: Io, ids: []const Tree.NodeId, batch: *Batch) contrac
                     // of the directory finds it changed.
                     if (std.mem.eql(u8, node.path, k.tree.watchRoot(node.watch)))
                         return translateOpen(err);
-                    try batch.trouble(k.gpa, io, node.watch, node.path, .of(err), .file);
+                    // Gone since it was listed is no loss: its going is an
+                    // event of the directory.
+                    if (err != error.FileNotFound and err != error.NotDir)
+                        try batch.trouble(k.gpa, io, node.watch, node.path, .of(err), .file);
                     k.tree.removeSubtree(io, node.watch, node.path);
                     continue;
                 };
@@ -732,4 +735,39 @@ test "what is made in a new directory after it is listed is reported, and a dire
     try expect.equal(@as(usize, 2), found);
     // The root, `sub`, `late` and the file.
     try expect.equal(@as(usize, 4), k.registrationCount());
+}
+
+test "a file gone again before it is registered is no hole in the watch" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var k = try Kqueue.init(gpa, io, .{});
+    defer k.deinit(io);
+    var wakeup: reactor.Wake = try .init(io);
+    defer wakeup.deinit(io);
+    var batch = Batch.init(.{});
+    defer batch.deinit(gpa);
+    try k.add(io, .fromRaw(0), root, .{}, &batch);
+    try tmp.dir.writeFile(io, .{ .sub_path = "save.tmp", .data = "x" });
+    var added: std.ArrayList(Tree.NodeId) = .empty;
+    defer added.deinit(gpa);
+    try k.tree.rescanDirectory(io, k.tree.nodes.keys()[0], &batch, &added);
+    try expect.equal(@as(usize, 1), added.items.len);
+    try tmp.dir.rename("save.tmp", tmp.dir, "save", io);
+    try k.register(io, added.items, &batch);
+    try expect.equal(@as(usize, 1), k.registrationCount());
+    try batch.flush(gpa, io);
+    for (batch.events.items) |event| try testing.expect(event.kind != .unwatched);
+    // The directory says the rest.
+    batch.reset(gpa);
+    try k.wait(io, &batch, &wakeup, timing.within(0));
+    var saved = false;
+    for (batch.events.items) |event| {
+        if (event.kind == .created and std.mem.endsWith(u8, event.path, "save")) saved = true;
+    }
+    try testing.expect(saved);
 }
