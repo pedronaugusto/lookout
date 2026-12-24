@@ -19,6 +19,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `Filter.ignore_files`, whether to report a change to a file takes one match against the ignore files, where the system says that it is a file. It took four on `inotify`, three in a listing and two on FSEvents. What is reported is the same.
 - With `settle` or `debounce`, a `poll` that wakes before anything held back is due looks at none of it. It went over all of it twice each time.
 - With `follow_symlinks`, a change costs the same however many links the tree holds that are not followed. Each change was compared with every one of them, and so was each link when the watch was added, as in a `node_modules` made of links.
+- A changed ignore file, or a `Watcher.refilter`, that leaves out many of the changes collected and not yet returned takes time in proportion to them. It moved all that followed for each one left out, so a `.gitignore` that names a folder with tens of thousands of changes in it held `poll` for seconds.
 
 ### Fixed
 

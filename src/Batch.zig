@@ -647,16 +647,17 @@ fn ends(kind: Kind, path: []const u8, subject: []const u8) bool {
 /// returned to the caller.
 pub fn discardFuture(b: *Batch, gpa: Allocator, id: WatchId) void {
     _ = b.dropped.swapRemove(id);
-    var t: usize = 0;
-    while (t < b.deferred.items.len) {
-        if (b.deferred.items[t].id != id) {
-            t += 1;
+    var kept: usize = 0;
+    for (b.deferred.items) |change| {
+        if (change.id == id) {
+            gpa.free(change.path);
+            if (change.from) |from| gpa.free(from);
             continue;
         }
-        const removed = b.deferred.orderedRemove(t);
-        gpa.free(removed.path);
-        if (removed.from) |from| gpa.free(from);
+        b.deferred.items[kept] = change;
+        kept += 1;
     }
+    b.deferred.shrinkRetainingCapacity(kept);
     var h: usize = 0;
     while (h < b.held.count()) {
         if (b.held.values()[h].id != id) {
@@ -704,108 +705,103 @@ pub fn refilter(
     try b.deferred.ensureUnusedCapacity(gpa, std.mem.countScalar(Verdict, verdicts.items, .removed));
 
     var next: usize = 0;
-    var t: usize = 0;
-    while (t < b.deferred.items.len) {
-        const pending = b.deferred.items[t];
-        if (pending.id != id) {
-            t += 1;
-            continue;
+    var kept: usize = 0;
+    for (b.deferred.items) |pending| {
+        var change = pending;
+        if (pending.id == id) {
+            defer next += 1;
+            switch (verdicts.items[next]) {
+                .keep => {},
+                .drop => {
+                    gpa.free(pending.path);
+                    if (pending.from) |from| gpa.free(from);
+                    continue;
+                },
+                .created => {
+                    gpa.free(pending.from.?);
+                    change.from = null;
+                    change.kind = .created;
+                },
+                .removed => {
+                    gpa.free(pending.path);
+                    change.path = pending.from.?;
+                    change.from = null;
+                    change.kind = .removed;
+                },
+            }
         }
-        const verdict = verdicts.items[next];
-        next += 1;
-        switch (verdict) {
+        b.deferred.items[kept] = change;
+        kept += 1;
+    }
+    b.deferred.shrinkRetainingCapacity(kept);
+    var held: usize = 0;
+    for (b.held.keys()) |key| held += @intFromBool(key.id == id);
+    // From the last, so that a swap brings in only a path already decided;
+    // the verdicts are in key order.
+    var verdict_at = next + held;
+    var h = b.held.count();
+    while (h > 0) {
+        h -= 1;
+        const key = b.held.keys()[h];
+        if (key.id != id) continue;
+        const entry = b.held.values()[h];
+        verdict_at -= 1;
+        switch (verdicts.items[verdict_at]) {
             .keep => {},
             .drop => {
-                const removed = b.deferred.orderedRemove(t);
-                gpa.free(removed.path);
-                if (removed.from) |from| gpa.free(from);
-                continue;
-            },
-            .created => {
-                gpa.free(pending.from.?);
-                b.deferred.items[t].from = null;
-                b.deferred.items[t].kind = .created;
+                b.held.swapRemoveAt(h);
+                gpa.free(key.path);
+                if (entry.from) |from| gpa.free(from);
             },
             .removed => {
-                gpa.free(pending.path);
-                b.deferred.items[t].path = pending.from.?;
-                b.deferred.items[t].from = null;
-                b.deferred.items[t].kind = .removed;
+                b.held.swapRemoveAt(h);
+                gpa.free(key.path);
+                b.deferGone(id, entry.from.?, entry.target);
+            },
+            .created => {
+                gpa.free(entry.from.?);
+                b.held.values()[h].from = null;
+                b.held.values()[h].kind = .created;
             },
         }
-        t += 1;
     }
-    var h: usize = 0;
-    while (h < b.held.count()) {
-        const key = b.held.keys()[h];
-        const entry = b.held.values()[h];
-        if (key.id != id) {
-            h += 1;
-            continue;
-        }
-        const verdict = verdicts.items[next];
-        next += 1;
-        if (verdict == .drop) {
-            // Removed in place, not swapped: the verdicts are in key order.
-            b.held.orderedRemoveAt(h);
-            gpa.free(key.path);
-            if (entry.from) |from| gpa.free(from);
-            continue;
-        }
-        if (verdict == .removed) {
-            b.held.orderedRemoveAt(h);
-            gpa.free(key.path);
-            b.deferGone(id, entry.from.?, entry.target);
-            continue;
-        }
-        if (verdict == .created) {
-            gpa.free(entry.from.?);
-            b.held.values()[h].from = null;
-            b.held.values()[h].kind = .created;
-        }
-        h += 1;
-    }
-    if (!handed_out) b.refilterEvents(gpa, id, verdicts.items[next..]);
+    assert(verdict_at == next, "verdict_at == next");
+    if (!handed_out) b.refilterEvents(gpa, id, verdicts.items[next + held ..]);
 }
 
 /// Applies `verdicts`, one for each of the events of `id` in their order, to
 /// the events no caller holds yet: the last part of `refilter`.
 fn refilterEvents(b: *Batch, gpa: Allocator, id: WatchId, verdicts: []const Verdict) void {
     var next: usize = 0;
-    var removed = false;
-    var i: usize = 0;
-    while (i < b.events.items.len) {
-        const event = &b.events.items[i];
-        if (event.id != id) {
-            i += 1;
-            continue;
+    var kept: usize = 0;
+    for (b.events.items, b.marks.items) |collected, mark| {
+        var event = collected;
+        if (event.id == id) {
+            defer next += 1;
+            switch (verdicts[next]) {
+                .keep => {},
+                .drop => {
+                    gpa.free(collected.path);
+                    if (collected.from) |from| gpa.free(from);
+                    continue;
+                },
+                .removed => {
+                    gpa.free(collected.path);
+                    b.deferGone(id, collected.from.?, collected.target);
+                    continue;
+                },
+                .created => {
+                    gpa.free(collected.from.?);
+                    event.from = null;
+                    event.kind = .created;
+                },
+            }
         }
-        const verdict = verdicts[next];
-        next += 1;
-        if (verdict == .drop) {
-            const gone = b.events.orderedRemove(i);
-            _ = b.marks.orderedRemove(i);
-            gpa.free(gone.path);
-            if (gone.from) |from| gpa.free(from);
-            removed = true;
-            continue;
-        }
-        if (verdict == .removed) {
-            const gone = b.events.orderedRemove(i);
-            _ = b.marks.orderedRemove(i);
-            gpa.free(gone.path);
-            b.deferGone(id, gone.from.?, gone.target);
-            removed = true;
-            continue;
-        }
-        if (verdict == .created) {
-            gpa.free(event.from.?);
-            event.from = null;
-            event.kind = .created;
-        }
-        i += 1;
+        b.events.items[kept] = event;
+        b.marks.items[kept] = mark;
+        kept += 1;
     }
-    if (removed) b.rebuildIndex();
+    b.keepEvents(kept);
 }
 
 /// Queues the removal of `source`, which a refiltered rename came from.
@@ -832,43 +828,42 @@ fn judge(filter: anytype, root: []const u8, subject: []const u8, kind: Kind, fro
 }
 
 fn discardEvents(b: *Batch, gpa: Allocator, id: WatchId) void {
-    var removed = false;
-    var i: usize = 0;
-    while (i < b.events.items.len) {
-        if (b.events.items[i].id != id) {
-            i += 1;
-            continue;
+    const Of = struct {
+        id: WatchId,
+
+        pub fn discards(of: @This(), event: Event) bool {
+            return event.id == of.id;
         }
-        const event = b.events.orderedRemove(i);
-        _ = b.marks.orderedRemove(i);
-        gpa.free(event.path);
-        if (event.from) |from| gpa.free(from);
-        removed = true;
-    }
-    if (removed) {
-        // The index is a position per path, so removing from the middle
-        // of the list means rebuilding it. The capacity is still there.
-        b.rebuildIndex();
-    }
+    };
+    b.discardWhere(gpa, Of{ .id = id });
 }
 
 /// Takes out of the window every event `context.discards` names, before
-/// it is handed out: the history's own files (`ChangeLog.sync`).
+/// it is handed out: a watch's, and the history's own files
+/// (`ChangeLog.sync`).
 pub fn discardWhere(b: *Batch, gpa: Allocator, context: anytype) void {
-    var removed = false;
-    var i: usize = 0;
-    while (i < b.events.items.len) {
-        if (!context.discards(b.events.items[i])) {
-            i += 1;
+    var kept: usize = 0;
+    for (b.events.items, b.marks.items) |event, mark| {
+        if (context.discards(event)) {
+            gpa.free(event.path);
+            if (event.from) |from| gpa.free(from);
             continue;
         }
-        const event = b.events.orderedRemove(i);
-        _ = b.marks.orderedRemove(i);
-        gpa.free(event.path);
-        if (event.from) |from| gpa.free(from);
-        removed = true;
+        b.events.items[kept] = event;
+        b.marks.items[kept] = mark;
+        kept += 1;
     }
-    if (removed) b.rebuildIndex();
+    b.keepEvents(kept);
+}
+
+/// Shortens the window to its first `kept` events, to which the caller moved
+/// those it keeps. The index is a position per path, so it is made anew where
+/// any went; the capacity is still there.
+fn keepEvents(b: *Batch, kept: usize) void {
+    if (kept == b.events.items.len) return;
+    b.events.shrinkRetainingCapacity(kept);
+    b.marks.shrinkRetainingCapacity(kept);
+    b.rebuildIndex();
 }
 
 fn rebuildIndex(b: *Batch) void {
@@ -1522,6 +1517,75 @@ test "a rename a refilter keeps only the source of is its removal" {
         clock.advance(.fromMilliseconds(100));
         try b.promote(gpa, io);
         try expectEvents("removed /w/a\n", &b);
+    }
+}
+
+test "a refilter that drops some of many changes keeps the rest, each with its own verdict" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const other: WatchId = .fromRaw(1);
+    const Query = struct {
+        pub fn excludes(_: @This(), _: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return std.mem.endsWith(u8, subject, ".tmp");
+        }
+        pub fn prunes(q: @This(), root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return q.excludes(root, subject);
+        }
+    };
+    const Where = enum { ready, held, deferred };
+    for ([_]Where{ .ready, .held, .deferred }) |where| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        var b = Batch.init(if (where == .held) .{ .debounce = .fromMilliseconds(50) } else .{});
+        defer b.deinit(gpa);
+        const rounds = 50;
+        for (0..rounds) |i| {
+            var buffers: [6][24]u8 = undefined;
+            const kept = try std.mem.print(&buffers[0], "/w/{d}", .{i});
+            const dropped = try std.mem.print(&buffers[1], "/w/{d}.tmp", .{i});
+            const in = try std.mem.print(&buffers[2], "/w/in{d}", .{i});
+            const in_from = try std.mem.print(&buffers[3], "/w/in{d}.tmp", .{i});
+            const out = try std.mem.print(&buffers[4], "/w/out{d}.tmp", .{i});
+            const out_from = try std.mem.print(&buffers[5], "/w/out{d}", .{i});
+            const Made = struct { WatchId, []const u8, Kind, ?[]const u8 };
+            for ([_]Made{
+                .{ id, dropped, .removed, null },
+                .{ id, kept, .removed, null },
+                .{ other, dropped, .removed, null },
+                .{ id, in, .renamed, in_from },
+                .{ id, out, .renamed, out_from },
+            }) |made| {
+                if (where == .deferred)
+                    try b.deferChange(gpa, io, made[0], made[1], made[2], made[3], .file)
+                else
+                    try b.pushDetail(gpa, io, made[0], made[1], made[2], made[3], .file);
+            }
+        }
+        try b.refilter(gpa, id, "/w", Query{}, false);
+        try b.flush(gpa, io);
+        clock.advance(.fromMilliseconds(100));
+        try b.promote(gpa, io);
+        try expect.equal(@as(usize, 4 * rounds), b.events.items.len);
+        for (0..rounds) |i| {
+            var buffer: [24]u8 = undefined;
+            const Left = struct { WatchId, Kind };
+            for ([_]Left{ .{ id, .removed }, .{ other, .removed }, .{ id, .created }, .{ id, .removed } }, 0..) |left, n| {
+                const name = switch (n) {
+                    0 => try std.mem.print(&buffer, "/w/{d}", .{i}),
+                    1 => try std.mem.print(&buffer, "/w/{d}.tmp", .{i}),
+                    2 => try std.mem.print(&buffer, "/w/in{d}", .{i}),
+                    else => try std.mem.print(&buffer, "/w/out{d}", .{i}),
+                };
+                const event = b.events.items[b.index.get(.{ .id = left[0], .path = name }).?];
+                try expect.equal(left[1], event.kind);
+                try testing.expect(event.from == null);
+                try testing.expectEqualStrings(name, event.path);
+            }
+        }
+        // And a watch let go of takes its own, wherever they stand.
+        b.discard(gpa, id);
+        try expect.equal(@as(usize, rounds), b.events.items.len);
+        for (b.events.items) |event| try expect.equal(other, event.id);
     }
 }
 
