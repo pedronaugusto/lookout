@@ -20,6 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `settle` or `debounce`, a `poll` that wakes before anything held back is due looks at none of it. It went over all of it twice each time.
 - With `follow_symlinks`, a change costs the same however many links the tree holds that are not followed. Each change was compared with every one of them, and so was each link when the watch was added, as in a `node_modules` made of links.
 
+### Fixed
+
+- `Watcher.since` after a `Watcher.sync` names a change that `settle` or `debounce` still holds back. `sync` returned while the change was held, and the answer left it out: a program took the file for unchanged. The path is named again once `poll` hands it out.
+
 ## [0.9.1] - 2026-12-23
 
 ### Changed

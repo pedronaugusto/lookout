@@ -105,6 +105,45 @@ test "since answers what changed after a clock, and sync makes it reach a write 
     }
 }
 
+test "since names a change that settle still holds back when sync returns" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for (shared.backends) |backend| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "held.txt", .data = "before" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher = try Watcher.init(gpa, io, .{
+            .backend = backend,
+            .history = 1000,
+            .latency = .fromMilliseconds(5),
+            .poll_interval = .fromMilliseconds(20),
+            // Far past what the test takes: the change is held to its end.
+            .settle = .fromSeconds(600),
+        });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{});
+        try shared.drain(&watcher, io);
+        const start = watcher.clock(io).?;
+
+        var poller: Poller = .{ .watcher = &watcher };
+        const thread = try std.Thread.spawn(.{}, Poller.run, .{&poller});
+        defer poller.stop(thread);
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "held.txt", .data = "after, and longer" });
+        try watcher.sync(io, root, .none);
+        // Null, which says look at everything, would be an answer too.
+        const changes = try watcher.since(io, arena, id, start) orelse continue;
+        try testing.expect(holds(changes, try Io.Dir.path.join(arena, &.{ root, "held.txt" })));
+    }
+}
+
 test "a sync no poll answers times out and leaves no file behind" {
     const testing = std.testing;
     const io = testing.io;

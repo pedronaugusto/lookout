@@ -25,6 +25,7 @@ const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const Batch = @import("Batch.zig");
 const types = @import("types.zig");
 const Event = types.Event;
 const Target = types.Target;
@@ -207,7 +208,12 @@ pub fn discards(h: *const ChangeLog, event: Event) bool {
 /// kept (the batch takes them out next: `discards`). Never fails: what
 /// cannot be kept is forgotten, which makes the watch answer null for any
 /// earlier clock.
-pub fn record(h: *ChangeLog, io: Io, events: []const Event) void {
+///
+/// A path `batch` still holds back (`settle`, `debounce`) has changed as
+/// well, and has not been handed out: where one of `sync`'s files is among
+/// `events`, each of those is kept too, before the wait ends, so that the
+/// answer `sync` promises names it. It is kept again when it is handed out.
+pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch) void {
     var guard = h.state.acquireUncancelable(io);
     defer guard.deinit(io);
     const state = guard.value();
@@ -224,7 +230,8 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event) void {
         }
     }
     if (signal) h.seen.broadcast(io);
-    if (!changed) return;
+    const held = if (signal) batch.held.count() else 0;
+    if (!changed and held == 0) return;
     state.tick += 1;
     const tick = state.tick;
     for (events) |event| {
@@ -251,6 +258,12 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event) void {
             w.forget(h.gpa, state, tick);
             w.holed = true;
         }
+    }
+    for (batch.held.keys()[0..held], batch.held.values()[0..held]) |key, entry| {
+        const w = state.watches.getPtr(key.id) orelse continue;
+        if (w.holed) continue;
+        h.keep(state, w, key.path, entry.target, tick);
+        if (entry.from) |from| h.keep(state, w, from, entry.target, tick);
     }
     if (state.count > h.limit) {
         for (state.watches.values()) |*w| w.forget(h.gpa, state, tick);
@@ -307,8 +320,10 @@ pub const SyncError = error{
 /// handed it out, and then its removal: by then `poll` has handed out every
 /// change the watch reported before it, on the backends whose kernel
 /// reports in order, and, on a polling registration, a whole scan begun
-/// after the file was seen. Called from any thread but the one that polls,
-/// which must be polling meanwhile. The file is never handed out.
+/// after the file was seen. A change `poll` still holds back is in the
+/// history by then all the same: see `record`. Called from any thread but
+/// the one that polls, which must be polling meanwhile. The file is never
+/// handed out.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
     if (!std.Io.Dir.path.isAbsolute(dir)) return error.RelativePath;
     const deadline = timeout.toDeadline(io);
@@ -381,6 +396,8 @@ test "a watch answers for what it saw whole, and null for the rest" {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var none: Batch = .init(.{});
+    defer none.deinit(gpa);
     const a: WatchId = .fromRaw(1);
     const b: WatchId = .fromRaw(2);
     try h.added(io, a, "/w");
@@ -388,9 +405,9 @@ test "a watch answers for what it saw whole, and null for the rest" {
     h.record(io, &.{
         .{ .id = a, .path = "/w/one", .kind = .created, .target = .file },
         .{ .id = a, .path = "/w/new", .from = "/w/old", .kind = .renamed, .target = .file },
-    });
+    }, &none);
     const first = h.clock(io);
-    h.record(io, &.{.{ .id = a, .path = "/w/one", .kind = .modified, .target = .file }});
+    h.record(io, &.{.{ .id = a, .path = "/w/one", .kind = .modified, .target = .file }}, &none);
     try h.added(io, b, "/v");
 
     const all = (try h.changes(io, arena, a, start)).?;
@@ -407,7 +424,7 @@ test "a watch answers for what it saw whole, and null for the rest" {
     try testing.expect(try h.changes(io, arena, a, .{ .epoch = h.epoch, .tick = 99 }) == null);
 
     // An overflow forgets what came before it, but not what follows.
-    h.record(io, &.{.{ .id = a, .path = "/w", .kind = .overflow, .target = .directory }});
+    h.record(io, &.{.{ .id = a, .path = "/w", .kind = .overflow, .target = .directory }}, &none);
     const lost = h.clock(io);
     try testing.expect(try h.changes(io, arena, a, first) == null);
     try expect.equal(0, (try h.changes(io, arena, a, lost)).?.paths.len);
@@ -419,7 +436,7 @@ test "a watch answers for what it saw whole, and null for the rest" {
         .{ .id = b, .path = "/v/3", .kind = .created, .target = .file },
         .{ .id = a, .path = "/w/4", .kind = .created, .target = .file },
         .{ .id = a, .path = "/w/5", .kind = .created, .target = .file },
-    });
+    }, &none);
     try testing.expect(try h.changes(io, arena, a, lost) == null);
     try expect.equal(0, (try h.changes(io, arena, b, h.clock(io))).?.paths.len);
 
@@ -428,10 +445,10 @@ test "a watch answers for what it saw whole, and null for the rest" {
     h.refiltered(io, a);
     try testing.expect(try h.changes(io, arena, a, now) == null);
     const refiltered_at = h.clock(io);
-    h.record(io, &.{.{ .id = a, .path = "/w/6", .kind = .created, .target = .file }});
+    h.record(io, &.{.{ .id = a, .path = "/w/6", .kind = .created, .target = .file }}, &none);
     try expect.equal(1, (try h.changes(io, arena, a, refiltered_at)).?.paths.len);
-    h.record(io, &.{.{ .id = a, .path = "/w/sub", .kind = .unwatched, .target = .directory }});
-    h.record(io, &.{.{ .id = b, .path = "/v", .kind = .removed, .target = .directory }});
+    h.record(io, &.{.{ .id = a, .path = "/w/sub", .kind = .unwatched, .target = .directory }}, &none);
+    h.record(io, &.{.{ .id = b, .path = "/v", .kind = .removed, .target = .directory }}, &none);
     try testing.expect(try h.changes(io, arena, a, h.clock(io)) == null);
     try testing.expect(try h.changes(io, arena, b, h.clock(io)) == null);
 

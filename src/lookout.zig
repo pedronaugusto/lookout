@@ -1438,7 +1438,7 @@ pub const Watcher = struct {
         for (w.table.values()) |*held| held.incomplete = false;
         w.handed_out = true;
         const handed = if (w.history) |h| handed: {
-            h.record(io, events);
+            h.record(io, events, &w.batch);
             w.batch.discardWhere(w.gpa, h);
             break :handed w.batch.events.items;
         } else events;
@@ -1752,8 +1752,8 @@ pub const Watcher = struct {
     /// moved) or has a hole (`Kind.unwatched`). Any thread may ask.
     ///
     /// It answers for what `poll` has handed out. A change the kernel has
-    /// not delivered yet, or `poll` is still coalescing, is not in it:
-    /// `sync` first, for an answer that reaches the question.
+    /// not delivered yet, or `poll` still holds or is coalescing, is not in
+    /// it: `sync` first, for an answer that reaches the question.
     pub fn since(w: *const Watcher, io: Io, arena: Allocator, id: WatchId, from: Clock) Allocator.Error!?Changes {
         const h = w.history orelse return null;
         return h.changes(io, arena, id, from);
@@ -1771,7 +1771,10 @@ pub const Watcher = struct {
     /// and then its removal. By then everything the watch reported before
     /// the file was written has been handed out: on a kernel backend,
     /// which delivers in order, and on a polling registration, by a scan
-    /// begun after the file was seen. It vouches for the watch `dir` is in.
+    /// begun after the file was seen. A change `Options.settle` or
+    /// `Options.debounce` still holds back is not waited for: `since` names
+    /// its path all the same, now and again once `poll` hands it out. It
+    /// vouches for the watch `dir` is in.
     ///
     /// Called from any thread but the polling one, which must be polling
     /// meanwhile; `error.SyncTimeout` when nothing was handed out by
