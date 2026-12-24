@@ -66,6 +66,13 @@ retiring: ?*Watch,
 /// How many entries each watched directory holds, against
 /// `@import("../options.zig").Options.max_dir_entries`.
 budget: Budget,
+/// The name policy of the directory a filter was last asked in. Forgotten
+/// when a read's records begin, and when the renames a wait still holds are
+/// told, for the wait since the last read may have been long. A record about
+/// a directory needs no forgetting here: a read's records were all written
+/// before it ended, so what one of them did to a directory was done before
+/// the directory is asked. Nor does a record say it is about a directory.
+names: identity.Last = .{},
 /// `@import("../options.zig").Options.buffer_bytes`, clamped and rounded to what
 /// `ReadDirectoryChangesW` will take. See `bounds`.
 buffer_len: usize,
@@ -498,6 +505,7 @@ pub fn wait(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
 /// An old name the watch does not want was held only so that its new
 /// name could be told apart from a rename in, and is not reported.
 fn flushRenames(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
+    w.names.forget();
     for (w.watches.values()) |watch| {
         const old = watch.pending_rename orelse continue;
         if (try w.wants(io, watch, old)) {
@@ -1151,6 +1159,51 @@ test "a failed Windows rename flush keeps its held path" {
 
 test "a failed Windows rename pair transfer keeps its held path" {
     try expectHeldTransferFailure(.pair);
+}
+
+test "a rename held past its read asks anew how its directory compares names" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // Only the state used by this platform-independent transfer is live.
+    var backend: Windows = undefined;
+    backend.gpa = gpa;
+    backend.names = .{};
+    backend.watches = .empty;
+    defer backend.watches.deinit(gpa);
+    var watch: Watch = .{
+        .id = .fromRaw(0),
+        .root = root,
+        .root_inode = 0,
+        .handle = windows.INVALID_HANDLE_VALUE,
+        .request = .{ .event = windows.INVALID_HANDLE_VALUE, .owns_event = false },
+        .only = null,
+        .root_target = .directory,
+        .recursive = false,
+        .filter = try .compile(gpa, .{ .ignore = &.{"*.tmp"} }),
+        .buffer = &.{},
+        .pending_rename = null,
+        .held_removal = null,
+        .accepted_len = 0,
+        .retiring_next = null,
+    };
+    defer watch.filter.deinit();
+    defer if (watch.pending_rename) |held| gpa.free(held);
+    try backend.watches.put(gpa, watch.id, &watch);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    watch.pending_rename = try std.Io.Dir.path.join(gpa, &.{ root, "old" });
+    // The read the old name came in asked of its directory.
+    _ = backend.names.policy(io, root, null);
+    const before = identity.test_access.reads;
+    try backend.flushRenames(io, &batch);
+    try expect.equal(@as(usize, 1), identity.test_access.reads - before);
+    try expect.equal(@as(usize, 1), batch.events.items.len);
+    try expect.equal(lookout.Kind.removed, batch.events.items[0].kind);
 }
 
 fn expectHeldTransferFailure(comptime transfer: enum { removal, flush, pair }) !void {
