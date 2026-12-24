@@ -922,6 +922,16 @@ pub fn deferChange(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []co
     b.revision += 1;
 }
 
+/// Takes back what was queued past the first `kept` deferred changes: an add
+/// that failed has nothing to report.
+pub fn takeBack(b: *Batch, gpa: Allocator, kept: usize) void {
+    for (b.deferred.items[kept..]) |change| {
+        gpa.free(change.path);
+        if (change.from) |from| gpa.free(from);
+    }
+    b.deferred.shrinkRetainingCapacity(kept);
+}
+
 /// Transfers deferred changes after poll has reset the previous delivery.
 /// What was transferred leaves the queue in one move, at the end or where a
 /// push fails, so a long queue costs its length.

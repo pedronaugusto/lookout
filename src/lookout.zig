@@ -674,6 +674,10 @@ pub const Watcher = struct {
         const filesystem = fs_type.read(w.gpa, io, physical);
         const names = identity.read(io, physical);
         const use_poll = w.options.backend == .auto and (filesystem == .network or filesystem == .fuse) and w.backend() != .poll;
+        // What a refused registration found on its way is no watch's to
+        // report: the id is given to the next, or tried again.
+        const queued = w.batch.deferred.items.len;
+        errdefer w.batch.takeBack(w.gpa, queued);
         added: {
             if (use_poll) {
                 try w.polling.add(io, id, physical, options, &w.batch);
@@ -2414,6 +2418,35 @@ test "a pending path refused for the moment goes on being waited for, said once"
         try expect.equal(@as(usize, 0), watcher.pending.items.len);
         try testing.expect(!watcher.owes());
     }
+}
+
+test "an add that fails leaves nothing for the next one to report" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const wait = @import("testing/timeout.zig");
+    const shakedown = @import("shakedown");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // A level at a time, so `shut` is found to be a hole before the way
+    // down `deep` is refused.
+    try tmp.dir.createDirPath(io, "first/shut");
+    try tmp.dir.createDirPath(io, "first/open/deep");
+    try tmp.dir.createDirPath(io, "second");
+    const first = try tmp.dir.realPathFileAlloc(io, "first", gpa);
+    defer gpa.free(first);
+    const second = try tmp.dir.realPathFileAlloc(io, "second", gpa);
+    defer gpa.free(second);
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{
+        .{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "shut" } } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 },
+        .{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .suffix = "deep" } } }, .fault = .{ .fail = error.ProcessFdQuotaExceeded }, .times = 0 },
+    } });
+    defer fio.deinit();
+    var watcher = try Watcher.init(gpa, io, .{ .backend = .poll, .poll_interval = .fromMilliseconds(1) });
+    defer watcher.deinit(io);
+    try expect.failure(error.ProcessFdQuotaExceeded, watcher.add(fio.io(), first, .{ .recursive = true }));
+    _ = try watcher.add(io, second, .{});
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, wait.ms(0))).len);
 }
 
 test "what a pending path holds as it appears is reported, or said to be missed" {

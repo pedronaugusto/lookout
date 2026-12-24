@@ -679,7 +679,6 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
     // the stream, its names, and counts no other watch needs.
     f.streams.putAssumeCapacity(id, stream);
     errdefer f.remove(io, id);
-    errdefer batch.discard(f.gpa, id);
     // The root itself, before anything below it: FSEvents names the
     // watched path as readily as it names an entry, and a path the
     // backend has never heard of is a path it reports as created. This
