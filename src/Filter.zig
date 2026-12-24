@@ -119,6 +119,12 @@ allow: ?*const Allow = null,
 /// by `lookout.Watcher.unreadIgnoreFiles`. A read that runs out of memory
 /// is the failure of the `poll`, `add` or `refilter` that asked.
 ///
+/// A line for directories alone (`build/`) says nothing of a path that is
+/// gone, which can no longer be looked at to see what it was. So the removal
+/// of a directory such a line left out is reported by `inotify`, `kqueue`,
+/// `windows` and `poll`, and not by `fsevents`, which reports the removal of
+/// the paths it knew alone.
+///
 /// `lookout.Baseline` reads no ignore files: a filter with them is
 /// `error.UnsupportedBaselineFilter` there, as one with `allow` is.
 ignore_files: ?IgnoreFiles = null,
