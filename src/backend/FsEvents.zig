@@ -139,6 +139,12 @@ const Awake = aegis.units.Instant(.awake, .nanosecond, i96);
 /// A watch's seeding walk, while it is under way.
 const Seeding = struct {
     walker: walk.Walker,
+    /// When the watch's filter was replaced, for the walk that follows it.
+    /// Null for the walk behind a new stream. Until then the filter of the
+    /// day decided what was told, so what was made since the stream started
+    /// may have had its record told, dropped or not read yet: see
+    /// `Ahead.perhaps`.
+    refiltered: ?stamp.Stamp = null,
     /// The first directory the walk found on another device, owned. See
     /// `seedSlice`.
     mount: ?[]u8 = null,
@@ -169,6 +175,9 @@ const Known = struct {
     /// record that says another may have taken the name, and null when it
     /// is not known.
     inode: ?Io.File.INode = null,
+    /// See `Ahead.perhaps`: the path's next record, if nothing has changed
+    /// there by then, is of its creation.
+    perhaps: bool = false,
 };
 
 pub const KnownKey = struct {
@@ -663,7 +672,7 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
     // watched path as readily as it names an entry, and a path the
     // backend has never heard of is a path it reports as created. This
     // is the whole of the seeding for a watch on a single file.
-    f.rememberInitial(io, stream, stream.root, null) catch |err| switch (err) {
+    f.rememberInitial(io, stream, null, stream.root, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unexpected,
     };
@@ -992,6 +1001,7 @@ fn withoutStream(bytes: []u8, id: WatchId) usize {
 pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: *Batch) contract.RefilterError!void {
     const stream = f.streams.get(id) orelse return error.UnknownWatch;
     const replacement = try CompiledFilter.compilePolicy(f.gpa, next, stream.filter.policy);
+    const refiltered = realNow();
     var previous = stream.filter;
     stream.filter = replacement;
     errdefer {
@@ -1040,7 +1050,7 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
             var stale = old.value;
             stale.deinit(f.gpa);
         }
-        f.seeding.putAssumeCapacity(id, .{ .walker = fresh });
+        f.seeding.putAssumeCapacity(id, .{ .walker = fresh, .refiltered = refiltered });
     }
     _ = batch;
     previous.deinit();
@@ -1722,8 +1732,8 @@ fn priorOf(f: *FsEvents, record: Record, stream: *const Stream) Allocator.Error!
     // A path the seeding walk has not reached is not known yet whether it
     // was there before the watch or not, and the file says.
     if (!f.aheadOfWalk(record.id, record.path)) return .unknown;
-    return switch (judgeAhead(f.gpa, stream, record.path)) {
-        .created => .unknown,
+    return switch (judgeAhead(f.gpa, stream, f.seeding.getPtr(record.id).?.refiltered, record.path)) {
+        .created, .perhaps => .unknown,
         .existed => {
             try f.remember(record.id, record.path);
             return .known;
@@ -1744,8 +1754,16 @@ fn aheadOfWalk(f: *const FsEvents, id: WatchId, subject: []const u8) bool {
 /// What a path ahead of the seeding walk was, read from its own times
 /// against the moment its stream started, since nothing remembered says.
 const Ahead = enum {
-    /// Made since the stream started: its creation.
+    /// Made since the stream started, and since the filter was last
+    /// replaced: its creation.
     created,
+    /// Made since the stream started and untouched since the filter was
+    /// replaced. The filter before may have let its creation be told or
+    /// dropped it, or the record of it is still to come, and nothing says
+    /// which. The walk remembers it as there, which a removal or a write is
+    /// then told against, and a record that finds it as the walk did is
+    /// taken for its creation.
+    perhaps,
     /// There before, and changed since: a change to a known path.
     existed,
     /// There before and untouched since: the record is history the
@@ -1762,7 +1780,7 @@ const Ahead = enum {
 /// A file born a stamp's slack before its stream started or later reads as
 /// made since, and one whose status changed within that slack as changed:
 /// on a volume with coarse stamps, the doubt goes to reporting it.
-fn judgeAhead(gpa: Allocator, stream: *const Stream, subject: []const u8) Ahead {
+fn judgeAhead(gpa: Allocator, stream: *const Stream, refiltered: ?stamp.Stamp, subject: []const u8) Ahead {
     const name = gpa.dupeSentinel(u8, subject, 0) catch return .unknown;
     defer gpa.free(name);
     var st: std.c.Stat = undefined;
@@ -1773,7 +1791,12 @@ fn judgeAhead(gpa: Allocator, stream: *const Stream, subject: []const u8) Ahead 
         };
     }
     const since = stream.since();
-    if (stampOf(st.birthtime()).compare(since) != .lt) return .created;
+    const born = stampOf(st.birthtime());
+    if (born.compare(since) != .lt) {
+        const from = refiltered orelse return .created;
+        if (born.compare(from) != .lt) return .created;
+        return if (stampOf(st.ctime()).compare(from) != .lt) .existed else .perhaps;
+    }
     if (stampOf(st.ctime()).compare(since) != .lt) return .existed;
     return .untouched;
 }
@@ -2002,8 +2025,12 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
 /// unknown if it was made since (its record says `created`) and known with
 /// nothing to compare if it was there before (its record says what
 /// changed). The root is the watch's own, there when `add` was asked.
-fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const u8, listed: ?Initial) !void {
-    if (stream.resumed) return f.rememberObject(stream.id, subject, listed);
+///
+/// `refiltered` is the walk's, `Seeding.refiltered`. A resumed stream's
+/// records say what the log holds, so nothing is compared with this walk
+/// until the log has been read back.
+fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, refiltered: ?stamp.Stamp, subject: []const u8, listed: ?Initial) !void {
+    if (stream.resumed and (refiltered == null or stream.before != null)) return f.rememberObject(stream.id, subject, listed);
     const meta: Initial = listed orelse if (Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false })) |stat|
         .of(stat)
     else |err| switch (err) {
@@ -2012,12 +2039,14 @@ fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, subject: []const
         else => return err,
     };
     const is_root = path_cmp.eql(subject, stream.root);
-    if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, subject)) {
+    var perhaps = false;
+    if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, refiltered, subject)) {
         .created, .gone => return,
         .existed, .untouched, .unknown => return f.rememberObject(stream.id, subject, meta),
+        .perhaps => perhaps = true,
     };
     const known = try f.rememberNew(stream.id, subject) orelse return;
-    known.* = .{ .initial = meta, .inode = meta.inode };
+    known.* = .{ .initial = meta, .inode = meta.inode, .perhaps = perhaps };
 }
 
 /// Old replay flags on an unchanged seeded path say nothing new. A missing
@@ -2035,13 +2064,19 @@ fn sinceSeeded(f: *FsEvents, io: Io, record: Record) Io.Cancelable!SinceSeeded {
         error.Canceled => return error.Canceled,
         else => return .unanswered,
     };
-    if (std.meta.eql(initial, Initial.of(stat))) return .unchanged;
+    if (std.meta.eql(initial, Initial.of(stat))) {
+        if (!entry.perhaps) return .unchanged;
+        // Its creation, and reported as that of any path not known yet.
+        f.forget(record.id, record.path);
+        return .changed;
+    }
     entry.initial = null;
     return .changed;
 }
 
-/// `changed` too of a path that was not looked at: one the walk that began
-/// the watch did not see, or that has changed since.
+/// `changed` too of a path that was not looked at, one the walk that began
+/// the watch did not see or that has changed since, and of one whose creation
+/// may not have been told (`Ahead.perhaps`).
 const SinceSeeded = enum { unchanged, changed, gone, unanswered };
 
 /// Records that a path does not.
@@ -2222,6 +2257,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
         f: *FsEvents,
         io: Io,
         stream: *const Stream,
+        refiltered: ?stamp.Stamp,
         mount: *?[]u8,
 
         const Self = @This();
@@ -2245,7 +2281,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
                 if (device) |on| if (on != s.stream.volume.device) try s.crosses(entry.path);
             }
             trace.log("fsevents seed remembered {s}", .{entry.path});
-            try s.f.rememberInitial(s.io, s.stream, entry.path, entry.meta);
+            try s.f.rememberInitial(s.io, s.stream, s.refiltered, entry.path, entry.meta);
             return if (s.stream.scope == .tree) .into else .over;
         }
 
@@ -2261,7 +2297,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
     if (walker.done()) return false;
     try f.budget.begin(walker.frontier.items[walker.next]);
     defer f.budget.end();
-    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .mount = &seeding.mount };
+    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .refiltered = seeding.refiltered, .mount = &seeding.mount };
     return walker.step(*const Seeding_, true, Seeding_.visit, f.gpa, io, &seeder);
 }
 
@@ -2638,6 +2674,48 @@ test "what the walk finds changed since its stream started is left to the change
     try f.drain(io, &batch);
     try expect.equal(lookout.Kind.modified, kindAt(&batch, old).?);
     try expect.equal(lookout.Kind.created, kindAt(&batch, new).?);
+}
+
+test "what was made before a refilter is known after it, and created if its record was still to come" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const made = try std.Io.Dir.path.join(gpa, &.{ root, "made" });
+    defer gpa.free(made);
+
+    for ([_]?lookout.Kind{ null, .created, .modified, .removed }) |kind| {
+        var f = try FsEvents.init(gpa, io, .{});
+        defer f.deinit(io);
+        var batch = Batch.init(.{});
+        defer batch.deinit(gpa);
+        const id: WatchId = .fromRaw(0);
+        try f.add(io, id, root, .{ .recursive = true, .filter = .{ .ignore = &.{"other"} } }, &batch);
+        try f.seedWhole(io, &batch);
+        try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "one" });
+        defer tmp.dir.deleteFile(io, "made") catch {};
+        // A time of its own for what follows, on a volume that keeps it.
+        try io.sleep(.fromMilliseconds(5), .awake);
+        try f.refilter(io, id, .none, &batch);
+        try f.seedWhole(io, &batch);
+        // Whichever filter saw it first, it is there.
+        try testing.expect(f.known.get(.{ .id = id, .path = made }).?.initial != null);
+        const what = kind orelse continue;
+        switch (what) {
+            .modified => try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "two and three" }),
+            .removed => try tmp.dir.deleteFile(io, "made"),
+            else => {},
+        }
+        batch.reset(gpa);
+        const flags = flag.item_created | @as(u32, if (what == .removed) flag.item_removed else flag.item_modified);
+        try synthesize(gpa, f.streams.get(id).?, &.{.{ .path = made, .flags = flags }});
+        try f.drain(io, &batch);
+        try expect.equal(what, kindAt(&batch, made).?);
+        try testing.expect(f.known.contains(.{ .id = id, .path = made }) == (what != .removed));
+    }
 }
 
 test "a folder renamed before the walk lists it is listed where it went" {

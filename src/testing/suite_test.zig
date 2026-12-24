@@ -920,6 +920,28 @@ test "refilter reports writes to newly admitted files without recursion" {
     }
 }
 
+test "a file made while a filter left it out is known once another lets it in" {
+    for (backends) |backend| {
+        for ([_]lookout.Kind{ .removed, .modified }) |kind| {
+            var f = try Fixture.init(backend);
+            defer f.deinit();
+            const id = try wait.add(&f.watcher, f.io, f.root, .{
+                .recursive = true,
+                .filter = .{ .ignore = &.{"admitted"} },
+            });
+            try f.settle();
+            try f.write("admitted", "one");
+            try f.settle();
+            try f.watcher.refilter(f.io, id, .none);
+            try f.settle();
+            if (kind == .removed) {
+                try f.tmp.dir.deleteFile(std.testing.io, "admitted");
+            } else try f.overwrite("admitted", "two and three");
+            try f.expectEvent("admitted", kind);
+        }
+    }
+}
+
 /// Makes a named pipe at `abs`, or skips where the system has none.
 fn makePipe(abs: []const u8) !void {
     const name = try std.testing.allocator.dupeSentinel(u8, abs, 0);
