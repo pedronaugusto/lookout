@@ -362,6 +362,41 @@ test "a watched file that is changed and then moved is renamed, though both are 
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
 
+test "a watch let go of leaves the one on the directory now at its name whole" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in/p/d");
+    try tmp.dir.createDirPath(io, "out");
+    const in = try tmp.dir.realPathFileAlloc(io, "in", gpa);
+    defer gpa.free(in);
+    const parent = try below(in, "p");
+    defer gpa.free(parent);
+    const inner = try below(in, "p/d");
+    defer gpa.free(inner);
+    const made = try below(in, "p/made");
+    defer gpa.free(made);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    // The first watch ends at the move, and the second keeps what it was on
+    // for the sake of its own directory.
+    _ = try watcher.add(io, parent, .{});
+    _ = try watcher.add(io, inner, .{});
+    try wait.drain(&watcher, io);
+    try tmp.dir.rename("in/p", tmp.dir, "out/q", io);
+    try tmp.dir.createDir(io, "in/p", .default_dir);
+    // Taken before the move is read, it has the new directory under the name.
+    const whole = try watcher.add(io, in, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    try expectIndexed(&watcher);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/p/made", .data = "x" });
+    var wanted = [_]Wanted{.{ .id = whole, .kind = .created, .path = made }};
+    try expectOnly(&watcher, &wanted, &.{made});
+}
+
 test "a root found below its own old name still ends the watch" {
     // The refilter walks the directory now at the root's name and finds the
     // watched one inside it, before the records of its moves are read.

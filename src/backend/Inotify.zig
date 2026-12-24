@@ -908,9 +908,10 @@ fn narrow(n: *const Inotify, wd: i32) void {
     const ids = n.above.getPtr(wd) orelse return;
     const watch = n.watches.getPtr(ids.items[0]) orelse return;
     const dir = std.Io.Dir.path.dirname(watch.root) orelse return;
-    const found = n.kernelWatch(dir, above_mask) catch return;
-    // Another directory by now, and nobody's.
-    if (found != wd) n.letGo(found);
+    // Asked first, which takes nothing off what is there: another directory by
+    // now can be one a watch is on, and narrowed it would say no more to it.
+    if (!n.leadsTo(dir, wd)) return;
+    _ = n.kernelWatch(dir, above_mask) catch return;
 }
 
 /// Reads the flags, and answers everything that is over before an entry
