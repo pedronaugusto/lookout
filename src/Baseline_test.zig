@@ -289,6 +289,23 @@ test "a directory past the entry limit says the diff is incomplete" {
     try testing.expectEqualStrings(root, changes[0].path);
 }
 
+test "a baseline seeded past the entry limit says that its next diff is incomplete" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    for ([_][]const u8{ "f0", "f1", "f2" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+
+    var base = try Baseline.seed(gpa, io, root, .{ .max_dir_entries = 2 });
+    defer base.deinit();
+    // Within the limit now, and compared with two of three.
+    try tmp.dir.deleteFile(io, "f0");
+    try testing.expect(count(try base.diff(io), .overflow) >= 1);
+    try expect.equal(@as(usize, 0), (try base.diff(io)).len);
+}
+
 test "a baseline whose root is gone says so" {
     const gpa = testing.allocator;
     const io = testing.io;

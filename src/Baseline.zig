@@ -86,7 +86,7 @@ pub const Change = struct {
     path: []const u8,
     /// `created`, `modified`, `attributes` or `removed` for a path, and
     /// `overflow` against the root when a directory was too large to
-    /// compare. Never `renamed`: a comparison of listings cannot tell a
+    /// compare, now or at the last look. Never `renamed`: a comparison of listings cannot tell a
     /// rename from a removal and a creation, which is the same thing
     /// `lookout.pairsRenames` says about the backends that work this
     /// way. Never `closed` either: a listing is not told about a writer
@@ -359,6 +359,10 @@ const Scan = struct {
 
             if (report) {
                 try s.dirs.values()[index].snapshot.compare(gpa, before, &s.scratch);
+                // Compared with a listing that was cut short, a name found
+                // now may be one that was there all along.
+                if (before.truncated or s.dirs.values()[index].snapshot.truncated)
+                    try s.record(gpa, b.root, .overflow, .directory);
                 try s.reportChanges(gpa, io, path, index);
             }
             if (!b.recursive) continue;
@@ -384,9 +388,6 @@ const Scan = struct {
     /// Turns one directory's comparison into changes.
     fn reportChanges(s: *Scan, gpa: Allocator, io: Io, path: []const u8, index: usize) DiffError!void {
         const b = s.baseline;
-        if (s.dirs.values()[index].snapshot.truncated) {
-            try s.record(gpa, b.root, .overflow, .directory);
-        }
         for (s.scratch.items) |change| {
             // A directory's own times move whenever anything inside it
             // moves, and reporting that would put an entry in the diff for

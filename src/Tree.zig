@@ -789,7 +789,9 @@ pub fn rescanDirectory(
     // treating partially created nodes as a baseline it never reported.
     errdefer t.rollback(io, added, start);
 
-    if (next.truncated) {
+    // Once more when the directory is within the budget again: a name found
+    // now may be one the listing cut short did not come to.
+    if (next.truncated or node.snapshot.truncated) {
         try batch.push(t.gpa, io, watch, t.watchRoot(watch), .overflow, t.watchRootTarget(watch));
     }
 
