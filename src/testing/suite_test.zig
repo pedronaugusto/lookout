@@ -1642,7 +1642,9 @@ test "a directory past the entry limit when it is watched says so, or says every
             if (later) try make(&f);
             var ledger: Ledger = .{};
             defer ledger.deinit();
-            try ledger.drain(&f);
+            // A polled directory past the limit says so at every scan, and is
+            // never quiet.
+            if (backend != .poll) try ledger.drain(&f);
             for (0..6) |i| {
                 var name: [16]u8 = undefined;
                 try f.overwrite(try std.mem.print(&name, "full/f{d}", .{i}), "one and two");

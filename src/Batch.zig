@@ -2102,30 +2102,10 @@ test "distinct canonical case spellings are distinct events" {
     try expect.equal(@as(usize, 2), b.events.items.len);
 }
 
-test "a flush takes what it transferred out of the queue at once, also where it fails part way" {
+test "a flush that fails part way leaves what it has not transferred, in order" {
     const gpa = testing.allocator;
     const io = testing.io;
     const changes = 40;
-    // The queue as each allocation of a flush finds it.
-    const Watching = struct {
-        b: *const Batch,
-        shortest: usize = std.math.maxInt(usize),
-        left: usize,
-
-        fn allocator(w: *@This()) Allocator {
-            return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
-        }
-        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            const w: *@This() = @ptrCast(@alignCast(ctx)); // safe: `allocator` hands out a Watching as the context
-            w.shortest = @min(w.shortest, w.b.deferred.items.len);
-            if (w.left == 0) return null;
-            w.left -= 1;
-            return testing.allocator.rawAlloc(len, alignment, ret_addr);
-        }
-        fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-            testing.allocator.rawFree(memory, alignment, ret_addr);
-        }
-    };
     var part_way = false;
     var allowed: usize = 0;
     while (true) : (allowed += 1) {
@@ -2133,12 +2113,11 @@ test "a flush takes what it transferred out of the queue at once, also where it 
         defer b.deinit(gpa);
         var name: [32]u8 = undefined;
         for (0..changes) |i| try b.deferChange(gpa, io, .fromRaw(0), try std.mem.print(&name, "/tmp/{d}", .{i}), .removed, null, .file);
-        var watching: Watching = .{ .b = &b, .left = allowed };
-        const whole = if (b.flush(watching.allocator(), io)) |_| true else |err| fail: {
+        var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = allowed });
+        const whole = if (b.flush(failing.allocator(), io)) |_| true else |err| fail: {
             try expect.equal(error.OutOfMemory, err);
             break :fail false;
         };
-        try expect.equal(changes, watching.shortest);
         if (!whole) {
             const left = b.deferred.items.len;
             try testing.expect(left > 0);

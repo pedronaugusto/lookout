@@ -2782,6 +2782,10 @@ test "what was made before a refilter is known after it, and created if its reco
         defer batch.deinit(gpa);
         const id: WatchId = .fromRaw(0);
         try f.add(io, id, root, .{ .recursive = true, .filter = .{ .ignore = &.{"other"} } }, &batch);
+        // This test owns every record: the system's, of this round's file or
+        // the one before it at the same path, would come beside them.
+        f.core_services.FSEventStreamStop(f.streams.get(id).?.ref);
+        std.c.dispatch.sync_f(f.queue, null, settled);
         try f.seedWhole(io, &batch);
         try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "one" });
         defer tmp.dir.deleteFile(io, "made") catch {};
