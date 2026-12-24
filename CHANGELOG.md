@@ -45,6 +45,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On every backend but polling, `poll` ends at its timeout, at `wake` and at a cancel while a program writes without pause to files the filter leaves out. It went on reading for as long as they came, and a path held by `settle` or `debounce` was not handed out either.
 - On Windows, a watch in which changes never stop no longer keeps the watches added after it from being reported.
 - On Windows, a directory whose path is 260 characters or longer can be watched. `add` answered `FileNotFound`, and a watch added with `.pending` waited for ever once the directory was there.
+- On Windows, a watch goes on when the thread that added it, or that polled last, ends: the system cancels what that thread had asked for, which was reported as the root being `removed`. It is an `overflow`. A root whose volume or share went away is `unwatched`, with the code of the system as `Event.refusal`, and no longer `removed`.
+- On Windows, a watched file is `removed` once. When the directory it was in went too, it was `removed` again, as a directory. That is `unwatched` with the refusal `gone`, and says that the watch is over. An `overflow` of a watch on a file has the target `file`.
 
 ## [0.9.1] - 2026-12-23
 

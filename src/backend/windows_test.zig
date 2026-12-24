@@ -354,3 +354,76 @@ test "a directory whose path is past the length Windows takes by default is watc
         try wait.seen(&watcher, found);
     }
 }
+
+test "a watch on a file tells its removal once, and then that its directory went" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "in");
+    try tmp.dir.writeFile(io, .{ .sub_path = "in/file", .data = "x" });
+    const file = try tmp.dir.realPathFileAlloc(io, "in/file", gpa);
+    defer gpa.free(file);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, file, .{});
+    try wait.drain(&watcher, io);
+
+    for ([_]lookout.Kind{ .removed, .unwatched }) |kind| {
+        if (kind == .removed) try tmp.dir.deleteFile(io, "in/file") else try tmp.dir.deleteDir(io, "in");
+        var said = false;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.past(said)) {
+            for (try pace.poll(io, ms(200))) |event| {
+                try testing.expectEqualStrings(file, event.path);
+                try expect.equal(kind, event.kind);
+                try expect.equal(Target.file, event.target);
+                said = true;
+            }
+        }
+        try wait.seen(&watcher, said);
+    }
+    try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
+test "a watch outlives the thread that added it" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    const Adding = struct {
+        fn run(w: *lookout.Watcher, path: []const u8, failed: *?anyerror) void {
+            _ = w.add(std.testing.io, path, .{}) catch |err| {
+                failed.* = err;
+            };
+        }
+    };
+    var failed: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Adding.run, .{ &watcher, root, &failed });
+    thread.join();
+    if (failed) |err| return err;
+
+    // The read that thread posted ended with it: what it may have held is
+    // lost, and what comes after is not.
+    try wait.drain(&watcher, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "x" });
+    var found = false;
+    var pace: wait.Pace = try .start(&watcher);
+    defer pace.end();
+    while (try pace.until(found)) {
+        for (try pace.poll(io, ms(200))) |event| {
+            try testing.expect(event.kind != .removed and event.kind != .unwatched);
+            if (event.kind == .created) found = true;
+        }
+    }
+    try wait.seen(&watcher, found);
+}

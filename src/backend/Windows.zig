@@ -628,23 +628,33 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
     const completion = watch.completion.?;
     const id = watch.id;
     if (!watch.reported) {
-        if (completion.failure) |_| {
+        // The system cancels what a thread has outstanding when the thread
+        // ends, though the directory and the watch go on.
+        const canceled = completion.failure == .CANCELLED;
+        if (completion.failure) |status| if (!canceled) {
             try w.resolveRemoval(io, watch, batch);
-            try batch.push(w.gpa, io, id, watch.root, .removed, .directory);
+            // The file of a watch on one was an entry of the directory, and
+            // its removal a record of its own.
+            const why: ?lookout.Refusal = if (!directoryGone(io, watch, status))
+                .{ .system = @backingInt(status) }
+            else if (watch.only != null) .gone else null;
+            if (why) |refused|
+                try batch.unwatched(w.gpa, io, id, watch.root, refused, watch.root_target)
+            else
+                try batch.push(w.gpa, io, id, watch.root, .removed, watch.root_target);
             w.discard(id);
             return;
+        };
+        if (!try w.rooted(io, watch, batch)) return;
+        if (canceled or completion.transferred == 0) {
+            try w.resolveRemoval(io, watch, batch);
+            try batch.push(w.gpa, io, id, watch.root, .overflow, watch.root_target);
+            w.lost(io, watch);
         } else {
-            if (!try w.rooted(io, watch, batch)) return;
-            if (completion.transferred == 0) {
-                try w.resolveRemoval(io, watch, batch);
-                try batch.push(w.gpa, io, id, watch.root, .overflow, .directory);
+            w.report(io, watch, completion.transferred, batch) catch |err| {
                 w.lost(io, watch);
-            } else {
-                w.report(io, watch, completion.transferred, batch) catch |err| {
-                    w.lost(io, watch);
-                    return err;
-                };
-            }
+                return err;
+            };
         }
         watch.reported = true;
     }
@@ -656,6 +666,15 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
         watch.cursor = null;
         watch.unarmed = false;
     }
+}
+
+/// Whether a read that ended in `status` ended because the directory it was
+/// posted on was removed, and not because its volume or share went away.
+fn directoryGone(io: Io, watch: *const Watch, status: windows.NTSTATUS) bool {
+    if (status == .DELETE_PENDING or status == .FILE_DELETED) return true;
+    const opened: Io.File = .{ .handle = watch.handle, .flags = .{ .nonblocking = true } };
+    const held = opened.stat(io) catch return false;
+    return held.nlink == 0;
 }
 
 /// Whether something was refused in passing, and is to be asked again:
@@ -779,7 +798,7 @@ fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!b
     w.arm(watch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SystemResources => {
-            if (!watch.unarmed) try batch.push(w.gpa, io, watch.id, watch.root, .overflow, .directory);
+            if (!watch.unarmed) try batch.push(w.gpa, io, watch.id, watch.root, .overflow, watch.root_target);
             watch.unarmed = true;
             return false;
         },
@@ -788,7 +807,7 @@ fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!b
             const root = try w.gpa.dupe(u8, watch.root);
             defer w.gpa.free(root);
             const id = watch.id;
-            try batch.unwatched(w.gpa, io, id, root, why, .directory);
+            try batch.unwatched(w.gpa, io, id, root, why, watch.root_target);
             w.discard(id);
             return false;
         },
@@ -796,7 +815,7 @@ fn rearm(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!b
     return true;
 }
 
-/// Drops a watch whose directory is gone. The read that failed is the
+/// Drops a watch that is over. The read that failed is the
 /// one that was outstanding, so nothing of the kernel's is left pointing
 /// at the buffer and it can be freed here rather than retired.
 fn discard(w: *Windows, id: WatchId) void {
@@ -838,7 +857,7 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
         // is what lookout says when it has lost something and cannot
         // say what. The caller already handles it.
         const record = (it.next() catch {
-            try batch.push(w.gpa, io, watch.id, watch.root, .overflow, .directory);
+            try batch.push(w.gpa, io, watch.id, watch.root, .overflow, watch.root_target);
             w.lost(io, watch);
             return;
         }) orelse return;
