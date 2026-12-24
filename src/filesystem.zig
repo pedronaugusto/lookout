@@ -180,7 +180,11 @@ const mount = switch (builtin.target.os.tag) {
 fn linuxType(number: usize) Kind {
     return switch (number) {
         0x65735546 => .fuse,
+        // NFS, the SMB clients, Coda, the AFS clients, NCP and 9p.
         0x6969, 0x517B, 0xff534d42, 0xfe534d42, 0x73757245, 0x5346414f, 0x6B414653, 0x564c, 0x01021997 => .network,
+        // Ceph, Lustre, GPFS, OCFS2, GFS2 and OrangeFS, which other machines
+        // write to, and the folders a VirtualBox or VMware host shares.
+        0x00c36400, 0x0bd00bd0, 0x47504653, 0x7461636f, 0x01161970, 0x20030528, 0x786f4256, 0xbacbacbc => .network,
         else => .local,
     };
 }
@@ -283,4 +287,9 @@ test "procfs is local while the legacy network filesystem types require polling"
     try expect.equal(Kind.local, linuxType(0x9fa0));
     try expect.equal(Kind.network, linuxType(0x564c));
     try expect.equal(Kind.network, linuxType(0x6B414653));
+}
+
+test "a filesystem another machine writes to is polled, whichever protocol it speaks" {
+    for ([_]usize{ 0x00c36400, 0x0bd00bd0, 0x47504653, 0x7461636f, 0x01161970, 0x20030528, 0x786f4256, 0xbacbacbc }) |number|
+        try expect.equal(Kind.network, linuxType(number));
 }

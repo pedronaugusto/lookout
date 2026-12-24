@@ -47,6 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows, a directory whose path is 260 characters or longer can be watched. `add` answered `FileNotFound`, and a watch added with `.pending` waited for ever once the directory was there.
 - On Windows, a watch goes on when the thread that added it, or that polled last, ends: the system cancels what that thread had asked for, which was reported as the root being `removed`. It is an `overflow`. A root whose volume or share went away is `unwatched`, with the code of the system as `Event.refusal`, and no longer `removed`.
 - On Windows, a watched file is `removed` once. When the directory it was in went too, it was `removed` again, as a directory. That is `unwatched` with the refusal `gone`, and says that the watch is over. An `overflow` of a watch on a file has the target `file`.
+- On Linux, `.auto` polls CephFS, Lustre, GPFS, OCFS2, GFS2, OrangeFS and the shared folders of VirtualBox and VMware, and `capabilities` says `network` for them. They were taken for local, and what another machine or the host changed was never reported.
 
 ## [0.9.1] - 2026-12-23
 
