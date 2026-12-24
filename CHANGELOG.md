@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Watcher.since` answers null once a watch taken with `AddOptions.pending` has stopped, where its path turned out to be reached through a symbolic link. It went on answering that nothing had changed.
 - With `follow_symlinks` and `settle`, a write to a file over 1 MiB below a followed link is one event on a watch that is polled. It was reported when the window closed and again some four seconds later.
 - With `settle`, a file over 1 MiB on a polled watch whose modification time lies ahead of the clock is reported ten seconds after it was written. It was held until the clock reached that time.
+- On `kqueue` and on a polled watch, a change in a directory past `max_dir_entries` is reported once. It was reported again by every look for as long as the directory stayed past it, and a new subdirectory there was let go of and walked anew each time. `Baseline.diff` said such a change again in every diff.
 
 ## [0.9.1] - 2026-12-23
 

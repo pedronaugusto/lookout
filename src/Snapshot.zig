@@ -22,8 +22,9 @@ const Snapshot = @This();
 /// One remembered directory entry, keyed by name. Keys are owned by the
 /// snapshot.
 entries: std.array_hash_map.String(Meta),
-/// Set when the directory held more entries than the scan was allowed to
-/// track, so the comparison above is known to be incomplete.
+/// Set when the directory held more entries than the last scan was allowed
+/// to track: what is remembered is then not all that was there, and neither
+/// that comparison nor the next is known to be complete.
 truncated: bool,
 /// Polling checks content when timestamps can still hide a write.
 check_contents: bool = false,
@@ -178,8 +179,8 @@ pub fn deinit(s: *Snapshot, gpa: Allocator) void {
 ///
 /// At most `max_entries` entries are tracked. A directory with more sets
 /// `truncated`, which the caller reports as `Kind.overflow`, because
-/// changes past the limit cannot be seen. Once entries are remembered,
-/// a truncated scan keeps them until a complete listing can be compared.
+/// changes past the limit cannot be seen. Entries remembered that a truncated
+/// scan did not come to are kept until a complete listing can be compared.
 ///
 /// On error the snapshot is left as it was, so a scan that fails halfway —
 /// the directory was deleted under it — does not turn the next successful
@@ -201,28 +202,45 @@ pub fn refresh(
 pub fn prepare(s: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max_entries: usize, changes: *std.ArrayList(Change)) Snapshot.RefreshError!Snapshot {
     var next = try s.readListing(gpa, io, dir, max_entries);
     errdefer next.deinit(gpa);
+    // Room for what `accept` moves into a listing cut short.
+    if (next.truncated) try next.entries.ensureUnusedCapacity(gpa, s.entries.count());
     try next.compare(gpa, s, changes);
     return next;
 }
 
 /// Publishes a prepared listing without allocation. A truncated listing
-/// reports only what it read and keeps the last complete baseline, but for
-/// the names that lead to another object now: the caller has let go of the
-/// old one, once.
+/// reports only what it read, and that is remembered as it was read, so that
+/// the next one does not report it again. The names it did not come to stay
+/// remembered as they were: their absence from it says nothing.
 pub fn accept(s: *Snapshot, gpa: Allocator, next: *Snapshot) void {
-    if (next.truncated and s.entries.count() != 0) {
-        s.truncated = true;
-        for (next.entries.keys(), next.entries.values()) |name, meta| {
-            const old = s.entries.getPtr(name) orelse continue;
-            if (old.file_kind == meta.file_kind and old.replacedBy(meta)) old.* = meta;
+    if (next.truncated) {
+        const most = next.mostKept();
+        var rest = s.entries;
+        s.entries = .empty;
+        defer rest.deinit(gpa);
+        for (rest.keys(), rest.values()) |name, meta| {
+            if (next.entries.count() >= most or next.entries.contains(name))
+                gpa.free(name)
+            else
+                next.entries.putAssumeCapacity(name, meta);
         }
-        next.deinit(gpa);
-        return;
     }
     s.deinit(gpa);
     s.* = next.*;
     next.* = undefined;
 }
+
+/// How many entries are remembered of a directory whose listing was cut
+/// short, those it did not come to included. In a directory where names come
+/// and go the ones gone cannot be told from those, and would add up; past
+/// this the ones longest not listed are forgotten, and one of them listed
+/// again is taken for new.
+fn mostKept(listed: *const Snapshot) usize {
+    return @max(2 * listed.entries.count(), kept_least);
+}
+
+/// `mostKept` where a listing's budget is small: the default budget.
+const kept_least = 4096;
 
 /// Takes `name` out of the listing, so that the next one finds it new.
 pub fn forget(s: *Snapshot, gpa: Allocator, name: []const u8) void {
@@ -231,15 +249,17 @@ pub fn forget(s: *Snapshot, gpa: Allocator, name: []const u8) void {
 }
 
 /// Reads a listing without advancing the snapshot it will be compared to.
-/// If it is truncated, keeps the remembered entries: an omitted name is
-/// not evidence of a removal. The caller owns the result.
+/// If it is truncated, keeps the remembered entries it did not come to, as
+/// `accept` does: an omitted name is not evidence of a removal. The caller
+/// owns the result.
 pub fn read(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max_entries: usize) Snapshot.RefreshError!Snapshot {
     var next = try before.readListing(gpa, io, dir, max_entries);
     errdefer next.deinit(gpa);
-    if (next.truncated and before.entries.count() != 0) {
-        next.deinit(gpa);
-        next = .{ .entries = .empty, .truncated = true, .check_contents = before.check_contents };
+    if (next.truncated) {
+        const most = next.mostKept();
         for (before.entries.keys(), before.entries.values()) |name, meta| {
+            if (next.entries.count() >= most) break;
+            if (next.entries.contains(name)) continue;
             const owned = try gpa.dupe(u8, name);
             errdefer gpa.free(owned);
             try next.entries.put(gpa, owned, meta);
@@ -504,4 +524,66 @@ test "a truncated refresh keeps the last listing for later comparison" {
     try snapshot.refresh(gpa, io, tmp.dir, 1, &changes);
     try expect.equal(@as(usize, 1), changes.items.len);
     try expect.equal(Kind.removed, changes.items[0].kind);
+}
+
+test "a truncated refresh reports a change once and remembers what it read" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "one" });
+    var snapshot: Snapshot = .empty;
+    defer snapshot.deinit(gpa);
+    var changes: std.ArrayList(Change) = .empty;
+    defer {
+        freeChanges(gpa, &changes);
+        changes.deinit(gpa);
+    }
+    try snapshot.refresh(gpa, io, tmp.dir, 2, &changes);
+    freeChanges(gpa, &changes);
+
+    // Past the budget: which two of the three are listed is the file
+    // system's, and at least one of them is changed or new.
+    try tmp.dir.writeFile(io, .{ .sub_path = "c", .data = "one" });
+    for ([_][]const u8{ "a", "b" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "one and two" });
+    try snapshot.refresh(gpa, io, tmp.dir, 2, &changes);
+    try std.testing.expect(snapshot.truncated);
+    try expect.equal(@as(usize, 2), changes.items.len);
+    freeChanges(gpa, &changes);
+    try snapshot.refresh(gpa, io, tmp.dir, 2, &changes);
+    try expect.equal(@as(usize, 0), changes.items.len);
+    for ([_][]const u8{ "a", "b" }) |name| try std.testing.expect(snapshot.entries.contains(name));
+
+    // A whole listing finds the one not listed, once, and then what goes.
+    try snapshot.refresh(gpa, io, tmp.dir, 3, &changes);
+    try std.testing.expect(!snapshot.truncated);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    freeChanges(gpa, &changes);
+    try tmp.dir.deleteFile(io, "a");
+    try snapshot.refresh(gpa, io, tmp.dir, 3, &changes);
+    try expect.equal(@as(usize, 1), changes.items.len);
+    try expect.equal(Kind.removed, changes.items[0].kind);
+}
+
+test "what is remembered of a directory always past its budget does not add up" {
+    const gpa = std.testing.allocator;
+    var remembered: Snapshot = .empty;
+    defer remembered.deinit(gpa);
+    const meta: Meta = .{ .size = 0, .mtime = .fromRaw(0), .ctime = .fromRaw(0), .file_kind = .file };
+    const listed = 512;
+    for (0..3 * kept_least / listed) |round| {
+        var next: Snapshot = .empty;
+        errdefer next.deinit(gpa);
+        next.truncated = true;
+        for (0..listed) |i| {
+            var name: [24]u8 = undefined;
+            const owned = try gpa.dupe(u8, try std.mem.print(&name, "f{d}-{d}", .{ round, i }));
+            errdefer gpa.free(owned);
+            try next.entries.put(gpa, owned, meta);
+        }
+        try next.entries.ensureUnusedCapacity(gpa, remembered.entries.count());
+        remembered.accept(gpa, &next);
+        try std.testing.expect(remembered.entries.count() <= kept_least);
+    }
+    try expect.equal(@as(usize, kept_least), remembered.entries.count());
 }
