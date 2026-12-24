@@ -344,13 +344,14 @@ fn rooted(l: *Links, io: Io, batch: *Batch) Error!bool {
 /// which to go into.
 fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.ArrayList([]u8)) Error!void {
     const Finding = struct {
-        l: *const Links,
+        l: *Links,
         found: *std.ArrayList([]u8),
         io: Io,
+        batch: *Batch,
 
         const Self = @This();
 
-        fn visit(f: Self, entry: walk.Entry) !walk.Step {
+        fn visit(f: Self, entry: walk.Entry) walk.Ended!walk.Step {
             if (try f.l.prunes(f.io, entry.path)) return .over;
             switch (entry.kind) {
                 .directory => return .into,
@@ -363,14 +364,14 @@ fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.Array
                 else => return .over,
             }
         }
+
+        /// One that is not ours to list holds nothing to follow. One refused
+        /// for the moment is listed again later.
+        fn hole(f: Self, _: []const u8, refused: walk.Refused) walk.Ended!void {
+            if (!refusal.lasts(refused)) try f.l.postpone(f.io, f.batch);
+        }
     };
-    walk.tree(Finding, Finding.visit, l.gpa, io, dir, Finding{ .l = l, .found = found, .io = io }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        // Gone again, or not ours to read: nothing to follow there. What is
-        // refused for the moment is listed again later.
-        else => if (!refusal.lasts(err)) try l.postpone(io, batch),
-    };
+    try walk.treeWithHoles(Finding, false, Finding.visit, Finding.hole, l.gpa, io, dir, .{ .l = l, .found = found, .io = io, .batch = batch });
 }
 
 /// Follows the link at `subject` if it leads somewhere the watch does
@@ -692,6 +693,65 @@ test "a link is followed only into a directory the watch does not reach" {
     const out = try std.Io.Dir.path.join(gpa, &.{ root, "out" });
     defer gpa.free(out);
     try expect.equal(Verdict.full, try l.consider(io, out));
+}
+
+test "a directory that cannot be listed hides no link outside it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const shakedown = @import("shakedown");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A level at a time, so `shut` is listed before `open/deep` is.
+    try tmp.dir.createDirPath(io, "root/shut");
+    try tmp.dir.createDirPath(io, "root/open/deep");
+    try tmp.dir.createDirPath(io, "outside");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const root = try std.Io.Dir.path.join(gpa, &.{ base, "root" });
+    defer gpa.free(root);
+    const shut = try std.Io.Dir.path.join(gpa, &.{ root, "shut" });
+    defer gpa.free(shut);
+    const target = try std.Io.Dir.path.join(gpa, &.{ base, "outside" });
+    defer gpa.free(target);
+    const at = try std.Io.Dir.path.join(gpa, &.{ "root", "open", "deep", "link" });
+    defer gpa.free(at);
+    tmp.dir.symLink(io, target, at, .{ .is_directory = true }) catch |err| {
+        // Windows asks for a privilege to make a symbolic link.
+        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    const Idle = struct {
+        fn issue(_: *Host) Host.IssueError!WatchId {
+            unreachable;
+        }
+        fn register(_: Io, _: *Host, _: *Link) Host.RegisterError!void {
+            unreachable;
+        }
+        fn unregister(_: Io, _: *Host, _: WatchId) void {}
+    };
+    var idle: Host = .{ .issue_fn = Idle.issue, .register_fn = Idle.register, .unregister_fn = Idle.unregister };
+    for ([_]anyerror{ error.NameTooLong, error.SystemResources }) |failure| {
+        const l = (try create(gpa, io, .fromRaw(0), root, .none, .{}, null, 64)) orelse return error.SkipZigTest;
+        defer l.destroy(io, &idle);
+        var batch: Batch = .init(.{});
+        defer batch.deinit(gpa);
+        const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+            .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1, .path = .{ .exact = shut } } },
+            .fault = .{ .fail = failure },
+            .times = 0,
+        }} });
+        defer fio.deinit();
+        var found: std.ArrayList([]u8) = .empty;
+        defer {
+            for (found.items) |item| gpa.free(item);
+            found.deinit(gpa);
+        }
+        try l.discover(fio.io(), &batch, root, &found);
+        try expect.equal(@as(usize, 1), found.items.len);
+        // Refused for the moment, it is looked into again.
+        try expect.equal(failure == error.SystemResources, l.stale);
+    }
 }
 
 test "a link that is not followed costs the same to find among many as among few" {

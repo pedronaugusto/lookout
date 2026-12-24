@@ -51,6 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a file made after `add` while the filter left it out, and let in by a later `Watcher.refilter` or a changed ignore file, is known to be there: its removal is `removed` and a write to it `modified`. Its removal was not reported, and its next write was `created`.
 - On FSEvents, a directory that cannot be listed while the watch learns what is there, at `add`, after a `Watcher.refilter` or as a tree arrives, is a hole in what it knows and no longer the end of it. Out of descriptors or memory for the moment, one refusal left the rest of the tree unknown for as long as the watch: a removal there was not reported, and a write was `created`. The directory is listed again by a later `poll`, and `overflow` said once more when the tree is whole.
 - On a filesystem whose directory listings do not say what an entry is, such as XFS made with `ftype=0`, a recursive watch on `inotify` covers the subdirectories, and `follow_symlinks` finds the links on every backend. The watch covered its root alone, and nothing said so.
+- With `follow_symlinks`, a directory that cannot be listed, one whose path is too long among them, hides no link outside it. The links in every directory listed after it were not followed, and nothing said so.
 
 ## [0.9.1] - 2026-12-23
 
