@@ -851,7 +851,8 @@ pub fn rescanDirectory(
             const other = change.replaced or !t.hasNode(watch, child);
             switch (change.kind) {
                 .created, .modified, .attributes => {
-                    if (change.kind != .created and (out or !other)) continue;
+                    // What is not reported is not registered either.
+                    if (out or (change.kind != .created and !other)) continue;
                     const meta = next.entries.get(change.name) orelse continue;
                     const owned = try t.gpa.dupe(u8, child);
                     errdefer t.gpa.free(owned);
@@ -1426,6 +1427,33 @@ test "removing a directory drops its subtree and only it, and says which nodes w
     try expect.equal(@as(usize, 0), tree.nodes.count());
     try expect.equal(@as(usize, 0), tree.index.count());
     try expect.equal(@as(usize, 6), tree.takeDropped().?.len);
+}
+
+test "a file the filter leaves out takes no node when it appears, as at add" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "before.txt", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var tree: Tree = .init(gpa, 4096, true);
+    defer tree.deinit(io);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    var added: std.ArrayList(NodeId) = .empty;
+    defer added.deinit(gpa);
+    try tree.addWatch(io, .fromRaw(0), root, .{ .filter = .{ .only = &.{"*.toml"} } }, &added, &batch);
+    try expect.equal(@as(usize, 1), tree.nodes.count());
+
+    // A directory of that name could lead to a match, a file cannot.
+    try tmp.dir.writeFile(io, .{ .sub_path = "after.txt", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "after.toml", .data = "x" });
+    try tree.rescanDirectory(io, added.items[0], &batch, &added);
+    try expect.equal(@as(usize, 2), tree.nodes.count());
+    try testing.expect(std.mem.endsWith(u8, tree.nodes.values()[1].path, "after.toml"));
+    try expect.equal(@as(usize, 1), batch.events.items.len);
 }
 
 test "a name that comes back as another kind replaces its node" {

@@ -33,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On `kqueue` and on a polled watch, a change in a directory past `max_dir_entries` is reported once. It was reported again by every look for as long as the directory stayed past it, and a new subdirectory there was let go of and walked anew each time. `Baseline.diff` said such a change again in every diff.
 - A name the system lists twice while its directory changes no longer leaks memory on `kqueue`, on a polled watch and in a `Baseline`.
 - A `Baseline` seeded with a directory past `max_dir_entries` says `overflow` in the first diff that finds the directory within it. The diff named files as `created` that were there all along, and said nothing. On `kqueue` and on a polled watch such a directory is likewise an `overflow` once more when it is within the limit again.
+- On `kqueue`, a file that `only` leaves out and that appears after the watch was added is not reported when it is written to, and takes no descriptor.
 
 ## [0.9.1] - 2026-12-23
 

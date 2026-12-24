@@ -920,6 +920,35 @@ test "refilter reports writes to newly admitted files without recursion" {
     }
 }
 
+test "a write to a file the filter leaves out is not reported, though the file came after the watch" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .filter = .{ .only = &.{"*.toml"} } });
+        try f.write("notes.txt", "one");
+        try f.settle();
+        const registrations = f.watcher.stats().registrations;
+        try f.overwrite("notes.txt", "two and three");
+        try f.write("a.toml", "x");
+        const left_out = try f.path("notes.txt");
+        defer std.testing.allocator.free(left_out);
+        const wanted = try f.path("a.toml");
+        defer std.testing.allocator.free(wanted);
+        var saw = false;
+        var pace: wait.Pace = try .start(&f.watcher);
+        defer pace.end();
+        while (try pace.past(saw)) {
+            for (try pace.poll(f.io, ms(200))) |event| {
+                try std.testing.expect(!std.mem.eql(u8, event.path, left_out));
+                if (std.mem.eql(u8, event.path, wanted)) saw = true;
+            }
+        }
+        try wait.seen(&f.watcher, saw);
+        // `kqueue` holds one more for the file it reports.
+        try expect.equal(registrations + @intFromBool(backend == .kqueue), f.watcher.stats().registrations);
+    }
+}
+
 test "refilter seeds the entry budget of newly admitted directories" {
     for (backends) |backend| {
         var f = try Fixture.initOptions(.{
