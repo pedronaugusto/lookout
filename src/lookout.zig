@@ -1759,9 +1759,10 @@ pub const Watcher = struct {
     /// directory inside the working tree does, as git's daemon writes its
     /// cookies there) and waits until `poll` has handed out its creation
     /// and then its removal. By then everything the watch reported before
-    /// the file was written has been handed out: on a kernel backend,
-    /// which delivers in order, and on a polling registration, by a scan
-    /// begun after the file was seen. A change `Options.settle` or
+    /// the file was written has been handed out: on a kernel backend that
+    /// delivers in order, which is every one but FSEvents, where a change
+    /// can come a moment after a later one; and on a polling registration,
+    /// by a scan begun after the file was seen. A change `Options.settle` or
     /// `Options.debounce` still holds back is not waited for: `since` names
     /// its path all the same, now and again once `poll` hands it out. It
     /// vouches for the watch `dir` is in, however `dir` is spelled, and
