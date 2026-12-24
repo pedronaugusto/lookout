@@ -72,9 +72,17 @@ comptime {
     assert(header_size == digest_at + Sha256.digest_length, "header_size == digest_at + Sha256.digest_length");
 }
 pub const platform = @tagName(builtin.target.os.tag);
+/// The largest file `parse` takes, and so the largest `encode` makes.
 pub const file_limit = 256 * 1024 * 1024;
 
-pub fn encode(gpa: std.mem.Allocator, state: State) std.mem.Allocator.Error![]u8 {
+/// `BaselineTooLarge` is a tree whose names pass `file_limit`.
+pub const EncodeError = std.mem.Allocator.Error || error{BaselineTooLarge};
+
+pub fn encode(gpa: std.mem.Allocator, state: State) EncodeError![]u8 {
+    return encodeWithin(gpa, state, file_limit);
+}
+
+fn encodeWithin(gpa: std.mem.Allocator, state: State, limit: usize) EncodeError![]u8 {
     var text: std.Io.Writer.Allocating = .init(gpa);
     defer text.deinit();
     strand.json.write(&text.writer, state, .{ .limits = .sized(std.math.maxInt(usize)) }) catch |err| return switch (err) {
@@ -83,6 +91,7 @@ pub fn encode(gpa: std.mem.Allocator, state: State) std.mem.Allocator.Error![]u8
         else => unreachable,
     };
     const payload = text.written();
+    if (payload.len > limit - header_size) return error.BaselineTooLarge;
     const bytes = try gpa.alloc(u8, header_size + payload.len);
     @memcpy(bytes[0..version_at], magic);
     std.mem.writeInt(u32, bytes[version_at..digest_at], version, .little);
@@ -132,4 +141,17 @@ fn safePath(text: []const u8) bool {
         if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
     }
     return true;
+}
+
+test "a baseline as large as a file may be is written, and one past it is refused by name" {
+    const gpa = std.testing.allocator;
+    const expect = @import("shakedown").expect;
+    const root = if (builtin.target.os.tag == .windows) "C:\\tree" else "/tree";
+    const state: State = .{ .platform = platform, .root = root, .recursive = false, .max_dir_entries = 4096, .ignore = &.{}, .only = &.{}, .dirs = &.{} };
+    const bytes = try encode(gpa, state);
+    defer gpa.free(bytes);
+    const most = try encodeWithin(gpa, state, bytes.len);
+    defer gpa.free(most);
+    try std.testing.expectEqualSlices(u8, bytes, most);
+    try expect.failure(error.BaselineTooLarge, encodeWithin(gpa, state, bytes.len - 1));
 }

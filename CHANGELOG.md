@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Baseline.SaveError` takes in `BaselineTooLarge`: `Baseline.save` refuses a tree whose file would pass the 256 MiB `Baseline.load` reads, and the file it was to replace stays. It wrote it, and `load` then answered `InvalidBaseline`. A `switch` over every member names it too.
+
 ### Changed
 
 - The first `poll` after an `add` that resumes from a checkpoint takes time in proportion to the changes made meanwhile. With tens of thousands of files gone, it spent most of it moving the rest of the queue up by one for each.

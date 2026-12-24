@@ -174,7 +174,7 @@ pub fn diff(b: *Baseline, io: Io) Baseline.DiffError![]const Change {
 }
 
 /// Errors `save` can return.
-pub const SaveError = Allocator.Error || airlock.WriteFileOrRefuseError || error{UnsupportedBaselineFilter};
+pub const SaveError = format.EncodeError || airlock.WriteFileOrRefuseError || error{UnsupportedBaselineFilter};
 /// Errors `load` can return.
 pub const LoadError = format.ParseError || aegis.own.ReadFileError || Io.Dir.RealPathFileAllocError ||
     CompiledFilter.Error || error{UnsupportedBaselineFilter};
@@ -198,7 +198,8 @@ pub const temp_prefix = ".lookout-";
 /// Atomically replaces the caller-named file with this baseline, without
 /// walking again: readers see the old file or the new one. Keep it outside
 /// the watched tree. Predicate filters cannot be serialized and return
-/// UnsupportedBaselineFilter. A failure before the replacement leaves the
+/// UnsupportedBaselineFilter; one that would take more than the 256 MiB
+/// `load` reads is `error.BaselineTooLarge`. A failure before the replacement leaves the
 /// old file as it was; `error.PublishedNotDurable` means the new file is
 /// in place and its directory's sync failed.
 pub fn save(b: *const Baseline, io: Io, filename: []const u8, options: SaveOptions) Baseline.SaveError!void {
@@ -268,9 +269,6 @@ fn samePatterns(a: []const []const u8, b: []const []const u8) bool {
     return true;
 }
 
-/// Walks the tree, refreshing every directory's listing. With `report`
-/// set, every difference found becomes a `Change`; without it the walk is
-/// only there to take the listings, which is what `seed` wants.
 /// A baseline's filter reads no ignore files (`seed` and `load` refuse
 /// one that does), and only an ignore file's read fails a question.
 fn unanswered(err: CompiledFilter.QueryError) noreturn {
@@ -280,6 +278,9 @@ fn unanswered(err: CompiledFilter.QueryError) noreturn {
     }
 }
 
+/// Walks the tree, refreshing every directory's listing. With `report`
+/// set, every difference found becomes a `Change`; without it the walk is
+/// only there to take the listings, which is what `seed` wants.
 fn scan(b: *Baseline, gpa: Allocator, io: Io, report: bool) DiffError!void {
     // The scan owns new listings and paths until all traversal and reporting
     // have succeeded. The remembered tree stays available for comparison
