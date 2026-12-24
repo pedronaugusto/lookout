@@ -1916,8 +1916,7 @@ test "the descriptor is present exactly when the backend has one" {
         var kernel: Watcher = try .init(gpa, std.testing.io, .{ .backend = backend });
         defer kernel.deinit(io);
         try expect.equal(backend, kernel.backend());
-        // Windows waits on a completion port, which nothing else can
-        // wait on, so it has no descriptor to give either.
+        // A read on Windows ends in an event, which is no descriptor.
         try expect.equal(backend != .windows, kernel.fd() != null);
     }
 }
@@ -3337,9 +3336,6 @@ test "a cancellation that arrives while a poll waits costs no event" {
 
 test "a cancellation ends a blocked poll without waiting for a change" {
     for (backends) |backend| {
-        // A completion port is waited on by a call nothing can interrupt:
-        // the cancellation lands when it comes back.
-        if (backend == .windows) continue;
         var f = try Fixture.init(backend);
         defer f.deinit();
         _ = try wait.add(&f.watcher, f.io, f.root, .{});
@@ -3529,8 +3525,8 @@ test "a watcher says what it is watching" {
 }
 
 test "the descriptor becomes readable when there is something to report" {
-    // A completion port is not a descriptor anything else can wait on,
-    // and `std.posix.poll` is not the call to wait for one with.
+    // No backend has a descriptor there, and `std.posix.poll` is not a call
+    // Windows has.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     for (backends) |backend| {

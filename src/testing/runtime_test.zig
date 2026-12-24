@@ -134,8 +134,6 @@ test "a poll parked on a runtime is fed by a change made on another thread" {
 
 test "a poll parked on a runtime is canceled while it waits" {
     for (backends) |backend| {
-        // A completion port is waited on by a call nothing can interrupt.
-        if (backend == .windows) continue;
         var runtime: reactor.Runtime = undefined;
         try start(&runtime);
         defer runtime.deinit();
