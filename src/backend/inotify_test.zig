@@ -473,6 +473,48 @@ test "a directory moved into one just made is watched under its new name" {
     try expectOnly(&watcher, &created, &.{});
 }
 
+test "two directories that exchange names are both watched after it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    // Both below the watch, and one of them outside it, which the exchange
+    // names first or second.
+    for ([_][2][:0]const u8{ .{ "w/a", "w/b" }, .{ "w/a", "x" }, .{ "x", "w/a" } }) |names| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "w/a/in");
+        try tmp.dir.createDirPath(io, "w/b");
+        try tmp.dir.createDirPath(io, "x");
+        const watched = try tmp.dir.realPathFileAlloc(io, "w", gpa);
+        defer gpa.free(watched);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, watched, .{ .recursive = true });
+        try wait.drain(&watcher, io);
+        const rc = linux.renameat2(tmp.dir.handle, names[0], tmp.dir.handle, names[1], .{ .EXCHANGE = true });
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            // A file system without it.
+            .INVAL, .NOSYS => return error.SkipZigTest,
+            else => return error.Unexpected,
+        }
+        try wait.drain(&watcher, io);
+        const inside = std.mem.eql(u8, names[1], "w/b");
+        try expect.equal(@as(usize, if (inside) 4 else 3), watcher.stats().registrations);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "w/a/one", .data = "x" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "w/b/two", .data = "x" });
+        const one = try below(watched, "a/one");
+        defer gpa.free(one);
+        const two = try below(watched, "b/two");
+        defer gpa.free(two);
+        var created = [_]Wanted{ .{ .id = id, .kind = .created, .path = one }, .{ .id = id, .kind = .created, .path = two } };
+        try expectOnly(&watcher, &created, &.{ one, two });
+    }
+}
+
 test "a directory made or moved where another one was is watched" {
     const testing = std.testing;
     const gpa = testing.allocator;

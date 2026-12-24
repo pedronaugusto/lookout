@@ -877,6 +877,7 @@ fn pair(n: *Inotify, io: Io, change: *const Change, batch: *Batch) contract.Poll
         }
         if (!keeps_to) try batch.leaveOut(n.gpa, io, change.watch, change.path, .created);
         if (!keeps_from) try batch.leaveOut(n.gpa, io, change.watch, half.path, .removed);
+        if (change.is_dir) _ = try n.revisit(io, change.watch, half.path, batch);
         _ = n.pending_renames.swapRemove(key);
         n.gpa.free(half.path);
         return true;
@@ -1003,6 +1004,8 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
             .removed,
             if (half.is_dir) .directory else .file,
         ) else try batch.leaveOut(n.gpa, io, key.watch, half.path, .removed);
+        if (half.is_dir and try n.revisit(io, key.watch, half.path, batch) and !try n.excluded(io, key.watch, half.path, .unknown))
+            try batch.push(n.gpa, io, key.watch, half.path, .created, .directory);
         n.pending_renames.swapRemoveAt(0);
         n.gpa.free(half.path);
     }
@@ -1053,6 +1056,25 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
     };
     var adopting: Adopting = .{ .n = n, .io = io, .id = id, .batch = batch };
     try walk.treeWithHoles(*Adopting, Adopting.visit, Adopting.hole, n.gpa, io, root, &adopting);
+}
+
+/// Registers what is at `subject`, a name a directory was moved from, where
+/// that is a directory again, and answers whether it is.
+///
+/// Two names exchanged are two moves, and the one from a name can be read
+/// after the one to it: what the first registered there is then let go of
+/// with what the name had led to, and no record after them names it.
+fn revisit(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) contract.PollError!bool {
+    if (!n.recursive(id) or try n.pruned(io, id, subject)) return false;
+    try n.adopt(io, id, subject, batch);
+    for (n.holdersAt(subject)) |holder| {
+        if (holder.watch == id) break;
+    } else return false;
+    // The same two records left its name out of the directory's count.
+    if (std.Io.Dir.path.dirname(subject)) |dir| {
+        if (n.budget.count(dir) != null) _ = try n.budget.note(io, dir, std.Io.Dir.path.basename(subject), .appeared);
+    }
+    return true;
 }
 
 /// What came of watching a directory below a root. See `cover`.
