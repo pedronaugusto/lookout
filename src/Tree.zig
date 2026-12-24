@@ -814,6 +814,10 @@ pub fn rescanDirectory(
         // An ignore file changed is a change to the rules, whether or not
         // the file itself is reported.
         registration.filter.noticeEvent(registration.root, child);
+        // What held the name before it was new is not what is there now,
+        // whatever that is: a directory moved away goes on listing through
+        // its handle, and would be reported under the name it left.
+        if (change.kind == .created) t.removeSubtree(io, watch, child);
         // Excluded before it is reported and before a node is made for
         // it, so an excluded directory never becomes a registration.
         // Only a directory or a file with a node of its own is asked whether
@@ -1486,6 +1490,44 @@ test "a name that comes back as another kind replaces its node" {
     const name = try std.Io.Dir.path.join(gpa, &.{ root, "name" });
     defer gpa.free(name);
     try expect.equal(Node.Role.directory, tree.nodes.get(tree.index.get(.{ .watch = .fromRaw(0), .path = name }).?).?.role);
+}
+
+test "a directory whose name a file or a link took is let go of, and says nothing under that name" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |linked| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "watched/current");
+        try tmp.dir.writeFile(io, .{ .sub_path = "watched/current/old", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, "watched", gpa);
+        defer gpa.free(root);
+        var tree: Tree = .init(gpa, 4096, false);
+        defer tree.deinit(io);
+        var batch: Batch = .init(.{});
+        defer batch.deinit(gpa);
+        var added: std.ArrayList(NodeId) = .empty;
+        defer added.deinit(gpa);
+        try tree.addWatch(io, .fromRaw(0), root, .{ .recursive = true }, &added, &batch);
+        const top = added.items[0];
+        const inner = added.items[1];
+
+        try tmp.dir.rename("watched/current", tmp.dir, "elsewhere", io);
+        if (linked)
+            try tmp.dir.symLink(io, "../elsewhere", "watched/current", .{ .is_directory = true })
+        else
+            try tmp.dir.writeFile(io, .{ .sub_path = "watched/current", .data = "x" });
+        try tree.rescanDirectory(io, top, &batch, &added);
+        try expect.equal(@as(usize, 1), batch.events.items.len);
+        try expect.equal(@as(usize, 1), tree.nodes.count());
+        batch.reset(gpa);
+        try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/new", .data = "x" });
+        try tree.rescanDirectory(io, inner, &batch, &added);
+        try tree.rescanDirectory(io, top, &batch, &added);
+        try expect.equal(@as(usize, 0), batch.events.items.len);
+    }
 }
 
 test "a name that leads to another object of the same kind takes a node of its own" {
