@@ -1056,8 +1056,17 @@ const pin_limit: Span = aegis.units.Duration(.second, u32).fromRaw(10).convert(.
 /// racy entry past the hash cap, `Snapshot.Meta.uncertain`), which pushes a
 /// change once it can say: that change merges into the same event. A
 /// path not held is left alone.
+///
+/// A path below a followed link is held as its watch's, spelled under the
+/// link, and is looked for as that. One too long for any path the system
+/// takes is not held.
 pub fn keep(b: *Batch, io: Io, id: WatchId, subject: []const u8) void {
-    const entry = b.held.getPtr(.{ .id = id, .path = subject }) orelse return;
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const key: EventKey = if (b.aliases.get(id)) |alias|
+        .{ .id = alias.owner, .path = alias.spell(&buffer, subject) orelse return }
+    else
+        .{ .id = id, .path = subject };
+    const entry = b.held.getPtr(key) orelse return;
     entry.last = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
     entry.pinned = true;
     b.dueBy(entry.last.saturatingAdd(pin_limit));
@@ -2225,6 +2234,36 @@ test "a change below a followed link is its watch's, spelled under the link" {
     try expect.equal(@as(usize, 3), notes.items.items.len);
     try testing.expect(notes.lost);
     try testing.expectEqualStrings(logical ++ sep ++ "a.txt", notes.items.items[0].path);
+}
+
+test "a path below a followed link is kept as its watch's" {
+    const gpa = testing.allocator;
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b: Batch = .init(.{ .settle = .fromMilliseconds(50) });
+    defer b.deinit(gpa);
+    const sep = std.Io.Dir.path.sep_str;
+    const physical = sep ++ "elsewhere" ++ sep ++ "target";
+    const alias: Alias = .{
+        .owner = .fromRaw(0),
+        .root = sep ++ "watch",
+        .filter = &CompiledFilter.none,
+        .physical = physical,
+        .logical = sep ++ "watch" ++ sep ++ "link",
+    };
+    const registration: WatchId = .fromRaw(9);
+    try b.aliases.put(gpa, registration, &alias);
+
+    try b.push(gpa, io, registration, physical ++ sep ++ "big", .modified, .file);
+    b.keep(io, registration, physical ++ sep ++ "big");
+    clock.advance(.fromMilliseconds(500));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 0), b.events.items.len);
+    try b.push(gpa, io, registration, physical ++ sep ++ "big", .modified, .file);
+    clock.advance(.fromMilliseconds(100));
+    try b.promote(gpa, io);
+    try expect.equal(@as(usize, 1), b.events.items.len);
+    try testing.expectEqualStrings(alias.logical ++ sep ++ "big", b.events.items[0].path);
 }
 
 test "a lost note is said to be lost, and the change is still recorded" {
