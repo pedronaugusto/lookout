@@ -861,22 +861,7 @@ pub fn rescanDirectory(
         if (pruned_here) continue;
 
         if (change.file_kind == .file) {
-            if (!t.track_entries) continue;
-            // A file saved by renaming another over it is another file,
-            // whether or not the old one's node has gone yet.
-            const other = change.replaced or !t.hasNode(watch, child);
-            switch (change.kind) {
-                .created, .modified, .attributes => {
-                    // What is not reported is not registered either.
-                    if (out or (change.kind != .created and !other)) continue;
-                    const meta = next.entries.get(change.name) orelse continue;
-                    const owned = try t.gpa.dupe(u8, child);
-                    errdefer t.gpa.free(owned);
-                    _ = try t.createFile(io, watch, id, owned, meta, added);
-                },
-                .removed => t.removeSubtree(io, watch, child),
-                else => {},
-            }
+            if (t.track_entries) try t.followFile(io, watch, id, child, change, out, &next, added);
             continue;
         }
         if (recursive and change.file_kind == .directory and change.kind == .removed) t.removeSubtree(io, watch, child);
@@ -885,6 +870,37 @@ pub fn rescanDirectory(
     if (put_off) try t.postpone(io, id, batch);
     t.nodes.get(id).?.snapshot.accept(t.gpa, &next);
     if (!put_off) _ = t.postponed.swapRemove(id);
+}
+
+/// Makes or drops the node of the file at `child`, in the directory node
+/// `id`, as `change` of the listing `next` says. `out` says that the path is
+/// not reported.
+fn followFile(
+    t: *Tree,
+    io: Io,
+    watch: WatchId,
+    id: NodeId,
+    child: []const u8,
+    change: Snapshot.Change,
+    out: bool,
+    next: *const Snapshot,
+    added: *std.ArrayList(NodeId),
+) Allocator.Error!void {
+    // A file saved by renaming another over it is another file,
+    // whether or not the old one's node has gone yet.
+    const other = change.replaced or !t.hasNode(watch, child);
+    switch (change.kind) {
+        .created, .modified, .attributes => {
+            // What is not reported is not registered either.
+            if (out or (change.kind != .created and !other)) return;
+            const meta = next.entries.get(change.name) orelse return;
+            const owned = try t.gpa.dupe(u8, child);
+            errdefer t.gpa.free(owned);
+            _ = try t.createFile(io, watch, id, owned, meta, added);
+        },
+        .removed => t.removeSubtree(io, watch, child),
+        else => {},
+    }
 }
 
 /// Keeps the hold of each file of the listing `next`, of the directory at

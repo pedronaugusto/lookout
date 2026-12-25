@@ -1705,6 +1705,12 @@ fn reportLooked(
         try f.recount(io, batch, record.path, .unchanged, stream);
         return;
     }
+    try f.reportKnown(io, batch, record, another);
+}
+
+/// Reports what a record says of a path that was known and is still there.
+/// `another` says that the file there is not the one last seen.
+fn reportKnown(f: *FsEvents, io: Io, batch: *Batch, record: Record, another: bool) contract.PollError!void {
     // Contents and metadata, but not a directory's. A directory's own
     // times move whenever anything inside it moves, so reporting them
     // would make every ancestor of a change produce an event of its own
