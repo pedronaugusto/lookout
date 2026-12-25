@@ -1204,7 +1204,11 @@ test "a filter asks once how a directory compares names for all the changes of a
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    // In a directory of the test's own: a directory another test removes
+    // beside a watched one is in the queue too, and is asked past.
+    var dir = try tmp.dir.createDirPathOpen(io, "watched", .{});
+    defer dir.close(io);
+    const root = try dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     // Asked of the system, or answered by the caller.
     for ([_]?lookout.NamePolicy{ null, .{} }, [_]usize{ 1, 0 }) |given, expected| {
@@ -1214,7 +1218,7 @@ test "a filter asks once how a directory compares names for all the changes of a
         try wait.drain(&watcher, io);
         for (0..40) |i| {
             var name: [16]u8 = undefined;
-            try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}.{s}", .{ i, if (i % 2 == 0) "txt" else "tmp" }), .data = "x" });
+            try dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}.{s}", .{ i, if (i % 2 == 0) "txt" else "tmp" }), .data = "x" });
         }
         const before = identity.test_access.reads;
         try readQueue(&watcher, io);

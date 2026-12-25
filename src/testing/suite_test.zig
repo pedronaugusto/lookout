@@ -3556,10 +3556,16 @@ test "the descriptor becomes readable when there is something to report" {
         var f = try Fixture.init(backend);
         defer f.deinit();
         const descriptor = f.watcher.fd() orelse continue;
-        _ = try wait.add(&f.watcher, f.io, f.root, .{});
+        // In a directory of the test's own: inotify says what is removed
+        // beside a watched directory, and beside the fixture's that is what
+        // the other tests remove, whenever they end.
+        try f.tmp.dir.createDir(f.io, "watched", .default_dir);
+        const watched = try f.path("watched");
+        defer std.testing.allocator.free(watched);
+        _ = try wait.add(&f.watcher, f.io, watched, .{});
         try f.settle();
 
-        try f.write("a.txt", "one");
+        try f.write("watched/a.txt", "one");
 
         // This is the whole promise: a program with a wait loop of its
         // own waits on this and calls `poll` when it fires. The suite
@@ -3576,7 +3582,7 @@ test "the descriptor becomes readable when there is something to report" {
         }};
         // No timeout: the descriptor becomes readable with the write, however late.
         try std.testing.expect(try std.posix.poll(&fds, -1) > 0);
-        try f.expectEvent("a.txt", .created);
+        try f.expectEvent("watched/a.txt", .created);
 
         // And the other half of the promise: a wait loop that fires
         // when nothing has happened would spin. A `poll` that came

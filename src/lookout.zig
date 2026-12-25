@@ -2024,6 +2024,10 @@ pub const Watcher = struct {
     /// a wait loop can take. Such a watcher is driven by calling
     /// `poll`.
     ///
+    /// It can be readable for what comes to nothing, and `poll` then reports
+    /// nothing: on Linux, whatever is removed from the directory a watched
+    /// one is in makes it so.
+    ///
     /// A look the system refused in passing is made again by a `poll`, and
     /// makes the descriptor readable for nobody: a loop that has been handed
     /// a `Kind.overflow` calls `poll` once in a while, or a watch with

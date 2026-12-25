@@ -2525,6 +2525,9 @@ test "unknown directory capability uses the current Io for deferred aliases" {
         .{ .at = .{ .nth = .{ .call = .dirOpenDir, .n = 1 } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 },
     } });
     defer fio.deinit();
+    // What was measured above holds until the next read of changes, which
+    // begins with a flush.
+    try b.flush(gpa, io);
     try b.deferChange(gpa, fio.io(), registration, subject, .created, null, .file);
     try b.flush(gpa, io);
     try expect.equal(@as(usize, 1), b.events.items.len);

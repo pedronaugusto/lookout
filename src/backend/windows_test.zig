@@ -144,20 +144,23 @@ test "a watch with no filter never asks how a directory compares names, and one 
         defer watcher.deinit(io);
         _ = try watcher.add(io, root, .{ .filter = .{ .ignore = ignore } });
         try wait.drain(&watcher, io);
-        const before = identity.test_access.reads;
         const files = 40;
         for (0..files) |i| {
             var name: [16]u8 = undefined;
             try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&name, "{d}.txt", .{i}), .data = "x" });
         }
         var made: usize = 0;
+        // What the watcher's own polls ask: the wait's control watcher asks
+        // of its directory too, as it is added.
+        var asked: usize = 0;
         var pace: wait.Pace = try .start(&watcher);
         defer pace.end();
         while (try pace.until(made == files)) {
+            const before = identity.test_access.reads;
             for (try pace.poll(io, ms(200))) |event| made += @intFromBool(event.kind == .created);
+            asked += identity.test_access.reads - before;
         }
         try wait.seen(&watcher, made == files);
-        const asked = identity.test_access.reads - before;
         // How many reads the changes came in is the system's to say; there
         // are at least two changes to a file, and one question was each's.
         if (ignore.len == 0) try expect.equal(@as(usize, 0), asked) else try testing.expect(asked < files);
