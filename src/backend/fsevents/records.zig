@@ -606,7 +606,7 @@ test "four times as many files moved out, or in, ask four times as much" {
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const delivered = try arena.allocator().alloc(Record, files);
-            for (delivered, 0..) |*record, i| record.* = made(1, flag.item_renamed, try std.fmt.allocPrint(arena.allocator(), "/a/{d}", .{i}));
+            for (delivered, 0..) |*record, i| record.* = made(1, flag.item_renamed, try arena.allocator().print("/a/{d}", .{i}));
             const used = try arena.allocator().alloc(bool, files);
             @memset(used, false);
             const moved: Moved = .{ .there = there, .asked = count };
