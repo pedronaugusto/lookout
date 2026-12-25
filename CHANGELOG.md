@@ -6,12 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-25
+
 ### Breaking
 
 - `Baseline.SaveError` takes in `BaselineTooLarge`: `Baseline.save` refuses a tree whose file would pass the 256 MiB `Baseline.load` reads, and the file it was to replace stays. It wrote it, and `load` then answered `InvalidBaseline`. A `switch` over every member names it too.
 
 ### Changed
 
+- Pins airlock 0.9.0, sweep 0.5.0, aegis 0.6.0, reactor 0.11.1 and strand 0.18.0.
 - The first `poll` after an `add` that resumes from a checkpoint takes time in proportion to the changes made meanwhile. With tens of thousands of files gone, it spent most of it moving the rest of the queue up by one for each.
 - With a filter, a run of changes in one directory asks the system once how the directory compares names, where each change on `inotify` asked twice, at up to five system calls each, and each on Windows once or twice. Without a filter Windows no longer asks at all, and neither does any backend for a watch whose `AddOptions.identity` answers it.
 - On FSEvents, a rename takes time in proportion to what is renamed, and a deleted directory to what was known below it. Each looked at every path the watcher knows, so saving a file by renaming a temporary one over it cost more the larger the tree, and deleting a tree cost the square of it. It takes some 16 bytes more for each path known, and one path more for each directory.
