@@ -355,7 +355,7 @@ pub const Fake = struct {
     pub fn respells(f: Fake, old: []const u8, new: []const u8) std.Io.Cancelable!bool {
         @disableInstrumentation();
         const one = try f.object(old) orelse return false;
-        if (one != try f.object(new) orelse return false) return false;
+        if (one != (try f.object(new) orelse return false)) return false;
         return f.bit(old, 8) == 0 and f.bit(new, 8) != 0;
     }
 
