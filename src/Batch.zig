@@ -1682,10 +1682,9 @@ fn anyHolds(_: void, c: *shakedown.Case) !void {
     const id: WatchId = .fromRaw(0);
     var clock: shakedown.Clock = .init(testing.io, .{});
     const io = clock.io();
-    var b = Batch.init(if (shakedown.gen.boolean(s))
-        .{ .debounce = .fromMilliseconds(50) }
-    else
-        .{ .settle = .fromMilliseconds(50) });
+    const Milliseconds = aegis.units.Duration(.millisecond, u32);
+    const hold = Milliseconds.fromRaw(50).toIoDuration();
+    var b = Batch.init(if (shakedown.gen.boolean(s)) .{ .debounce = hold } else .{ .settle = hold });
     defer b.deinit(gpa);
     var steps: usize = 0;
     while (steps < 60 and s.more(24)) : (steps += 1) {
@@ -1698,7 +1697,7 @@ fn anyHolds(_: void, c: *shakedown.Case) !void {
                 if (!std.mem.eql(u8, from, name)) try b.pushRename(gpa, io, id, name, from, .file);
             },
             4 => b.keep(io, id, name),
-            5 => clock.advance(.fromMilliseconds(shakedown.gen.intRange(s, u32, 1, 60))),
+            5 => clock.advance(Milliseconds.fromRaw(shakedown.gen.intRange(s, u32, 1, 60)).toIoDuration()),
             else => b.reset(gpa),
         }
         const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
