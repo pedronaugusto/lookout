@@ -845,6 +845,7 @@ fn unlinked(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, 
 fn listenAbove(n: *Inotify, id: WatchId) contract.AddError!void {
     const watch = n.watches.getPtr(id).?;
     const dir = std.Io.Dir.path.dirname(watch.root) orelse return;
+    // glint-ignore: Z026 -- without this watch the removal is still reported, by the later IN_DELETE_SELF
     const wd = n.kernelWatch(dir, above_mask | linux.IN.MASK_ADD) catch return;
     errdefer n.letGo(wd);
     const slot = try n.above.getOrPut(n.gpa, wd);
@@ -911,6 +912,7 @@ fn narrow(n: *const Inotify, wd: i32) void {
     // Asked first, which takes nothing off what is there: another directory by
     // now can be one a watch is on, and narrowed it would say no more to it.
     if (!n.leadsTo(dir, wd)) return;
+    // glint-ignore: Z026 -- a watch left wide says more than is needed, and nothing is lost
     _ = n.kernelWatch(dir, above_mask) catch return;
 }
 
