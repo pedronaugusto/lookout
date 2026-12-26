@@ -146,6 +146,12 @@ pub fn dev(b: *std.Build, tools: type) void {
     // CI wiring
     //=====================================================================
 
+    // The build a consumer gets: aegis, airlock, reactor, strand and sweep, and
+    // nothing lookout fetches for itself.
+    preflight.addConsumerCheck(b, p, .{
+        .package = "lookout",
+        .program = p.path("ci/consumer.zig"),
+    });
     // `bay bench` holds lookout's speed claims to their ceilings, on every
     // backend the target has, in ReleaseFast on a quiet machine; `bay test`
     // runs each once with `--smoke`, judging nothing.
@@ -169,12 +175,6 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
             .link_libc = darwin,
         },
-    });
-    // The build a consumer gets: aegis, airlock, reactor, strand and sweep, and
-    // nothing lookout fetches for itself.
-    preflight.addConsumerCheck(b, p, .{
-        .package = "lookout",
-        .program = p.path("ci/consumer.zig"),
     });
 }
 

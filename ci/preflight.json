@@ -1,17 +1,10 @@
 {
   "site": {"description": "A file-system watcher for Zig with one API over FSEvents, kqueue, inotify, ReadDirectoryChangesW and polling", "category": "system", "license": "MIT"},
   "policy": "family",
-  "sources": [
-    "src"
-  ],
-  "test_roots": [
-    "src/tests.zig"
-  ],
   "test_dependencies": [
     "shakedown",
     "airlock.testing"
   ],
-  "function_exceptions": {},
   "layout_exceptions": {},
   "docs": {
     "zig build docs -- usage": {
@@ -21,32 +14,5 @@
         "lookout"
       ]
     }
-  },
-  "extra_checks": [
-    [
-      "zig",
-      "build",
-      "check-consumer"
-    ]
-  ],
-  "glint_paths": [
-    "src",
-    "bench",
-    "examples",
-    "ci",
-    "build.zig"
-  ],
-  "glint": {
-    "rules": [{"id": "P003", "level": "gate"},
-      {"id": "A001", "level": "gate"},
-      {
-        "id": "A004",
-        "level": "gate"
-      },
-      {
-        "id": "Z026",
-        "level": "gate"
-      }
-    ]
   }
 }

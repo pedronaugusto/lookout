@@ -207,6 +207,7 @@ retain matching preferences and refuse older formats.
 - It does not follow symbolic links during recursive tree walks unless `follow_symlinks` asks for it, and never into a directory the watch already reaches: loops and overlapping paths would produce duplicate reports.
 - It does not recover transient history on backends without a persistent log.
 - It does not supply an application event loop or rebuild policy.
+- It does not run on 32-bit targets.
 
 <!-- performance: quiet pass -->
 
