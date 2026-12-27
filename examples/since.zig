@@ -22,7 +22,7 @@ pub fn main() !void {
     defer threaded.deinit();
     const io = threaded.io();
     var display_buffer: [4096]u8 = undefined;
-    var display = std.Io.File.stdout().writer(io, &display_buffer);
+    var display = std.Io.File.stdout().writerStreaming(io, &display_buffer);
     const output = &display.interface;
 
     const cwd = std.Io.Dir.cwd();

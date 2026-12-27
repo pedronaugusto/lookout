@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
         claims.smoke = true;
     }
     var stdout_buffer: [1024]u8 = undefined;
-    var stdout = Io.File.stdout().writer(init.io, &stdout_buffer);
+    var stdout = Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     claims.out = &stdout.interface;
     var kept = true;
     inline for (.{ Claims.blockedChange, Claims.renameThenDelete, Claims.cancelBeforePoll, Claims.wakeFromThread, Claims.stopByFlag }) |claim| {

@@ -58,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--smoke")) smoke = true else if (std.mem.eql(u8, arg, "--folded")) folded = true else if (std.mem.eql(u8, arg, "--nfc")) nfc = true else return error.UnknownArgument;
     }
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writer(init.io, &stdout_buffer);
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
     var arena: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena.deinit();
     const subjects = try paths(arena.allocator(), 20_000);
