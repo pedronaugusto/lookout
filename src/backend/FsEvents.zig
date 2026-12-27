@@ -126,6 +126,30 @@ seeding: std.array_hash_map.Auto(WatchId, Seeding) = .empty,
 /// or `seed_slice_dirs` directories when set, which tests do to stop a
 /// walk part of the way through.
 seed_slice_dirs: ?usize = null,
+/// The records read last, which a test that fails prints.
+log: if (builtin.is_test) Log else void = if (builtin.is_test) .{} else {},
+
+pub const Log = struct {
+    pub const size = 64;
+    lines: [size]Line = undefined,
+    next: usize = 0,
+
+    pub const Line = struct {
+        watch: WatchId,
+        flags: u32,
+        event: u64,
+        tail: [96]u8,
+        tail_len: usize,
+    };
+
+    fn add(l: *Log, record: Record) void {
+        const line = &l.lines[l.next % size];
+        const tail = record.path[record.path.len -| line.tail.len..];
+        line.* = .{ .watch = record.id, .flags = record.flags, .event = record.event, .tail = undefined, .tail_len = tail.len };
+        @memcpy(line.tail[0..tail.len], tail);
+        l.next += 1;
+    }
+};
 
 /// A slice of a seeding walk takes about this long before `wait` looks
 /// for a delivery again, so a change made while a large tree is walked
@@ -1290,6 +1314,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         trace.log("fsevents record watch={d} event={d} flags=0x{x} path={s}", .{
             record.id.raw(), record.event, record.flags, record.path,
         });
+        if (builtin.is_test) f.log.add(record);
         try delivered.append(f.gpa, record);
         if (record.renamed()) halves += 1;
     }

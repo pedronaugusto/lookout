@@ -357,18 +357,28 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
 
 /// Whether `path` still names the file registered for the node `id`. The
 /// descriptor keeps the file, so no other can have its number.
-fn leadsTo(k: *const Kqueue, io: Io, id: Tree.NodeId, path: []const u8) Io.Cancelable!bool {
-    const registration = k.registrations.get(id) orelse return false;
+fn leadsTo(k: *Kqueue, io: Io, id: Tree.NodeId, path: []const u8) Io.Cancelable!bool {
+    const registration = k.registrations.get(id) orelse return k.astray(id, "nothing registered", .{});
     const file: Io.File = .{ .handle = registration.fd, .flags = .{ .nonblocking = false } };
     const held = file.stat(io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return false,
+        else => return k.astray(id, "the file held: {t}", .{err}),
     };
     const named = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return false,
+        else => return k.astray(id, "the path: {t}", .{err}),
     };
-    return held.inode == named.inode;
+    if (held.inode == named.inode) return true;
+    return k.astray(id, "file {d} held, the path names {d}", .{ held.inode, named.inode });
+}
+
+/// `leadsTo`'s no, with its reason in the tests' log.
+fn astray(k: *Kqueue, id: Tree.NodeId, comptime reason: []const u8, args: anytype) bool {
+    if (builtin.is_test) {
+        var line: [96]u8 = undefined;
+        k.log.add(id.raw(), 0, std.mem.print(&line, reason, args) catch reason, null, false);
+    }
+    return false;
 }
 
 /// Lists the directory node `id` again, reports what changed in it, and

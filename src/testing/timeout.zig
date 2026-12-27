@@ -339,7 +339,8 @@ fn describeKqueue(k: anytype) void {
 /// and on FSEvents each stream's state, where whether the system finished
 /// reading its log back (`HistoryDone`) and how far the stream's and the
 /// system's event ids are apart tell a stream fseventsd stopped serving
-/// from one it never started.
+/// from one it never started, and what the system said last: the records on
+/// FSEvents, the events on kqueue.
 pub fn describeWatcher(label: []const u8, w: *lookout.Watcher) void {
     const s = w.stats();
     std.debug.print("{s} watcher ({t}): {d} watch(es), {d} registration(s), {d} held, {d} overflow notice(s)\n", .{ label, w.backend(), s.watches, s.registrations, s.held, s.overflows });
@@ -358,6 +359,13 @@ pub fn describeWatcher(label: []const u8, w: *lookout.Watcher) void {
                     cs.FSEventStreamGetLatestEventId(stream.ref),
                     cs.FSEventsGetCurrentEventId(),
                 });
+            }
+            const Log = @TypeOf(f.log);
+            const first = f.log.next -| Log.size;
+            std.debug.print("fsevents: the last {d} record(s) read:\n", .{f.log.next - first});
+            for (first..f.log.next) |i| {
+                const line = &f.log.lines[i % Log.size];
+                std.debug.print("  watch {d} event {d} flags 0x{x} ...{s}\n", .{ line.watch.raw(), line.event, line.flags, line.tail[0..line.tail_len] });
             }
         }
     }

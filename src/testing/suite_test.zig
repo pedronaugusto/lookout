@@ -1055,7 +1055,10 @@ test "another name of a watched file taken away leaves the file watched" {
             var ledger: Ledger = .{};
             defer ledger.deinit();
             try ledger.drain(&f);
-            for (ledger.seen.items) |key| try std.testing.expect(key.kind != .removed and key.kind != .renamed);
+            ledger.without(&f, &.{ .removed, .renamed }) catch |err| {
+                std.debug.print("the watch was on {s}\n", .{if (direct) "the file" else "its directory"});
+                return err;
+            };
             try f.overwrite("a", "one and two");
             try f.expectEvent("a", .modified);
         }
@@ -2275,6 +2278,19 @@ const Ledger = struct {
             if (key.id == id and key.kind == kind and std.mem.eql(u8, key.path, path)) n += 1;
         }
         return n;
+    }
+
+    /// Fails if an event of one of `kinds` was reported, with everything
+    /// that was and what the system told the backend.
+    fn without(l: *const Ledger, f: *Fixture, kinds: []const Kind) !void {
+        for (l.seen.items) |key| {
+            if (std.mem.findScalar(Kind, kinds, key.kind) == null) continue;
+            std.debug.print("{t}: {t} was reported at {s}\n", .{ f.watcher.backend(), key.kind, key.path });
+            for (l.seen.items) |seen| std.debug.print("  seen: watch {d} {t} {s}\n", .{ seen.id.raw(), seen.kind, seen.path });
+            wait.describe(&f.watcher, f.root);
+            wait.describeWatcher("watched", &f.watcher);
+            return error.EventNotWanted;
+        }
     }
 
     fn any(l: *const Ledger, id: lookout.WatchId) bool {
