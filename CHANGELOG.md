@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Pins reactor 0.11.3.
+
 ## [0.10.0] - 2026-12-25
 
 ### Breaking
