@@ -54,7 +54,11 @@ while (true) {
     for (try watcher.poll(io, .none)) |event| switch (event.kind) {
         .existing, .created, .modified => try index.read(event.path),
         .removed => index.drop(event.path),
-        else => {},
+        // With no `from`, the watched path itself was moved away.
+        .renamed => if (event.from) |from| try index.move(from, event.path) else index.drop(event.path),
+        // What changed there is not known.
+        .overflow, .unwatched => try index.readAgain(event.path),
+        .attributes, .closed => {},
     };
 }
 ```
