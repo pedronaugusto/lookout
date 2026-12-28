@@ -1644,7 +1644,7 @@ test "a failed allocation leaves the same registrations by path as by descriptor
     }
 }
 
-test "a file that loses its name while it is open ends its watch, metadata not chosen, and what another watch asked stays asked" {
+test "a file that loses its name while it is open ends every watch on it, metadata not chosen" {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1655,7 +1655,8 @@ test "a file that loses its name while it is open ends its watch, metadata not c
     defer gpa.free(file);
     var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify, .kinds = .{ .attributes = false } });
     defer watcher.deinit(io);
-    _ = try watcher.add(io, file, .{});
+    const ids = [_]lookout.WatchId{ try watcher.add(io, file, .{}), try watcher.add(io, file, .{}) };
+    // Told of the same removal by the directory, which is not what is asked.
     const root = std.Io.Dir.path.dirname(file).?;
     _ = try watcher.add(io, root, .{ .recursive = true });
     try wait.drain(&watcher, io);
@@ -1666,14 +1667,15 @@ test "a file that loses its name while it is open ends its watch, metadata not c
     defer held.close(io);
     try tmp.dir.setFilePermissions(io, "a.txt", .fromMode(0o600), .{});
     try tmp.dir.deleteFile(io, "a.txt");
-    var ended = false;
+    var ended: [ids.len]bool = @splat(false);
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
-    while (try pace.until(ended)) {
+    while (try pace.until(std.mem.allEqual(bool, &ended, true))) {
         for (try pace.poll(io, ms(200))) |event| {
             try testing.expect(event.kind != .attributes);
-            if (event.kind == .removed and std.mem.eql(u8, event.path, file)) ended = true;
+            if (event.kind != .removed or !std.mem.eql(u8, event.path, file)) continue;
+            for (ids, &ended) |id, *over| over.* = over.* or event.id == id;
         }
     }
-    try wait.seen(&watcher, ended);
+    try wait.seen(&watcher, std.mem.allEqual(bool, &ended, true));
 }
