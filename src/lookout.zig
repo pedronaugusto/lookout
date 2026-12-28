@@ -1492,8 +1492,9 @@ pub const Watcher = struct {
         if (w.uncollected or w.batch.changes_lost) try w.collect(io);
         const immediate = timing.expired(io, until);
         if (w.woken.swap(.quiet, .acquire) == .woken) return w.batch.events.items;
-        // What the system queued while the watch was being added is merged
-        // into what was listed then, whatever windows the caller asked for.
+        // What one look finds the system to have queued while the watch was
+        // being added is merged into what was listed then, whatever windows
+        // the caller asked for. A longer queue is told in the next.
         if (listed) {
             try w.wait(io, timing.within(0));
             try w.collect(io);

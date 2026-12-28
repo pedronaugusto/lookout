@@ -280,8 +280,9 @@ pub const AddOptions = struct {
     /// or removed while the watch was being added is told as existing, as
     /// its change, or as both, and never left out: one that is told and goes
     /// is `Kind.removed`. A file still being written by then is told as
-    /// existing, and holds what it holds when it is read after that. A program can so build its picture of the tree from
-    /// the events alone, and needs no walk of its own beside the watch.
+    /// existing, and holds what it holds when it is read after that. A program
+    /// can so build its picture of the tree from the events alone, and needs
+    /// no walk of its own beside the watch.
     ///
     /// The list is held in memory until it is told, one path for each entry,
     /// and where it is longer than `Options.max_events` it comes over as many

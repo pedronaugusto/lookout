@@ -359,10 +359,11 @@ the next wait one early return that the loop absorbs.
 
   The doubt goes one way. An entry made while the watch was being added is told
   once where the two can be told apart, and again as its change where they
-  cannot. In the window that tells the list, what the system has queued by then
-  is merged into it, so `existing` outranks `created` and is outranked by
-  `renamed` and `removed`. `max_events` does not cut the list: it comes over as
-  many polls as it takes, and no change is read before its end.
+  cannot. One look at the system's queue goes into the window that tells the end
+  of the list, where `existing` outranks `created` and is outranked by
+  `renamed` and `removed`; what a longer queue holds is told as changes after
+  it. `max_events` does not cut the list: it comes over as many polls as it
+  takes, and no change is read before its end.
 - **The kinds are a watcher's.** `Options.kinds` says which ordinary changes are
   told. A kernel is asked once for an object several watches share, and a window
   merges what several watches see, so the choice is made once for both. A kind
