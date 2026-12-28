@@ -357,7 +357,8 @@ pub const Kinds = struct {
     modified: bool = true,
     removed: bool = true,
     /// Off, a rename is told as what it is made of: the old name `removed` and
-    /// the new one `created`, each where it is chosen.
+    /// the new one `created`, each where it is chosen. One that does not say
+    /// where the path went is its `removed`.
     renamed: bool = true,
     attributes: bool = true,
     /// Off by default: only `inotify` is told of it, which `reportsCloses`

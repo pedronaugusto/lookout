@@ -471,7 +471,11 @@ fn pushChosen(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
         // Counted, so that the wait ends: the change may be one to the rules
         // the next is judged by.
         b.revision += 1;
-        const source = from orelse return;
+        const source = from orelse {
+            // Moved to where the kernel does not say, a path is gone from here.
+            if (kind == .renamed) try b.pushChosen(gpa, io, id, subject, .removed, null, target);
+            return;
+        };
         // A rename nobody asked for is the two changes it is made of.
         if (!path_cmp.eql(source, subject)) try b.pushChosen(gpa, io, id, source, .removed, null, target);
         return b.pushChosen(gpa, io, id, subject, .created, null, target);
@@ -2752,6 +2756,24 @@ test "a kind left out never outranks one chosen, and a rename left out is what i
         // A wait ends for a change that is dropped as well.
         try testing.expect(b.revision != before);
         try b.push(gpa, io, id, "/w", .removed, .directory);
+        try expectEvents(case[1], &b);
+    }
+}
+
+test "a rename left out that says no more than that the path left is a removal" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const cases = [_]struct { lookout.Kinds, []const u8 }{
+        .{ .{ .renamed = false }, "removed /w/link\n" },
+        .{ .{ .renamed = false, .removed = false }, "" },
+    };
+    for (cases) |case| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        var b = Batch.init(.{ .kinds = case[0] });
+        defer b.deinit(gpa);
+        try b.placeRoot(gpa, id, "/w");
+        // What a directory a followed link leads to is told as when it moves.
+        try b.push(gpa, clock.io(), id, "/w/link", .renamed, .directory);
         try expectEvents(case[1], &b);
     }
 }
