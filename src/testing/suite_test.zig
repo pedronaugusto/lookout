@@ -4380,7 +4380,7 @@ test "a watch on a file is told of it, and one waiting for its path of what it f
 }
 
 test "what a followed link leads to is part of the list, spelled under the link" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     for (backends) |backend| {
         var f = try Fixture.init(backend);
         defer f.deinit();

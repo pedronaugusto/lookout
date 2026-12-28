@@ -1329,7 +1329,7 @@ const c = struct {
     ) callconv(.winapi) windows.NTSTATUS;
     /// What `NotifyEx` is called by. A `Watch` holds a pointer to one, and its
     /// tests run on every system, where Windows' convention is not to be had.
-    const convention: std.builtin.CallingConvention = if (builtin.target.os.tag == .windows) .winapi else .c;
+    const convention: std.lang.CallingConvention = if (builtin.target.os.tag == .windows) .winapi else .c;
     /// ntdll's `NtNotifyChangeDirectoryFileEx`, which `extendedCall` looks up:
     /// the same with a `DIRECTORY_NOTIFY_INFORMATION_CLASS` at its end.
     const NotifyEx = fn (
