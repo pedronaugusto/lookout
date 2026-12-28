@@ -211,11 +211,11 @@ pub fn existingPrefix(io: std.Io, path: []const u8) std.Io.Cancelable!?[]const u
     }
 }
 
-/// What `path`, one a caller gave, leads to. `access` is asked first: it has an error on every system for a name longer
-/// than the file system's names may be, and std's stat has not.
+/// What `path`, one a caller gave, leads to. `access` is asked first: it has an error for a name longer than the file
+/// system's names may be, and std's stat has not. On Windows it is the other way about.
 pub fn look(io: std.Io, path: []const u8) (std.Io.Dir.AccessError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
     const cwd = std.Io.Dir.cwd();
-    try cwd.access(io, path, .{});
+    if (builtin.target.os.tag != .windows) try cwd.access(io, path, .{});
     return cwd.statFile(io, path, .{});
 }
 
