@@ -31,7 +31,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  watcher            Watcher: the set of watches, their ids, poll, wake, pending watches
  platform backends  FsEvents, Kqueue, Inotify, Windows, Poll, and which of them a target has
  operation contracts  the results watcher and backends share
- watch trees        Tree (a registration per node), Links (followed symbolic links)
+ watch trees        Tree (a registration per node), Links (followed symbolic links), present (what a tree holds)
  history            ChangeLog: what `poll` handed out, for `since` and `sync`
  batching           Batch: the events of one window, coalescing, holds, the ceiling
  configuration      Options, AddOptions
@@ -130,7 +130,7 @@ the next wait one early return that the loop absorbs.
 - **Every change within a watch's scope and filters made after `add` returns is
   reported**, subject to coalescing: one event per watch and path per window,
   keeping the most significant kind (`attributes` < `modified` < `closed` <
-  `created` < `renamed` < `removed` < `overflow` < `unwatched`).
+  `created` < `existing` < `renamed` < `removed` < `overflow` < `unwatched`).
 - **An event slice and its paths belong to the watcher until the next `poll`
   or `deinit`.** A `poll` that failed handed nothing out, and what it gathered
   is the next one's to return.
@@ -328,6 +328,64 @@ the next wait one early return that the loop absorbs.
   twenty directories of three hundred entries is twenty directories inside a
   budget of a thousand. Every backend reaches the same signal, `overflow`, by
   its own route, so the code a caller writes to handle it is one.
+
+### What is told
+
+- **What exists is told from what the backend took as there.** With
+  `AddOptions.existing` a watch tells its root and every entry it covers as
+  `existing`, before any change. The list is not a second walk beside the
+  backend's: an entry listed by one and unknown to the other could go without
+  a word. Each backend tells the listing it judges the next change against, so
+  a path told is a path whose going is told too. Why nothing falls between the
+  list and the first change:
+  - *`inotify`*: a directory is registered before it is listed. What is made or
+    removed after the registration has a record in the queue; what was there
+    before is in the listing.
+  - *`kqueue`*: a directory is registered before it is listed, and the listing
+    is the snapshot the next one is compared with. A change after it differs
+    from the snapshot.
+  - *polling*: the listing is the snapshot, and there is nothing else.
+  - *FSEvents*: the stream starts before the walk. The walk is made whole
+    before any record is read, and remembers what it tells with its metadata: a
+    record that finds the entry as the walk did is of something told already.
+    Where the entry's times are too fresh to show a later write, nothing is
+    compared and the record is told.
+  - *`ReadDirectoryChangesW`*: the read is posted before the walk. A removal has
+    a record whatever the walk saw.
+
+  The doubt goes one way. An entry made while the watch was being added is told
+  once where the two can be told apart, and again as its change where they
+  cannot. In the window that tells the list, what the system has queued by then
+  is merged into it, so `existing` outranks `created` and is outranked by
+  `renamed` and `removed`. `max_events` does not cut the list: it comes over as
+  many polls as it takes, and no change is read before its end.
+- **The kinds are a watcher's.** `Options.kinds` says which ordinary changes are
+  told. A kernel is asked once for an object several watches share, and a window
+  merges what several watches see, so the choice is made once for both. A kind
+  left out is dropped before the window merges, so a file made and written is
+  `modified` to a caller who asked for writes alone, where the system says both.
+  A rename not asked for is the removal and the creation it is made of. Where
+  the kernel can be asked it is: `inotify` for writes, closes and metadata,
+  `kqueue` and Windows for metadata. Creations, removals and renames are always
+  asked for, since lookout keeps its registrations by them, and FSEvents takes
+  no such choice. Some things are told whatever was chosen: a loss, what exists,
+  and the watched path itself going or moving, which ends the watch.
+- **Depth is the filter's.** `Filter.max_depth` counts components below the
+  root. It is the same two questions a pattern answers, whether a path is told
+  and whether a directory is walked into, so every backend has it by asking what
+  it already asks, a `refilter` moves it, and links and baselines keep to it. A
+  directory at the limit is told and not walked into: the one case where a path
+  is told that nothing below is wanted of. `recursive` stays what it was: what is
+  asked of the system.
+- **Polling compares contents on every scan only when asked.** Times are
+  trusted once they are older than a tick could hide. A file system that does
+  not keep them, or a writer that puts them back, needs
+  `Options.poll_contents`: the largest file read whole on every scan. It is a
+  size because the cost is one: each such file, read each interval.
+- **Windows says what a removed entry was, where it can.** The directory read
+  asks for the extended records, which carry the entry's attributes, and takes
+  the plain ones on a system that has no such call or a file system that refuses
+  it. Both layouts are decoded by one walk, compiled and fuzzed everywhere.
 
 ### Answering a loss
 
