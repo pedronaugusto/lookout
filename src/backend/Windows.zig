@@ -229,6 +229,19 @@ pub const Watch = struct {
         return true;
     }
 
+    /// Whether the read taken ended in a way the watch goes on after, with what
+    /// changed since it was posted unknown. The system cancels what a thread
+    /// has outstanding when the thread ends, though the directory and the watch
+    /// go on, and a file system may refuse the extended records as late as
+    /// here. The refusal is kept as such a cancel: the same completion is asked
+    /// again where dealing with it failed, and by then nothing extended is.
+    fn cutShort(watch: *Watch) bool {
+        const kept = &watch.completion.?;
+        const status = kept.failure orelse return false;
+        if (watch.refusesExtended(status)) kept.failure = .CANCELLED;
+        return kept.failure.? == .CANCELLED;
+    }
+
     /// The directory the reads are posted on: `root`, or its parent
     /// for a watch on a file.
     fn dir(watch: *const Watch) []const u8 {
@@ -754,14 +767,10 @@ fn take(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Tim
 
 /// Finishes a retained completion before its buffer can be overwritten.
 fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!void {
-    const completion = watch.completion.?;
     const id = watch.id;
     if (!watch.reported) {
-        // The system cancels what a thread has outstanding when the thread
-        // ends, though the directory and the watch go on. A file system may
-        // refuse the extended records as late as here, and what changed since
-        // the read was posted is then as unknown.
-        const canceled = if (completion.failure) |status| status == .CANCELLED or watch.refusesExtended(status) else false;
+        const canceled = watch.cutShort();
+        const completion = watch.completion.?;
         if (completion.failure) |status| if (!canceled) {
             try w.resolveRemoval(io, watch, batch);
             // The file of a watch on one was an entry of the directory, and
@@ -1333,6 +1342,48 @@ const c = struct {
     /// `DirectoryNotifyExtendedInformation`.
     const directory_notify_extended_information: c_int = 2;
 };
+
+/// A watch of which only what the reads leave behind is live, for the tests that
+/// need no Windows.
+fn readWatch() Watch {
+    return .{
+        .id = .fromRaw(0),
+        .root = &.{},
+        .root_inode = 0,
+        .handle = windows.INVALID_HANDLE_VALUE,
+        .request = .{ .event = windows.INVALID_HANDLE_VALUE, .owns_event = false },
+        .only = null,
+        .root_target = .directory,
+        .recursive = false,
+        .filter = .none,
+        .buffer = &.{},
+        .pending_rename = null,
+        .held_removal = null,
+        .accepted_len = 0,
+        .retiring_next = null,
+    };
+}
+
+test "extended records refused at a read's end cut it short however often it is asked" {
+    const refusing = struct {
+        fn call(_: windows.HANDLE, _: ?windows.HANDLE, _: ?*const anyopaque, _: ?*anyopaque, _: *windows.IO_STATUS_BLOCK, _: *anyopaque, _: windows.ULONG, _: windows.ULONG, _: windows.BOOLEAN, _: c_int) callconv(c.convention) windows.NTSTATUS {
+            return .NOT_SUPPORTED;
+        }
+    };
+    var watch = readWatch();
+    watch.extended = refusing.call;
+    watch.completion = .{ .transferred = 0, .failure = .NOT_SUPPORTED };
+    // Asked again where telling the loss failed for want of memory.
+    for (0..2) |_| {
+        try std.testing.expect(watch.cutShort());
+        try expect.equal(records.Layout.plain, watch.layout());
+    }
+    // The same answer to a plain read ends the watch.
+    watch.completion = .{ .transferred = 0, .failure = .NOT_SUPPORTED };
+    try std.testing.expect(!watch.cutShort());
+    watch.completion = .{ .transferred = 0, .failure = null };
+    try std.testing.expect(!watch.cutShort());
+}
 
 test "a failed Windows removal transfer keeps its held path" {
     try expectHeldTransferFailure(.removal);
