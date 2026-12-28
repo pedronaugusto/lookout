@@ -139,13 +139,16 @@ test "a rewrite no stamp shows is seen where contents are always read, and is no
     // Both timestamps stay an hour old whatever is written: a file system that
     // does not keep them, or a writer that puts them back.
     const Still = struct {
+        stamp: Io.Timestamp = .fromNanoseconds(0),
+
         const L = shakedown.Layer(@This(), .{ .dirStatFile = stat });
 
         fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
-            var result = try dir.statFile(L.of(userdata).base, path, options);
+            const layer = L.of(userdata);
+            var result = try dir.statFile(layer.base, path, options);
             if (result.kind == .file) {
-                result.mtime.nanoseconds = 0;
-                result.ctime.nanoseconds = 0;
+                result.mtime = layer.state.stamp;
+                result.ctime = layer.state.stamp;
             }
             return result;
         }
