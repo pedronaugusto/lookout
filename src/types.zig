@@ -133,7 +133,7 @@ pub fn reportsRootMove(backend: Backend) RootMove {
 /// paused. FSEvents, `kqueue`, `ReadDirectoryChangesW` and a listing
 /// comparison all see writes and none of them sees a close.
 ///
-/// This is why `Watcher.Options.report_closes` is off by default and why this
+/// This is why `Kinds.closed` is off by default and why this
 /// predicate exists beside it: a kind that silently means nothing on
 /// four backends out of five is worse than no kind at all. A program
 /// that wants the end of a write everywhere uses `Watcher.Options.settle`,
@@ -265,7 +265,7 @@ pub const Kind = enum {
     /// quiet window. It is the answer `Watcher.Options.settle` estimates.
     ///
     /// Only `inotify` is told this, so it is off unless
-    /// `Watcher.Options.report_closes` asks for it, and `reportsCloses` says
+    /// `Watcher.Options.kinds` asks for it, and `reportsCloses` says
     /// whether this backend can ever produce one. A program that turns
     /// it on where it is not reported gets no `closed` events and the
     /// writes it would have reported still arrive as `modified`; nothing
@@ -346,6 +346,43 @@ pub const Kind = enum {
     /// `renamed` or a `removed`, which is then told in its place.
     existing,
 };
+
+/// Which ordinary changes a watcher tells: `Watcher.Options.kinds`.
+///
+/// `Kind.overflow`, `Kind.unwatched` and `Kind.existing` have no choice here.
+/// A loss is always told, and what exists is `Watcher.AddOptions.existing`'s to
+/// ask for.
+pub const Kinds = struct {
+    created: bool = true,
+    modified: bool = true,
+    removed: bool = true,
+    /// Off, a rename is told as what it is made of: the old name `removed` and
+    /// the new one `created`, each where it is chosen.
+    renamed: bool = true,
+    attributes: bool = true,
+    /// Off by default: only `inotify` is told of it, which `reportsCloses`
+    /// says, and a program that only wants to know that a path was written
+    /// should not have to learn a second kind for it. Chosen, a file written
+    /// and closed in one window is `closed` and not `modified`. Where it is
+    /// not reported, `modified` is what tells of a write.
+    closed: bool = false,
+
+    /// Whether a change of `kind` is told.
+    pub fn has(kinds: Kinds, kind: Kind) bool {
+        return switch (kind) {
+            .created => kinds.created,
+            .modified => kinds.modified,
+            .removed => kinds.removed,
+            .renamed => kinds.renamed,
+            .attributes => kinds.attributes,
+            .closed => kinds.closed,
+            .existing, .overflow, .unwatched => true,
+        };
+    }
+};
+
+/// What the name of each file `Watcher.sync` writes begins with.
+pub const sync_prefix = ".lookout-sync-";
 
 /// Why a path is not watched, as `Event.refusal` says.
 pub const Refusal = @import("refusal.zig").Refusal;

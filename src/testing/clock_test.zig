@@ -44,6 +44,43 @@ fn holds(changes: lookout.Changes, wanted: []const u8) bool {
     return false;
 }
 
+test "sync returns whatever kinds were chosen, and since answers for those" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    for (shared.backends) |backend| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "gone.txt", .data = "a" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher = try Watcher.init(gpa, io, .{
+            .backend = backend,
+            .history = 1000,
+            .latency = .fromMilliseconds(5),
+            .poll_interval = .fromMilliseconds(20),
+            .kinds = .{ .created = true, .modified = false, .removed = false, .renamed = false, .attributes = false },
+        });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{ .recursive = true });
+        try shared.drain(&watcher, io);
+        const start = watcher.clock(io).?;
+
+        var poller: Poller = .{ .watcher = &watcher };
+        const thread = try std.Thread.spawn(.{}, Poller.run, .{&poller});
+        defer poller.stop(thread);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        try tmp.dir.deleteFile(io, "gone.txt");
+        try tmp.dir.writeFile(io, .{ .sub_path = "made.txt", .data = "a" });
+        try watcher.sync(io, root, .none);
+        const answer = (try watcher.since(io, arena, id, start)).?;
+        try testing.expect(holds(answer, try Io.Dir.path.join(arena, &.{ root, "made.txt" })));
+        try testing.expect(!holds(answer, try Io.Dir.path.join(arena, &.{ root, "gone.txt" })));
+    }
+}
+
 test "since answers what changed after a clock, and sync makes it reach a write just made" {
     const testing = std.testing;
     const io = testing.io;

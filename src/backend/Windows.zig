@@ -80,6 +80,8 @@ names: identity.Last = .{},
 /// `@import("../options.zig").Options.buffer_bytes`, clamped and rounded to what
 /// `ReadDirectoryChangesW` will take. See `bounds`.
 buffer_len: usize,
+/// What every read asks for. See `base_changes`.
+changes_asked: u32,
 
 /// What `@import("../options.zig").Options.buffer_bytes` may ask for here.
 ///
@@ -102,6 +104,16 @@ const bounds: buffer.Bounds = .{
 /// then pointed the watcher at a share would otherwise get a watch that
 /// died without an event and without an error.
 const share_buffer_len = 64 * 1024;
+
+/// What the kernel is asked to report of names and writes, whatever the caller
+/// chose: names are what the count of a directory is kept by, and a write to
+/// an ignore file is a change to the rules.
+const base_changes: u32 = c.file_notify_change_file_name | c.file_notify_change_dir_name |
+    c.file_notify_change_size | c.file_notify_change_last_write | c.file_notify_change_creation;
+
+/// What is asked for beside it where changes of metadata are chosen. They
+/// arrive as `modified`, like a write.
+const metadata_changes: u32 = c.file_notify_change_attributes | c.file_notify_change_security;
 
 /// One watch: one directory handle with one read outstanding.
 ///
@@ -157,6 +169,8 @@ pub const Watch = struct {
     /// outranks it. Held rather than reported, the next read says which
     /// it was, and `collect` gives that read a short grace to come.
     held_removal: ?[]u8,
+    /// What the reads ask for: the backend's `changes_asked`.
+    changes: u32 = base_changes | metadata_changes,
     /// How much of the buffer the kernel is willing to take. Lowered
     /// once, to `share_buffer_len`, if the size asked for is refused.
     accepted_len: usize,
@@ -222,6 +236,7 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!Windows
         .retiring = null,
         .budget = .init(gpa, options.max_dir_entries),
         .buffer_len = buffer.clamp(options.buffer_bytes, bounds).raw(),
+        .changes_asked = if (options.kinds.attributes) base_changes | metadata_changes else base_changes,
     };
 }
 
@@ -308,6 +323,7 @@ pub fn add(
         .buffer = bytes,
         .pending_rename = null,
         .held_removal = null,
+        .changes = w.changes_asked,
         .accepted_len = w.buffer_len,
         .retiring_next = null,
     };
@@ -447,10 +463,6 @@ fn unnamed(watch: *Watch, status: windows.NTSTATUS) error{Unexpected} {
 
 /// The read `arm` posts, as reactor starts it.
 fn notify(watch: *Watch, iosb: *windows.IO_STATUS_BLOCK, completion: reactor.kernel.Completion) windows.NTSTATUS {
-    const filter: u32 = c.file_notify_change_file_name | c.file_notify_change_dir_name |
-        c.file_notify_change_attributes | c.file_notify_change_size |
-        c.file_notify_change_last_write | c.file_notify_change_creation |
-        c.file_notify_change_security;
     return c.NtNotifyChangeDirectoryFile(
         watch.handle,
         completion.event,
@@ -459,7 +471,7 @@ fn notify(watch: *Watch, iosb: *windows.IO_STATUS_BLOCK, completion: reactor.ker
         iosb,
         watch.buffer.ptr,
         @intCast(watch.accepted_len),
-        filter,
+        watch.changes,
         if (watch.recursive) .TRUE else .FALSE,
     );
 }

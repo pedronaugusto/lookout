@@ -77,6 +77,16 @@ none_due_before: Awake = never,
 /// aegis `Limit`, whose zero is a limit of nothing: here zero is the
 /// option's "no ceiling" (a design reason).
 limit: usize,
+/// `Options.kinds`: what else is pushed is dropped. See `pushChosen`.
+kinds: lookout.Kinds = .{},
+/// Whether `kinds` leaves out anything a backend reports unasked. Nothing
+/// below is kept or asked where it does not.
+narrowed: bool = false,
+/// The root of each of the caller's watches, whose going is told whatever was
+/// chosen, where `narrowed`. Borrowed from the watcher, which takes an entry
+/// out before it frees the path. An id not here is one the watcher keeps for
+/// itself, parked on an ancestor, and all of its changes are kept.
+roots: std.array_hash_map.Auto(WatchId, []const u8) = .empty,
 /// Changes queued during add: registration troubles and restored checkpoint
 /// changes. They survive reset and move into the next delivery in flush.
 deferred: std.ArrayList(Deferred),
@@ -324,6 +334,9 @@ pub fn init(options: Options) Batch {
         .index = .empty,
         .held = .empty,
         .limit = options.max_events,
+        .kinds = options.kinds,
+        .narrowed = !(options.kinds.created and options.kinds.modified and options.kinds.removed and
+            options.kinds.renamed and options.kinds.attributes),
         .deferred = .empty,
         .dropped = .empty,
         .revision = 0,
@@ -349,9 +362,24 @@ pub fn deinit(b: *Batch, gpa: Allocator) void {
     b.dropped.deinit(gpa);
     b.aliases.deinit(gpa);
     b.noting.deinit(gpa);
+    b.roots.deinit(gpa);
     var notes = b.takeNotes();
     notes.deinit(gpa);
     b.* = undefined;
+}
+
+/// Keeps the root of the watch `id`, for `tells`. Borrowed until `moveRoot` or
+/// `forgetRoot`.
+pub fn placeRoot(b: *Batch, gpa: Allocator, id: WatchId, root: []const u8) Allocator.Error!void {
+    if (b.narrowed) try b.roots.put(gpa, id, root);
+}
+
+pub fn moveRoot(b: *Batch, id: WatchId, root: []const u8) void {
+    if (b.roots.getPtr(id)) |held| held.* = root;
+}
+
+pub fn forgetRoot(b: *Batch, id: WatchId) void {
+    _ = b.roots.swapRemove(id);
 }
 
 /// Drops every event of the previous window. This is what invalidates the
@@ -432,6 +460,22 @@ pub fn pushDetail(
     if (b.aliases.get(id)) |alias| return b.pushAliased(gpa, io, alias, subject, kind, from, target);
     if (b.noting.contains(id)) b.note(gpa, id, subject, kind, from);
     if (kind == .overflow) b.changes_lost = true;
+    try b.pushChosen(gpa, io, id, subject, kind, from, target);
+}
+
+/// Records a change if its kind is one the caller chose. One it did not is
+/// dropped here, where it cannot outrank one it did in the same window; what
+/// else reads changes, the links and the ignore files, has read it.
+fn pushChosen(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u8, kind: Kind, from: ?[]const u8, target: Target) PushError!void {
+    if (b.narrowed and !b.tells(id, subject, kind, from)) {
+        // Counted, so that the wait ends: the change may be one to the rules
+        // the next is judged by.
+        b.revision += 1;
+        const source = from orelse return;
+        // A rename nobody asked for is the two changes it is made of.
+        if (!path_cmp.eql(source, subject)) try b.pushChosen(gpa, io, id, source, .removed, null, target);
+        return b.pushChosen(gpa, io, id, subject, .created, null, target);
+    }
     const source = if (kind == .renamed and from != null and !path_cmp.eql(subject, from.?)) from else null;
     const replaced_hold: usize = if (source) |path| @intFromBool(b.held.contains(.{ .id = id, .path = path })) else 0;
     if (source) |path| try b.reserveRelease(gpa, id, path);
@@ -439,6 +483,16 @@ pub fn pushDetail(
     // Only a successfully recorded destination ends the source's hold.
     // This applies to native renames and restored deferred changes alike.
     if (source) |path| b.release(gpa, id, path);
+}
+
+/// Whether a change is told: its kind was chosen, or it is one of those told
+/// whatever was. The history's own files are among them, which `sync` waits
+/// for and the caller never sees.
+fn tells(b: *const Batch, id: WatchId, subject: []const u8, kind: Kind, from: ?[]const u8) bool {
+    if (b.kinds.has(kind)) return true;
+    const root = b.roots.get(id) orelse return true;
+    if (from == null and (kind == .removed or kind == .renamed) and path_cmp.eql(root, subject)) return true;
+    return std.mem.startsWith(u8, std.Io.Dir.path.basename(subject), lookout.sync_prefix);
 }
 
 /// Records a change to the directory a followed link leads to as the
@@ -696,15 +750,15 @@ pub fn refilter(
     defer verdicts.deinit(gpa);
     for (b.deferred.items) |pending| {
         if (pending.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, pending.path, pending.kind, pending.from, pending.target));
+        try verdicts.append(gpa, b.chosen(try judge(filter, root, pending.path, pending.kind, pending.from, pending.target)));
     }
     for (b.held.keys(), b.held.values()) |key, entry| {
         if (key.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, key.path, entry.kind, entry.from, entry.target));
+        try verdicts.append(gpa, b.chosen(try judge(filter, root, key.path, entry.kind, entry.from, entry.target)));
     }
     if (!handed_out) for (b.events.items) |event| {
         if (event.id != id) continue;
-        try verdicts.append(gpa, try judge(filter, root, event.path, event.kind, event.from, event.target));
+        try verdicts.append(gpa, b.chosen(try judge(filter, root, event.path, event.kind, event.from, event.target)));
     };
 
     // A rename out of what the watch is about is told with the next
@@ -822,6 +876,16 @@ fn deferGone(b: *Batch, id: WatchId, source: []const u8, target: Target) void {
 /// half of a rename whose other half the filter now excludes as what it is:
 /// a creation of the path, or a removal of its source.
 const Verdict = enum(u8) { keep, drop, created, removed };
+
+/// `verdict`, or `drop` where the half of a rename it keeps is of a kind the
+/// caller did not choose.
+fn chosen(b: *const Batch, verdict: Verdict) Verdict {
+    return switch (verdict) {
+        .keep, .drop => verdict,
+        .created => if (b.kinds.created) .created else .drop,
+        .removed => if (b.kinds.removed) .removed else .drop,
+    };
+}
 
 fn judge(filter: anytype, root: []const u8, subject: []const u8, kind: Kind, from: ?[]const u8, target: Target) CompiledFilter.QueryError!Verdict {
     if (losesBelow(kind, target)) return if (try filter.prunes(root, subject)) .drop else .keep;
@@ -1156,6 +1220,7 @@ fn accounted(source: []const u8, subject: []const u8, from: ?[]const u8) bool {
 /// held came back after the rename, which ended its earlier hold, and what
 /// is held says so.
 fn holdGone(b: *Batch, gpa: Allocator, id: WatchId, source: []u8, was: Held) void {
+    if (!b.kinds.removed) return gpa.free(source);
     if (b.held.contains(.{ .id = id, .path = source })) return gpa.free(source);
     if (b.limit != 0 and b.events.items.len + b.held.count() >= b.limit) {
         b.dropped.putAssumeCapacity(id, {});
@@ -1181,6 +1246,7 @@ fn holdGone(b: *Batch, gpa: Allocator, id: WatchId, source: []u8, was: Held) voi
 /// anew and deletes the old one, and stands. Room for one event, its index
 /// and a dropped watch is the caller's to reserve.
 fn recordGone(b: *Batch, gpa: Allocator, id: WatchId, source: []const u8, target: Target, time: Io.Timestamp, paired: u64) void {
+    if (!b.kinds.removed) return gpa.free(source);
     var gone = source;
     var gone_target = target;
     var gone_time = time;
@@ -2658,4 +2724,78 @@ test "a list longer than the ceiling comes over several windows, and what follow
     try testing.expect(try b.flush(gpa, io));
     try expectEvents("unwatched /w/b\n", &b);
     try expect.equal(@as(usize, 0), b.deferred.items.len);
+}
+
+test "a kind left out never outranks one chosen, and a rename left out is what it is made of" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const cases = [_]struct { lookout.Kinds, []const u8 }{
+        .{ .{}, "created /w/a\nrenamed /w/new < /w/old\nremoved /w/b\nremoved /w\n" },
+        .{ .{ .created = false }, "modified /w/a\nrenamed /w/new < /w/old\nremoved /w/b\nremoved /w\n" },
+        .{ .{ .renamed = false }, "created /w/a\nremoved /w/old\ncreated /w/new\nremoved /w/b\nremoved /w\n" },
+        .{ .{ .renamed = false, .removed = false }, "created /w/a\ncreated /w/new\nmodified /w/b\nremoved /w\n" },
+        // The end of the watch is told whatever was chosen.
+        .{ .{ .created = false, .modified = false, .removed = false, .renamed = false, .attributes = false }, "removed /w\n" },
+    };
+    for (cases) |case| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        var b = Batch.init(.{ .kinds = case[0] });
+        defer b.deinit(gpa);
+        try b.placeRoot(gpa, id, "/w");
+        try b.push(gpa, io, id, "/w/a", .modified, .file);
+        try b.push(gpa, io, id, "/w/a", .created, .file);
+        try b.pushRename(gpa, io, id, "/w/new", "/w/old", .file);
+        try b.push(gpa, io, id, "/w/b", .modified, .file);
+        const before = b.revision;
+        try b.push(gpa, io, id, "/w/b", .removed, .file);
+        // A wait ends for a change that is dropped as well.
+        try testing.expect(b.revision != before);
+        try b.push(gpa, io, id, "/w", .removed, .directory);
+        try expectEvents(case[1], &b);
+    }
+}
+
+test "what no choice covers is told, and what the watcher keeps for itself is kept" {
+    const gpa = testing.allocator;
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b = Batch.init(.{ .kinds = .{ .created = false, .modified = false, .removed = false, .renamed = false, .attributes = false } });
+    defer b.deinit(gpa);
+    const id: WatchId = .fromRaw(0);
+    try b.placeRoot(gpa, id, "/w");
+    try b.push(gpa, io, id, "/w/there", .existing, .file);
+    try b.push(gpa, io, id, "/w/hole", .unwatched, .directory);
+    try b.push(gpa, io, id, "/w/" ++ lookout.sync_prefix ++ "1-0", .created, .file);
+    try b.push(gpa, io, id, "/w/a", .created, .file);
+    // Parked on an ancestor under an id that is no watch's.
+    try b.push(gpa, io, .fromRaw(1), "/w/next", .created, .directory);
+    try b.push(gpa, io, id, "/w", .overflow, .directory);
+    try expectEvents("existing /w/there\nunwatched /w/hole\ncreated /w/.lookout-sync-1-0\ncreated /w/next\noverflow /w\n", &b);
+}
+
+test "a refilter keeps no half of a rename of a kind that was not chosen" {
+    const gpa = testing.allocator;
+    const Without = struct {
+        name: []const u8,
+
+        pub fn excludes(w: @This(), _: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return std.mem.eql(u8, subject, w.name);
+        }
+        pub fn prunes(w: @This(), root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
+            return w.excludes(root, subject);
+        }
+    };
+    const id: WatchId = .fromRaw(0);
+    for ([_][]const u8{ "/w/new", "/w/old" }) |name| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        var b = Batch.init(.{ .kinds = .{ .created = false, .removed = false } });
+        defer b.deinit(gpa);
+        try b.placeRoot(gpa, id, "/w");
+        try b.pushRename(gpa, io, id, "/w/new", "/w/old", .file);
+        try b.refilter(gpa, id, "/w", Without{ .name = name }, false);
+        _ = try b.flush(gpa, io);
+        try expect.equal(@as(usize, 0), b.events.items.len);
+    }
 }

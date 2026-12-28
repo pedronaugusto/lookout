@@ -84,11 +84,15 @@ above: std.array_hash_map.Auto(i32, std.ArrayList(WatchId)) = .empty,
 /// How many entries each watched directory holds, against
 /// `@import("../options.zig").Options.max_dir_entries`.
 budget: Budget,
-/// What every kernel watch is registered with: `base_mask`, plus
-/// `IN_CLOSE_WRITE` when `@import("../options.zig").Options.report_closes` asked for it.
-/// Kept rather than recomputed, because every `register` needs it and
-/// the kernel is not asked for events nobody wants.
+/// What every kernel watch is registered with: `base_mask`, and what
+/// `@import("../options.zig").Options.kinds` chose of `IN_MODIFY`, `IN_ATTRIB` and
+/// `IN_CLOSE_WRITE`. The kernel is not asked for events nobody wants. A filter
+/// that reads ignore files wants every write (`heedRules`), and then every
+/// watch from there on is registered for them: a followed link's does not say
+/// whose filter its changes are judged by.
 mask: u32,
+/// Whether `mask` holds writes only for the ignore files.
+widened: bool = false,
 /// The `IN_MOVED_FROM` halves of renames whose `IN_MOVED_TO` has not
 /// arrived, keyed by the cookie the kernel pairs them with. Paths owned
 /// here.
@@ -180,11 +184,14 @@ const Holder = struct {
     wd: i32,
 };
 
-/// Everything lookout asks the kernel to report. `IN.EXCL_UNLINK` keeps a
+/// What lookout asks the kernel to report of every path. `IN.EXCL_UNLINK` keeps a
 /// still-open but unlinked file from producing events nobody can act on;
 /// `IN.DONT_FOLLOW` keeps a symbolic link from silently widening a watch.
-const base_mask: u32 = linux.IN.CREATE | linux.IN.DELETE | linux.IN.MODIFY |
-    linux.IN.ATTRIB | linux.IN.MOVED_FROM | linux.IN.MOVED_TO |
+///
+/// What says that a name came or went, which lookout keeps its registrations
+/// by, and so asks for whatever the caller chose.
+const base_mask: u32 = linux.IN.CREATE | linux.IN.DELETE |
+    linux.IN.MOVED_FROM | linux.IN.MOVED_TO |
     linux.IN.DELETE_SELF | linux.IN.MOVE_SELF |
     linux.IN.EXCL_UNLINK | linux.IN.DONT_FOLLOW;
 
@@ -218,12 +225,26 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Inotify 
         .wds = .empty,
         .places = .empty,
         .budget = .init(gpa, options.max_dir_entries),
-        .mask = if (options.report_closes)
-            base_mask | linux.IN.CLOSE_WRITE
-        else
-            base_mask,
+        .mask = maskOf(options.kinds),
         .pending_renames = .empty,
     };
+}
+
+/// What the kernel is asked for a watcher that tells `kinds`.
+fn maskOf(kinds: lookout.Kinds) u32 {
+    var mask = base_mask;
+    if (kinds.modified) mask |= linux.IN.MODIFY;
+    if (kinds.attributes) mask |= linux.IN.ATTRIB;
+    if (kinds.closed) mask |= linux.IN.CLOSE_WRITE;
+    return mask;
+}
+
+/// Asks for writes from here on where `filter` reads ignore files: a write to
+/// one is a change to its rules, whatever the caller chose to be told.
+fn heedRules(n: *Inotify, filter: *const CompiledFilter) void {
+    if (filter.ignore_files == null or n.mask & linux.IN.MODIFY != 0) return;
+    n.mask |= linux.IN.MODIFY;
+    n.widened = true;
 }
 
 /// Closes the descriptors and releases every watch.
@@ -291,6 +312,7 @@ pub fn add(
     // A watch the kernel only half accepted is worse than none: it would
     // report a fraction of a tree and look like a quiet one.
     errdefer n.removeWatchDescriptors(id, n.watches.getPtr(id).?);
+    n.heedRules(&n.watches.getPtr(id).?.filter);
 
     _ = try n.register(id, abs_path, .of(stat.kind));
     if (stat.kind == .directory) {
@@ -421,6 +443,8 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 
     // A watch that has stopped holds nothing, its root included, and a new
     // filter does not start it again.
+    n.heedRules(&watch.filter);
+    if (n.widened) n.widen(id, watch);
     if (watch.recursive and watch.target == .directory and n.rootDescriptor(id) != null) {
         try n.coverTree(io, id, watch.root, .{ .counted = true }, batch);
     }
@@ -439,6 +463,15 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     for (rejected.items) |place| n.releaseAt(place, id);
     n.budget.release(*const Inotify, stillCounted, watch.root, n);
     previous.deinit();
+}
+
+/// Has the kernel say of the root of `watch` what is asked for now, as
+/// `coverTree` does for each directory below it.
+fn widen(n: *Inotify, id: WatchId, watch: *const Watch) void {
+    const held = n.rootDescriptor(id) orelse return;
+    // glint-ignore: Z026 -- a root that is not at its name any more has a record of that to be read
+    const found = n.kernelWatch(watch.root, n.mask | linux.IN.MASK_ADD) catch return;
+    if (found != held) n.letGo(found);
 }
 
 /// Makes what the watch `id` has registered what its tree holds now, after
@@ -1045,8 +1078,8 @@ fn emit(n: *Inotify, io: Io, change: Change, paired: bool, batch: *Batch) contra
     if (change.modified) {
         try batch.push(n.gpa, io, change.watch, change.path, .modified, target);
     }
-    // Only asked for when `@import("../options.zig").Options.report_closes` is set, so a
-    // watcher that did not ask never sees one of these.
+    // Only asked for when `@import("../options.zig").Options.kinds` chose it, so a
+    // watcher that did not never sees one of these.
     if (change.closed) {
         try batch.push(n.gpa, io, change.watch, change.path, .closed, target);
     }
@@ -1265,8 +1298,12 @@ fn lose(n: *Inotify, io: Io, id: WatchId, subject: []const u8, why: lookout.Refu
 fn register(n: *Inotify, id: WatchId, watched: []const u8, target: Target) contract.AddError!bool {
     // What was a directory when it was listed or reported can be a file by
     // now, and is then not what was meant.
-    const only: u32 = if (target == .directory) linux.IN.ONLYDIR else 0;
-    const wd = try n.kernelWatch(watched, n.mask | only);
+    // Only a root is a file, and its link count is what says that its name
+    // went while a process has it open: see `unlinked`.
+    const only: u32 = if (target == .directory) linux.IN.ONLYDIR else linux.IN.ATTRIB;
+    // Added to what is asked of the object already, which may be a watched
+    // file under another name.
+    const wd = try n.kernelWatch(watched, n.mask | only | linux.IN.MASK_ADD);
     const holder: Holder = .{ .watch = id, .wd = wd };
 
     // The kernel returns the existing descriptor when the same inode is
@@ -1347,7 +1384,9 @@ fn kernelWatch(n: *const Inotify, subject: []const u8, mask: u32) contract.AddEr
 /// Whether `subject` still leads to what `wd` watches, which only the
 /// kernel can say. Yes when it cannot be asked: what is held stays held.
 fn leadsTo(n: *const Inotify, subject: []const u8, wd: i32) bool {
-    const found = n.kernelWatch(subject, n.mask) catch |err| return switch (err) {
+    // Everything a descriptor is held for asks for as much, so one that is
+    // held goes on as it is.
+    const found = n.kernelWatch(subject, linux.IN.DELETE | linux.IN.DONT_FOLLOW | linux.IN.MASK_ADD) catch |err| return switch (err) {
         // The last is a directory that would take a watch of its own.
         error.FileNotFound, error.NotDir, error.WatchLimitReached => false,
         else => true,

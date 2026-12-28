@@ -1755,7 +1755,7 @@ test "a finished write is reported where the backend is told about it" {
         var f = try Fixture.initOptions(.{
             .backend = backend,
             .poll_interval = .fromMilliseconds(20),
-            .report_closes = true,
+            .kinds = .{ .closed = true },
         });
         defer f.deinit();
         try f.write("a.txt", "one");
@@ -4425,5 +4425,52 @@ test "an add that runs out of memory tells nothing of what it had listed" {
                 try expect.equal(@as(usize, 0), watcher.batch.deferred.items.len);
             }
         }
+    }
+}
+
+test "only the chosen kinds are told, of a file made, written and removed" {
+    const chosen = [_]lookout.Kinds{
+        .{ .created = false, .removed = false, .renamed = false, .attributes = false },
+        .{ .modified = false, .removed = false, .renamed = false, .attributes = false },
+        .{ .created = false, .modified = false, .renamed = false, .attributes = false },
+    };
+    for (backends) |backend| for (chosen) |kinds| {
+        var f = try Fixture.initOptions(.{ .backend = backend, .poll_interval = .fromMilliseconds(20), .kinds = kinds });
+        defer f.deinit();
+        try f.write("a.txt", "one");
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true });
+        try f.settle();
+
+        try f.write("made.txt", "one");
+        try f.write("a.txt", "one and two");
+        var told = try Told.all(&f);
+        defer told.deinit();
+        try f.tmp.dir.deleteFile(std.testing.io, "a.txt");
+        var after = try Told.all(&f);
+        defer after.deinit();
+        for ([_]*const Told{ &told, &after }) |t| {
+            for (t.paths.values()) |seen| for (seen.items) |kind| try std.testing.expect(kinds.has(kind));
+        }
+        if (kinds.created) try std.testing.expect((try told.of(&f, "made.txt")).len != 0);
+        if (kinds.modified) try std.testing.expect((try told.of(&f, "a.txt")).len != 0);
+        if (kinds.removed) try std.testing.expect((try after.of(&f, "a.txt")).len != 0);
+    };
+}
+
+test "a watched path that goes ends its watch out loud, whatever was chosen" {
+    for (backends) |backend| {
+        var f = try Fixture.initOptions(.{
+            .backend = backend,
+            .poll_interval = .fromMilliseconds(20),
+            .kinds = .{ .created = false, .removed = false, .renamed = false, .attributes = false },
+        });
+        defer f.deinit();
+        try f.write("a.txt", "one");
+        const file = try f.path("a.txt");
+        defer std.testing.allocator.free(file);
+        _ = try wait.add(&f.watcher, f.io, file, .{});
+        try f.settle();
+        try f.tmp.dir.deleteFile(std.testing.io, "a.txt");
+        try f.expectEvent("a.txt", .removed);
     }
 }

@@ -239,7 +239,7 @@ pub fn refiltered(h: *ChangeLog, io: Io, id: WatchId) void {
 
 /// The name of every file `sync` writes, before its number.
 fn cookiePrefix(h: *const ChangeLog, buffer: *[32]u8) []const u8 {
-    return std.mem.print(buffer, ".lookout-sync-{x:0>16}-", .{h.epoch}) catch aegis.assert.never("the prefix is 30 bytes, which fit in 32");
+    return std.mem.print(buffer, types.sync_prefix ++ "{x:0>16}-", .{h.epoch}) catch aegis.assert.never("the prefix is 30 bytes, which fit in 32");
 }
 
 /// Whether `event` is about one of `sync`'s files, whatever became of its

@@ -53,7 +53,9 @@ fn writeReported(w: *Watcher, io: std.Io, dir: std.Io.Dir, root: []const u8, nam
 test "a .gitignore added, changed and removed under a live watch admits and drops the right trees" {
     const gpa = testing.allocator;
     const io = testing.io;
-    for (wait.backends) |backend| {
+    // The rules are read again whether or not a write is told.
+    const chosen = [_]lookout.Kinds{ .{}, .{ .modified = false, .attributes = false } };
+    for (wait.backends) |backend| for (chosen) |kinds| {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         try tmp.dir.createDirPath(io, "build");
@@ -61,7 +63,7 @@ test "a .gitignore added, changed and removed under a live watch admits and drop
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(root);
 
-        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20), .kinds = kinds });
         defer watcher.deinit(io);
         const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
         try wait.drain(&watcher, io);
@@ -89,7 +91,7 @@ test "a .gitignore added, changed and removed under a live watch admits and drop
         try expectWrite(&watcher, io, tmp.dir, root, "removed", "build/d.txt", true);
         try expectWrite(&watcher, io, tmp.dir, root, "removed", "kept/d.txt", true);
         try expect.equal(@as(usize, 0), watcher.unreadIgnoreFiles(id).len);
-    }
+    };
 }
 
 test "a file that is there is matched once, and every path is answered as when its kind is not known" {

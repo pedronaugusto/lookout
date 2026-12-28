@@ -53,6 +53,8 @@ tree: Tree,
 /// this table still needs registration, even after its creation was scanned.
 registrations: std.array_hash_map.Auto(Tree.NodeId, Registration),
 retry_registration: bool = false,
+/// What the kernel is asked of each path. See `every_note`.
+interest: u32 = every_note,
 
 /// EV_CLEAR has already removed these flags from the kernel queue.
 /// Keep the delivery and its position across a reporting attempt that ran
@@ -97,8 +99,11 @@ const Registration = struct {
 };
 
 /// Everything `EVFILT_VNODE` can report. lookout asks for all of it and
-/// decides what to do with each bit when it arrives.
-const interest: u32 = std.c.NOTE.DELETE | std.c.NOTE.WRITE | std.c.NOTE.EXTEND |
+/// decides what to do with each bit when it arrives, but for changes of
+/// metadata that nobody chose: `Options.kinds`. A write is asked for whatever
+/// was chosen, being how a directory says that its entries changed and an
+/// ignore file that the rules did.
+const every_note: u32 = std.c.NOTE.DELETE | std.c.NOTE.WRITE | std.c.NOTE.EXTEND |
     std.c.NOTE.ATTRIB | std.c.NOTE.LINK | std.c.NOTE.RENAME | std.c.NOTE.REVOKE;
 
 /// How many events one `kevent` call collects. A larger batch costs a
@@ -133,6 +138,7 @@ pub fn init(gpa: Allocator, _: Io, options: Options) contract.InitError!Kqueue {
         .kq = rc,
         .tree = .init(gpa, options.max_dir_entries, true),
         .registrations = .empty,
+        .interest = if (options.kinds.attributes) every_note else every_note & ~@as(u32, std.c.NOTE.ATTRIB),
     };
     // A file's descriptor is this backend's, and goes with its node.
     k.tree.keeps_dropped = true;
@@ -417,7 +423,7 @@ fn attach(k: *const Kqueue, id: Tree.NodeId, target: posix.fd_t) posix.E {
         // EV_CLEAR: report the flags accumulated since the last read
         // and then reset them, so a quiet file does not keep waking us.
         .flags = std.c.EV.ADD | std.c.EV.CLEAR,
-        .fflags = interest,
+        .fflags = k.interest,
         .data = 0,
         // A C/OS boundary: the kernel hands this back with the event.
         .udata = id.raw(),

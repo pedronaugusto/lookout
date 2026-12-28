@@ -1643,3 +1643,37 @@ test "a failed allocation leaves the same registrations by path as by descriptor
         try testing.expect(after != 0);
     }
 }
+
+test "a file that loses its name while it is open ends its watch, metadata not chosen, and what another watch asked stays asked" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    const file = try tmp.dir.realPathFileAlloc(io, "a.txt", gpa);
+    defer gpa.free(file);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify, .kinds = .{ .attributes = false } });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, file, .{});
+    const root = std.Io.Dir.path.dirname(file).?;
+    _ = try watcher.add(io, root, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+
+    // The kernel says that the file has one name less, and no more than that
+    // for as long as it is open (inotify(7), IN_ATTRIB).
+    const held = try tmp.dir.openFile(io, "a.txt", .{});
+    defer held.close(io);
+    try tmp.dir.setFilePermissions(io, "a.txt", .fromMode(0o600), .{});
+    try tmp.dir.deleteFile(io, "a.txt");
+    var ended = false;
+    var pace: wait.Pace = try .start(&watcher);
+    defer pace.end();
+    while (try pace.until(ended)) {
+        for (try pace.poll(io, ms(200))) |event| {
+            try testing.expect(event.kind != .attributes);
+            if (event.kind == .removed and std.mem.eql(u8, event.path, file)) ended = true;
+        }
+    }
+    try wait.seen(&watcher, ended);
+}

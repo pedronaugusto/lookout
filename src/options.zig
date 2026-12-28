@@ -66,18 +66,33 @@ pub const Options = struct {
     /// takes over from `settle`, and `poll` returns as soon as a
     /// window closes rather than collecting for `latency` more.
     debounce: Io.Duration = .zero,
-    /// Report `Kind.closed` when a file that was open for writing is
-    /// closed. Off by default.
+    /// Which ordinary changes to tell. By default all but `closed`. It is the
+    /// watcher's and not a watch's: watches share what the kernel is asked,
+    /// and one window merges what each of them sees.
     ///
-    /// Only `inotify` is told this, and `reportsCloses` says so; asking
-    /// for it on a backend that cannot tell costs nothing and changes
-    /// nothing. Where it can, the kernel is asked for `IN_CLOSE_WRITE`
-    /// as well, and a path that was written and then closed inside one
-    /// coalescing window reports `closed` rather than `modified` --
-    /// which is the point, and is also why this is a choice rather than
-    /// the default: a program that only wants to know a path changed
-    /// should not have to learn a second kind meaning the same thing.
-    report_closes: bool = false,
+    /// A kind left out is dropped before the window merges, so a file made
+    /// and then written is `modified` to a watcher that chose only that,
+    /// where the system says both. `settle` and `debounce` hold what was
+    /// chosen, and `history` keeps it.
+    ///
+    /// The kernel is asked for less where it can be. `inotify` is asked for
+    /// writes, closes and metadata only where they are chosen, but for the
+    /// writes of a watcher that reads ignore files, which are changes to its
+    /// rules, and for the metadata of a watched file, which is how its removal
+    /// is learned. `kqueue` and `windows` are asked for metadata only where it
+    /// is chosen. Every other kind is asked for whatever is chosen, being how
+    /// lookout knows what to watch, and so is everything on `fsevents`, which
+    /// takes no such choice, and on `poll`, which has nobody to ask: there the
+    /// changes are read and dropped.
+    ///
+    /// Told whatever is chosen: `Kind.overflow` and `Kind.unwatched`,
+    /// `Kind.existing` where a watch asks for it, and the watched path itself
+    /// removed or moved, which ends its watch.
+    ///
+    /// Choose with an eye to what the backend says. A rename is `removed` and
+    /// `created` where `pairsRenames` is false, and `windows` tells a change
+    /// of metadata as `modified`.
+    kinds: types.Kinds = .{},
     /// How much change may accumulate between two polls, in bytes, on
     /// the backends that are handed a buffer and find the changes in it.
     /// Zero, the default, is each backend's own. It is an aegis byte

@@ -9,10 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `lookout.Kind` takes in `existing`. A `switch` over every member names it too; a watch that does not ask for it never tells one.
+- `lookout.Watcher.Options.report_closes` is gone: write `.kinds = .{ .closed = true }`.
 
 ### Added
 
 - `lookout.Watcher.AddOptions.existing`: a watch tells every path that is there, as `Kind.existing`, before any change, and nothing made, changed or removed while it was being added is left out.
+- `lookout.Watcher.Options.kinds` and `lookout.Kinds`: which changes a watcher tells. `inotify` is asked for writes, closes and metadata, and `kqueue` and Windows for metadata, only where they are chosen; the rest is dropped before it can outrank a chosen kind in the same window.
 
 ### Fixed
 

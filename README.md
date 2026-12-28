@@ -121,6 +121,20 @@ contents to stop changing. `debounce` holds ordinary changes until the path is q
 and reports the last kind; it takes precedence over the other windows. Overflow and
 unwatched notices bypass these waits.
 
+`Options.kinds` chooses which changes are told, `.{ .attributes = false }` for one that
+does not care for permissions and times. By default it is all but `closed`, which only
+`inotify` can tell (`reportsCloses`). A rename left out is a removal and a creation, a
+loss is told whatever was chosen, and so is a watched path that goes, since its watch ends
+with it. Where a kind is *asked*, the kernel is asked for it only if it is chosen; where it
+is *dropped*, the change is read all the same and goes no further:
+
+| Kind | `inotify` | `kqueue` | `windows` | `fsevents`, `poll` |
+| --- | --- | --- | --- | --- |
+| `attributes` | asked | asked | asked, told as `modified` | dropped |
+| `modified` | asked | dropped | dropped | dropped |
+| `closed` | asked | never told | never told | never told |
+| `created`, `removed`, `renamed` | dropped | dropped | dropped | dropped |
+
 A path the system will not have read does not fail `poll`, and every other watch goes
 on. One that is gone, or not the process's to read, is reported `unwatched` once,
 against its own watch, and `Event.refusal` says why: a path that is gone, one that

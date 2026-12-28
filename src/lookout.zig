@@ -162,7 +162,7 @@ pub const reportsRootMove = @import("types.zig").reportsRootMove;
 /// paused. FSEvents, `kqueue`, `ReadDirectoryChangesW` and a listing
 /// comparison all see writes and none of them sees a close.
 ///
-/// This is why `Watcher.Options.report_closes` is off by default and why this
+/// This is why `Kinds.closed` is off by default and why this
 /// predicate exists beside it: a kind that silently means nothing on
 /// four backends out of five is worse than no kind at all. A program
 /// that wants the end of a write everywhere uses `Watcher.Options.settle`,
@@ -238,6 +238,9 @@ pub const WatchId = @import("types.zig").WatchId;
 /// A loss notice clears any held change on that path; later changes in
 /// the same batch cannot start another hold there.
 pub const Kind = @import("types.zig").Kind;
+
+/// Which ordinary changes a watcher tells: `Watcher.Options.kinds`.
+pub const Kinds = @import("types.zig").Kinds;
 
 /// What an event's path is, where the backend knows.
 pub const Target = @import("types.zig").Target;
@@ -652,6 +655,8 @@ pub const Watcher = struct {
             .identity_override = options.identity,
         });
         errdefer _ = w.table.swapRemove(id);
+        try w.batch.placeRoot(w.gpa, id, owned);
+        errdefer w.batch.forgetRoot(id);
         const queued = w.batch.deferred.items.len;
         errdefer w.batch.takeBack(w.gpa, queued);
         // The path itself, first; what is below it is the backend's to tell,
@@ -783,6 +788,8 @@ pub const Watcher = struct {
             .identity_override = options.identity,
         });
         errdefer _ = w.table.swapRemove(id);
+        try w.batch.placeRoot(w.gpa, id, owned);
+        errdefer w.batch.forgetRoot(id);
         p.* = .{
             .id = id,
             .target = target,
@@ -1160,6 +1167,7 @@ pub const Watcher = struct {
         const held = w.table.getPtr(id).?;
         w.gpa.free(held.path);
         held.path = root.held;
+        w.batch.moveRoot(id, root.held);
         if (root.history) |copy| w.history.?.rerooted(io, id, copy);
     }
 
@@ -1258,6 +1266,7 @@ pub const Watcher = struct {
             w.destroyPending(p);
             break;
         }
+        w.batch.forgetRoot(id);
         // Last: the pending watch's filter shares the watch's reading of
         // its ignore files.
         if (removed) |*entry| w.release(io, &entry.value);
@@ -1762,7 +1771,8 @@ pub const Watcher = struct {
     /// and every clock once the watch has stopped (its root removed or
     /// moved) or has a hole (`Kind.unwatched`). Any thread may ask.
     ///
-    /// It answers for what `poll` has handed out. A change the kernel has
+    /// It answers for what `poll` has handed out, and so for the kinds
+    /// `Options.kinds` chose. A change the kernel has
     /// not delivered yet, or `poll` still holds or is coalescing, is not in
     /// it: `sync` first, for an answer that reaches the question.
     pub fn since(w: *const Watcher, io: Io, arena: Allocator, id: WatchId, from: Clock) Allocator.Error!?Changes {
