@@ -1009,7 +1009,7 @@ pub const Watcher = struct {
     /// Whether the path `p` waits for is there. One that cannot be looked at
     /// for the moment is not, and is looked for again: `putOff`.
     fn appeared(w: *Watcher, io: Io, p: *Pending, target: []const u8) PollError!bool {
-        _ = Io.Dir.cwd().statFile(io, target, .{}) catch |err| {
+        _ = identity.look(io, target) catch |err| {
             if (err == error.Canceled) return error.Canceled;
             if (!refusal.lasts(err)) try w.putOff(io, p);
             return false;

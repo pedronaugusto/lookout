@@ -211,10 +211,18 @@ pub fn existingPrefix(io: std.Io, path: []const u8) std.Io.Cancelable!?[]const u
     }
 }
 
+/// What `path`, one a caller gave, leads to. `access` is asked first: it has an error on every system for a name longer
+/// than the file system's names may be, and std's stat has not.
+pub fn look(io: std.Io, path: []const u8) (std.Io.Dir.AccessError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.access(io, path, .{});
+    return cwd.statFile(io, path, .{});
+}
+
 /// Whether `path` is there. Whatever stops a look at it is its absence, but
 /// a cancel, which is the caller's.
 pub fn exists(io: std.Io, path: []const u8) std.Io.Cancelable!bool {
-    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+    _ = look(io, path) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return false,
     };
@@ -228,9 +236,27 @@ fn unmeasured(io: std.Io, err: std.Io.Dir.OpenError) Capabilities {
 }
 
 fn directoryPath(io: std.Io, path: []const u8) []const u8 {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+    const stat = look(io, path) catch |err| {
         if (err == error.Canceled) io.recancel();
         return path;
     };
     return if (stat.kind == .directory) path else std.Io.Dir.path.dirname(path) orelse path;
+}
+
+test "a name longer than any is not there, and never reaches a stat" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gpa = std.testing.allocator;
+    const here = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(here);
+    const past: [256]u8 = @splat('n');
+    const long = try std.Io.Dir.path.join(gpa, &.{ here, &past });
+    defer gpa.free(long);
+    // A stat would be a cancel.
+    const faults = try @import("shakedown").FaultIo.init(gpa, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }} });
+    defer faults.deinit();
+    try std.testing.expect(!try exists(faults.io(), long));
+    try std.testing.expectError(error.Canceled, exists(faults.io(), here));
+    try std.testing.expectEqualStrings(here, (try existingPrefix(io, long)).?);
 }
