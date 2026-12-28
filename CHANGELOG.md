@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On Windows, a read that ends in the moment it is posted is reported. Its changes were dropped and no further read was posted, so the watch said nothing ever after.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 
 ## [0.10.1] - 2026-12-27

@@ -242,6 +242,16 @@ pub const Watch = struct {
         return kept.failure.? == .CANCELLED;
     }
 
+    /// Ends the hold on the completion that was reported, the next read
+    /// posted. A read that ended at once has left its own in the place of that
+    /// one, which is the next to report.
+    fn postedNext(watch: *Watch) void {
+        if (watch.request.outstanding) watch.completion = null;
+        watch.reported = false;
+        watch.cursor = null;
+        watch.unarmed = false;
+    }
+
     /// The directory the reads are posted on: `root`, or its parent
     /// for a watch on a file.
     fn dir(watch: *const Watch) []const u8 {
@@ -800,12 +810,7 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
     }
     // rearm may discard the watch; keep no reference to it afterwards.
     const armed = try w.rearm(io, watch, batch);
-    if (armed) {
-        watch.completion = null;
-        watch.reported = false;
-        watch.cursor = null;
-        watch.unarmed = false;
-    }
+    if (armed) watch.postedNext();
 }
 
 /// Whether a read that ended in `status` ended because the directory it was
@@ -1383,6 +1388,23 @@ test "extended records refused at a read's end cut it short however often it is 
     try std.testing.expect(!watch.cutShort());
     watch.completion = .{ .transferred = 0, .failure = null };
     try std.testing.expect(!watch.cutShort());
+}
+
+test "a read that ends as it is posted is the next to report" {
+    var watch = readWatch();
+    watch.reported = true;
+    watch.unarmed = true;
+    // What `arm` leaves where the call did not stay outstanding.
+    watch.completion = .{ .transferred = 24, .failure = null };
+    watch.postedNext();
+    try expect.equal(@as(u32, 24), watch.completion.?.transferred);
+    try std.testing.expect(!watch.reported and !watch.unarmed);
+
+    // One that did leaves the completion that was reported.
+    watch.reported = true;
+    watch.request.outstanding = true;
+    watch.postedNext();
+    try std.testing.expect(watch.completion == null and !watch.reported);
 }
 
 test "a failed Windows removal transfer keeps its held path" {
