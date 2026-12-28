@@ -430,3 +430,44 @@ test "a watch outlives the thread that added it" {
     }
     try wait.seen(&watcher, found);
 }
+
+test "a removed entry is told as what it was, and as unknown where the plain records are all there is" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]bool{ true, false }) |extended| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "dir");
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+        defer watcher.deinit(io);
+        const w = &watcher.impl.windows;
+        // The scratch directory is on NTFS, which writes them, on a system that has them.
+        if (w.extended == null) return error.SkipZigTest;
+        if (!extended) w.extended = null;
+        _ = try watcher.add(io, root, .{});
+        try wait.drain(&watcher, io);
+
+        try tmp.dir.deleteDir(io, "dir");
+        try tmp.dir.deleteFile(io, "file");
+        var dir: ?Target = null;
+        var file: ?Target = null;
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(dir != null and file != null)) {
+            for (try pace.poll(io, ms(200))) |event| {
+                if (event.kind != .removed) continue;
+                const name = std.Io.Dir.path.basename(event.path);
+                if (std.mem.eql(u8, name, "dir")) dir = event.target;
+                if (std.mem.eql(u8, name, "file")) file = event.target;
+            }
+        }
+        try wait.seen(&watcher, dir != null and file != null);
+        try expect.equal(if (extended) Target.directory else .unknown, dir.?);
+        try expect.equal(if (extended) Target.file else .unknown, file.?);
+    }
+}

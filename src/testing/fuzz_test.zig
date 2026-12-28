@@ -117,7 +117,7 @@ test "the ReadDirectoryChangesW chain decodes or says why" {
     try shakedown.check(testing.allocator, {}, fuzzWindows, .{});
 }
 
-fn writeWindows(s: *Source, out: []u8) usize {
+fn writeWindows(comptime layout: windows_records.Layout, s: *Source, out: []u8) usize {
     var name: [24]u8 = undefined;
     // An even length, because a whole number of UTF-16 code units is
     // what the kernel writes; the fuzzer reaches the odd ones by
@@ -125,28 +125,42 @@ fn writeWindows(s: *Source, out: []u8) usize {
     const name_len = gen.bytesInto(s, &name).len / 2 * 2;
     return windows_records.encode(
         out,
-        gen.int(s, u3),
-        name[0..name_len],
+        layout,
+        .{ .action = gen.int(s, u3), .name = name[0..name_len], .attributes = gen.int(s, u32), .tag = gen.int(s, u32) },
         s.chance(750_000),
     );
 }
 
+fn writeWindowsPlain(s: *Source, out: []u8) usize {
+    return writeWindows(.plain, s, out);
+}
+
+fn writeWindowsExtended(s: *Source, out: []u8) usize {
+    return writeWindows(.extended, s, out);
+}
+
 fn fuzzWindows(_: void, c: *Case) !void {
+    try fuzzWindowsLayout(.plain, writeWindowsPlain, c);
+    try fuzzWindowsLayout(.extended, writeWindowsExtended, c);
+}
+
+fn fuzzWindowsLayout(layout: windows_records.Layout, comptime write: fn (*Source, []u8) usize, c: *Case) !void {
     const s = c.source;
     const gpa = testing.allocator;
     var buffer: [buffer_len]u8 = undefined;
-    const bytes = buffer[0..splice(s, &buffer, 64, writeWindows)];
+    const bytes = buffer[0..splice(s, &buffer, 128, write)];
 
-    var it = windows_records.iterate(bytes);
+    var it = windows_records.iterate(bytes, layout);
     var seen: usize = 0;
     while (true) {
         const record = (it.next() catch |err| switch (err) {
             error.TruncatedRecord, error.OddNameLength, error.OverlappingRecords => break,
         }) orelse break;
         seen += 1;
-        try testing.expect(seen <= bytes.len / windows_records.header_len);
+        try testing.expect(seen <= bytes.len / layout.headerLen());
         try testing.expect(inside(bytes, record.name));
         try testing.expect(record.name.len % 2 == 0);
+        if (layout == .plain) try testing.expect(record.kind() == null);
 
         const name = try record.wtf8Alloc(gpa);
         defer gpa.free(name);

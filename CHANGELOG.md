@@ -18,6 +18,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `lookout.Watcher.Options.poll_contents`: files up to this size are compared by content on every scan of a polled watch, for a file system whose times do not say that a file was written.
 - `lookout.Watcher.Options.kinds` and `lookout.Kinds`: which changes a watcher tells. `inotify` is asked for writes, closes and metadata, and `kqueue` and Windows for metadata, only where they are chosen; the rest is dropped before it can outrank a chosen kind in the same window.
 
+### Changed
+
+- On Windows 10 1709 and later, `removed` of an entry in a watched directory says whether it was a file or a directory, where the file system says so. It was `Target.unknown`. What a changed entry is comes with its record and no longer costs a `stat`. The records are longer, and the default of `Options.buffer_bytes` there is 128 KiB, twice what it was.
+
 ### Fixed
 
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.

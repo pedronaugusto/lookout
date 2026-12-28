@@ -380,8 +380,8 @@ test "a burst of renames is paired across the reads it is split over" {
     // a record with holes and no claim to make about it. inotify's queue
     // is counted in events, sixteen thousand by default, and these eight
     // hundred do not reach it. The buffer Windows keeps between two reads
-    // is the size of the read's, 64 KiB by default, and the records of
-    // the whole burst come to under 32 KiB. Neither depends on how busy
+    // is the size of the read's, 128 KiB by default, and the records of
+    // the whole burst come to under 96 KiB. Neither depends on how busy
     // the machine is, so neither loses any of it.
     //
     // FSEvents does. fseventsd, between the kernel and every client,

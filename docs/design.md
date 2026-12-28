@@ -48,7 +48,7 @@ every production source has exactly one place in that list, and gantry's lint
 fails a source that imports upward or has none.
 
 The decoders of bytes someone else wrote (the `inotify` read, the
-`FILE_NOTIFY_INFORMATION` chain, an FSEvents delivery) are files of their own,
+chain `ReadDirectoryChangesW` leaves, an FSEvents delivery) are files of their own,
 compiled on every target. A parser is fuzzed, and a decoder that only exists on
 one operating system can only be fuzzed there, which for a backend whose host is
 a CI runner would be nowhere a change is written.
@@ -389,7 +389,9 @@ the next wait one early return that the loop absorbs.
 - **Windows says what a removed entry was, where it can.** The directory read
   asks for the extended records, which carry the entry's attributes, and takes
   the plain ones on a system that has no such call or a file system that refuses
-  it. Both layouts are decoded by one walk, compiled and fuzzed everywhere.
+  it. Both layouts are decoded by one walk, compiled and fuzzed everywhere. An
+  extended record saves the `stat` every record cost before, and is longer, so
+  the buffer is twice what it was by default and holds about as many.
 
 ### Answering a loss
 

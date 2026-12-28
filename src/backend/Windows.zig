@@ -75,13 +75,16 @@ budget: Budget,
 /// told, for the wait since the last read may have been long. A record about
 /// a directory needs no forgetting here: a read's records were all written
 /// before it ended, so what one of them did to a directory was done before
-/// the directory is asked. Nor does a record say it is about a directory.
+/// the directory is asked.
 names: identity.Last = .{},
 /// `@import("../options.zig").Options.buffer_bytes`, clamped and rounded to what
 /// `ReadDirectoryChangesW` will take. See `bounds`.
 buffer_len: usize,
 /// What every read asks for. See `base_changes`.
 changes_asked: u32,
+/// The call that has the kernel say what each entry is, where this system has
+/// it. See `Watch.extended`.
+extended: ?*const c.NotifyEx = null,
 
 /// What `@import("../options.zig").Options.buffer_bytes` may ask for here.
 ///
@@ -89,12 +92,13 @@ changes_asked: u32,
 /// and require an overflow notice and a rescan. The ceiling is a size
 /// past which the call is a bad idea
 /// rather than a refusal: the buffer is non-paged pool while a read is
-/// outstanding, one per watch. The default is what a network share will
-/// take, which is the one size that works everywhere.
+/// outstanding, one per watch. The default is twice what a network share will
+/// take, which a watch on one comes down to: an extended record is 72 bytes
+/// longer than a plain one, which about doubles one with a name of usual length.
 const bounds: buffer.Bounds = .{
     .min = .fromRaw(4 * 1024),
     .max = .fromRaw(16 * 1024 * 1024),
-    .default = .fromRaw(64 * 1024),
+    .default = .fromRaw(128 * 1024),
 };
 
 /// What a share will take when it refuses the size the caller asked for.
@@ -133,9 +137,9 @@ pub const Watch = struct {
     /// directory the handle is on, is the watch.
     only: ?[]u8,
     /// What `root` was when the watch was added, and when it was last
-    /// seen to appear. A `FILE_NOTIFY_INFORMATION` record carries an
-    /// action and a name and no attributes, so the root's own removal
-    /// cannot be asked what it was; this is the answer kept from before.
+    /// seen to appear. A plain record carries an action and a name and no
+    /// attributes, so the root's own removal cannot be asked what it was; this
+    /// is the answer kept from before.
     root_target: Target,
     recursive: bool,
     /// `@import("../options.zig").AddOptions.filter`, copied.
@@ -150,7 +154,12 @@ pub const Watch = struct {
     /// Where the kernel writes the change records. Owned by the watch,
     /// and not released until its outstanding read has completed, which
     /// is why `remove` retires a watch rather than freeing it.
-    buffer: []align(@alignOf(u32)) u8,
+    buffer: []align(@alignOf(u64)) u8,
+    /// The call the reads are posted with where they ask for extended records,
+    /// which say what each entry is, and so what a removed one was. Null posts
+    /// them for the plain ones: the system has no such call, or the file system
+    /// refused it. See `arm`.
+    extended: ?*const c.NotifyEx = null,
     /// The old name of a rename whose new name has not arrived yet.
     ///
     /// Held across completions rather than dropped at the end of each
@@ -159,6 +168,8 @@ pub const Watch = struct {
     /// turns one `renamed` into a removal and a creation on a backend
     /// that says it pairs them. `flushRenames` is what lets it go.
     pending_rename: ?[]u8,
+    /// What the record of `pending_rename` said it was.
+    pending_target: Target = .unknown,
     /// A wanted name whose removal was the last thing a read said, held
     /// for the next read to decide. See `reportRemoval`.
     ///
@@ -169,6 +180,8 @@ pub const Watch = struct {
     /// outranks it. Held rather than reported, the next read says which
     /// it was, and `collect` gives that read a short grace to come.
     held_removal: ?[]u8,
+    /// What the record of `held_removal` said it was.
+    held_target: Target = .unknown,
     /// What the reads ask for: the backend's `changes_asked`.
     changes: u32 = base_changes | metadata_changes,
     /// How much of the buffer the kernel is willing to take. Lowered
@@ -190,12 +203,29 @@ pub const Watch = struct {
     /// for the moment, and the caller was told. `retry` asks.
     unasked: bool = false,
 
-    /// The target of a path this watch has just lost. A watch on a file
-    /// only ever reports its root, whose type it remembers; a watch on a
-    /// directory reports entries the kernel never typed, and once they
-    /// are gone there is nothing left to ask.
-    fn goneTarget(watch: *const Watch) Target {
-        return if (watch.only != null) watch.root_target else .unknown;
+    /// The target of a path this watch has just lost, of which the record said
+    /// `said`. A watch on a file only ever reports its root, whose type it
+    /// remembers.
+    fn goneTarget(watch: *const Watch, said: Target) Target {
+        return if (watch.only != null) watch.root_target else said;
+    }
+
+    /// How the kernel writes the records of the read outstanding.
+    fn layout(watch: *const Watch) records.Layout {
+        return if (watch.extended != null) .extended else .plain;
+    }
+
+    /// Goes on with plain records where `status` is a file system saying that
+    /// it does not write the extended ones. False when they were not asked for,
+    /// or it says something else.
+    fn refusesExtended(watch: *Watch, status: windows.NTSTATUS) bool {
+        if (watch.extended == null) return false;
+        switch (status) {
+            .INVALID_PARAMETER, .INVALID_INFO_CLASS, .INVALID_DEVICE_REQUEST, .NOT_SUPPORTED, .NOT_IMPLEMENTED => {},
+            else => return false,
+        }
+        watch.extended = null;
+        return true;
     }
 
     /// The directory the reads are posted on: `root`, or its parent
@@ -237,7 +267,21 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!Windows
         .budget = .init(gpa, options.max_dir_entries),
         .buffer_len = buffer.clamp(options.buffer_bytes, bounds).raw(),
         .changes_asked = if (options.kinds.attributes) base_changes | metadata_changes else base_changes,
+        .extended = extendedCall(),
     };
+}
+
+/// `NtNotifyChangeDirectoryFileEx`, or null on a system from before it: Windows
+/// 10 1709. Looked up, since a program that links to what its system does not
+/// have does not start.
+fn extendedCall() ?*const c.NotifyEx {
+    const ntdll = windows.ntdll;
+    var module: windows.PVOID = undefined;
+    if (ntdll.LdrGetDllHandle(null, null, &.init(std.unicode.wtf8ToWtf16LeStringLiteral("ntdll.dll")), &module) != .SUCCESS) return null;
+    var found: windows.PVOID = undefined;
+    if (ntdll.LdrGetProcedureAddress(module, &.init("NtNotifyChangeDirectoryFileEx"), 0, &found) != .SUCCESS) return null;
+    // safe: ntdll's own address for the function `c.NotifyEx` declares
+    return @ptrCast(@alignCast(found));
 }
 
 /// Ends every read, waits for the kernel to let go of each buffer, and
@@ -306,7 +350,7 @@ pub fn add(
     var filter = try CompiledFilter.compilePolicy(w.gpa, options.filter, identity.read(io, abs_path).policy(options.identity));
     errdefer filter.deinit();
 
-    const bytes = try w.gpa.alignedAlloc(u8, .of(u32), w.buffer_len);
+    const bytes = try w.gpa.alignedAlloc(u8, .of(u64), w.buffer_len);
     errdefer w.gpa.free(bytes);
 
     watch.* = .{
@@ -323,6 +367,7 @@ pub fn add(
         .buffer = bytes,
         .pending_rename = null,
         .held_removal = null,
+        .extended = w.extended,
         .changes = w.changes_asked,
         .accepted_len = w.buffer_len,
         .retiring_next = null,
@@ -440,18 +485,25 @@ fn arm(w: *Windows, watch: *Watch) contract.AddError!void {
     const ended = watch.request.start(notify, watch.handle, watch) orelse return;
     switch (severity(ended.u.Status)) {
         .success, .warning => watch.completion = .of(ended),
-        .failure => return switch (ended.u.Status) {
-            .NO_MEMORY, .INSUFFICIENT_RESOURCES => error.SystemResources,
-            .ACCESS_DENIED => error.AccessDenied,
-            // A remote directory refuses a buffer over 64 KiB outright
-            // rather than clamping it. Coming down to what a share takes is
-            // the difference between a smaller buffer and a dead watch.
-            .INVALID_PARAMETER => {
-                if (watch.accepted_len <= share_buffer_len) return unnamed(watch, ended.u.Status);
-                watch.accepted_len = share_buffer_len;
-                return w.arm(watch);
-            },
-            else => |status| unnamed(watch, status),
+        .failure => {
+            const status = ended.u.Status;
+            if (watch.refusesExtended(status)) return w.arm(watch);
+            return switch (status) {
+                .NO_MEMORY, .INSUFFICIENT_RESOURCES => error.SystemResources,
+                .ACCESS_DENIED => error.AccessDenied,
+                // A remote directory refuses a buffer over 64 KiB outright
+                // rather than clamping it. Coming down to what a share takes is
+                // the difference between a smaller buffer and a dead watch. It
+                // says no more than that something was wrong, so the extended
+                // records are asked for once more at that size.
+                .INVALID_PARAMETER => {
+                    if (watch.accepted_len <= share_buffer_len) return unnamed(watch, status);
+                    watch.accepted_len = share_buffer_len;
+                    watch.extended = w.extended;
+                    return w.arm(watch);
+                },
+                else => unnamed(watch, status),
+            };
         },
     }
 }
@@ -464,6 +516,18 @@ fn unnamed(watch: *Watch, status: windows.NTSTATUS) error{Unexpected} {
 
 /// The read `arm` posts, as reactor starts it.
 fn notify(watch: *Watch, iosb: *windows.IO_STATUS_BLOCK, completion: reactor.kernel.Completion) windows.NTSTATUS {
+    if (watch.extended) |extended| return extended(
+        watch.handle,
+        completion.event,
+        null,
+        completion.context,
+        iosb,
+        watch.buffer.ptr,
+        @intCast(watch.accepted_len),
+        watch.changes,
+        if (watch.recursive) .TRUE else .FALSE,
+        c.directory_notify_extended_information,
+    );
     return c.NtNotifyChangeDirectoryFile(
         watch.handle,
         completion.event,
@@ -579,7 +643,7 @@ fn flushRenames(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
     for (w.watches.values()) |watch| {
         const old = watch.pending_rename orelse continue;
         if (try w.wants(io, watch, old)) {
-            try batch.push(w.gpa, io, watch.id, old, .removed, watch.goneTarget());
+            try batch.push(w.gpa, io, watch.id, old, .removed, watch.goneTarget(watch.pending_target));
         } else try batch.leaveOut(w.gpa, io, watch.id, old, .removed);
         watch.pending_rename = null;
         w.gpa.free(old);
@@ -693,8 +757,10 @@ fn complete(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollErro
     const id = watch.id;
     if (!watch.reported) {
         // The system cancels what a thread has outstanding when the thread
-        // ends, though the directory and the watch go on.
-        const canceled = completion.failure == .CANCELLED;
+        // ends, though the directory and the watch go on. A file system may
+        // refuse the extended records as late as here, and what changed since
+        // the read was posted is then as unknown.
+        const canceled = if (completion.failure) |status| status == .CANCELLED or watch.refusesExtended(status) else false;
         if (completion.failure) |status| if (!canceled) {
             try w.resolveRemoval(io, watch, batch);
             // The file of a watch on one was an entry of the directory, and
@@ -807,7 +873,7 @@ fn resolveRemovals(w: *Windows, io: Io, batch: *Batch) contract.PollError!void {
 fn resolveRemoval(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!void {
     const gone = watch.held_removal orelse return;
     trace.log("windows push removed held path={s}", .{gone});
-    try batch.push(w.gpa, io, watch.id, gone, .removed, watch.goneTarget());
+    try batch.push(w.gpa, io, watch.id, gone, .removed, watch.goneTarget(watch.held_target));
     watch.held_removal = null;
     w.gpa.free(gone);
 }
@@ -896,7 +962,7 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
     const dir = watch.dir();
 
     if (watch.cursor == null) {
-        const it = records.iterate(watch.buffer[0..transferred]);
+        const it = records.iterate(watch.buffer[0..transferred], watch.layout());
         if (watch.held_removal) |gone| {
             // The last read ended on this removal; this one says whether a
             // move onto the name came next.
@@ -936,6 +1002,7 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
             watch.id.raw(), actionName(record.action), path,
         });
 
+        const said: Target = if (record.kind()) |kind| .of(kind) else .unknown;
         // An ignore file changed is a change to the rules, reported or not.
         watch.filter.noticeEvent(watch.root, path);
         // The kernel walked the tree whatever the filter says; what the
@@ -944,16 +1011,16 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
         // the filter is applied to the pair -- see `reportRename`.
         switch (record.action) {
             c.file_action_renamed_old_name, c.file_action_renamed_new_name => {
-                try w.reportRename(io, watch, record.action, path, batch);
+                try w.reportRename(io, watch, record.action, path, said, batch);
             },
             c.file_action_removed => if (try w.wants(io, watch, path)) {
-                try w.reportRemoval(io, watch, it, dir, path, batch);
+                try w.reportRemoval(io, watch, it, dir, path, said, batch);
             } else try batch.leaveOut(w.gpa, io, watch.id, path, .removed),
             c.file_action_added => if (try w.wants(io, watch, path)) {
-                try w.reportOne(io, watch, record.action, path, batch);
+                try w.reportOne(io, watch, record.action, path, said, batch);
             } else try batch.leaveOut(w.gpa, io, watch.id, path, .created),
             else => if (try w.wants(io, watch, path)) {
-                try w.reportOne(io, watch, record.action, path, batch);
+                try w.reportOne(io, watch, record.action, path, said, batch);
             },
         }
         watch.cursor = it;
@@ -981,7 +1048,7 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
 /// `created`, which says the name holds an entry it did not before.
 ///
 /// Either way the entry that was at `path` left, so the count moves now.
-fn reportRemoval(w: *Windows, io: Io, watch: *Watch, rest: records.Iterator, dir: []const u8, path: []const u8, batch: *Batch) contract.PollError!void {
+fn reportRemoval(w: *Windows, io: Io, watch: *Watch, rest: records.Iterator, dir: []const u8, path: []const u8, said: Target, batch: *Batch) contract.PollError!void {
     switch (records.arrival(rest)) {
         .moved => |record| if (try w.sameName(record, dir, path)) {
             trace.log("windows drop replaced path={s}", .{path});
@@ -992,10 +1059,11 @@ fn reportRemoval(w: *Windows, io: Io, watch: *Watch, rest: records.Iterator, dir
             trace.log("windows hold removed path={s}", .{path});
             try w.resolveRemoval(io, watch, batch);
             watch.held_removal = try w.gpa.dupe(u8, path);
+            watch.held_target = said;
             return w.recount(io, watch, path, .vanished, batch);
         },
     }
-    try w.reportOne(io, watch, c.file_action_removed, path, batch);
+    try w.reportOne(io, watch, c.file_action_removed, path, said, batch);
 }
 
 /// Whether `record`, read on `dir`, names `path`.
@@ -1038,7 +1106,7 @@ fn wants(w: *Windows, io: Io, watch: *const Watch, subject: []const u8) Compiled
 /// `created` there, as a rename in from outside would be; only the old
 /// one wanted is `removed` there, as a rename out would be; neither is
 /// nothing.
-fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u8, batch: *Batch) contract.PollError!void {
+fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u8, said: Target, batch: *Batch) contract.PollError!void {
     const wanted = try w.wants(io, watch, subject);
     if (action == c.file_action_renamed_old_name) {
         // Copied before the one it replaces is freed, so a copy that
@@ -1046,6 +1114,7 @@ fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []cons
         const owned = try w.gpa.dupe(u8, subject);
         if (watch.pending_rename) |old| w.gpa.free(old);
         watch.pending_rename = owned;
+        watch.pending_target = said;
         if (wanted) try w.recount(io, watch, subject, .vanished, batch);
         return;
     }
@@ -1058,12 +1127,12 @@ fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []cons
     const keeps_from = if (from) |old| try w.wants(io, watch, old) else false;
     // The new name is where the entry is now, so it can be asked what the
     // entry is, whichever name is reported.
-    const target = targetOf(io, subject);
+    const target = targetOf(io, subject, said);
     if (from) |old| if (!keeps_from) try batch.leaveOut(w.gpa, io, watch.id, old, .removed);
     if (!wanted) {
         try batch.leaveOut(w.gpa, io, watch.id, subject, .created);
         if (keeps_from) {
-            const gone = if (target != .unknown) target else watch.goneTarget();
+            const gone = if (target != .unknown) target else watch.goneTarget(watch.pending_target);
             try batch.push(w.gpa, io, watch.id, from.?, .removed, gone);
         }
         transferred = true;
@@ -1081,35 +1150,34 @@ fn reportRename(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []cons
     transferred = true;
 }
 
-/// What the path is now, for the actions that leave it there to be
-/// asked. `ReadDirectoryChangesW` carries no bit saying whether a record
-/// is about a directory, which is why this is a `stat` and why an entry
-/// that is already gone is `unknown`; the watched path itself is the
-/// exception, because `Watch.root_target` remembers it.
-fn targetOf(io: Io, subject: []const u8) Target {
+/// What the path is, for the actions that leave it there: what the record
+/// `said`, or where it said nothing what is there now. An entry gone by then is
+/// `unknown`; the watched path itself is the exception, because
+/// `Watch.root_target` remembers it.
+fn targetOf(io: Io, subject: []const u8, said: Target) Target {
+    if (said != .unknown) return said;
     const stat = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch
         return .unknown;
     return .of(stat.kind);
 }
 
-fn reportOne(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u8, batch: *Batch) contract.PollError!void {
+fn reportOne(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u8, said: Target, batch: *Batch) contract.PollError!void {
     var move: Budget.Move = .unchanged;
     switch (action) {
         c.file_action_added => {
-            const target = targetOf(io, subject);
+            const target = targetOf(io, subject, said);
             watch.noteRoot(target);
             try batch.push(w.gpa, io, watch.id, subject, .created, target);
             move = .appeared;
         },
         c.file_action_removed => {
-            try batch.push(w.gpa, io, watch.id, subject, .removed, watch.goneTarget());
+            try batch.push(w.gpa, io, watch.id, subject, .removed, watch.goneTarget(said));
             move = .vanished;
         },
         c.file_action_modified => {
             // A directory's own times move whenever anything inside it
-            // moves, and no other backend reports that. The record does
-            // not say which this is, so the file system is asked.
-            const target = targetOf(io, subject);
+            // moves, and no other backend reports that.
+            const target = targetOf(io, subject, said);
             if (target != .directory) {
                 try batch.push(w.gpa, io, watch.id, subject, .modified, target);
             }
@@ -1244,6 +1312,22 @@ const c = struct {
         CompletionFilter: windows.ULONG,
         WatchTree: windows.BOOLEAN,
     ) callconv(.winapi) windows.NTSTATUS;
+    /// ntdll's `NtNotifyChangeDirectoryFileEx`, which `extendedCall` looks up:
+    /// the same with a `DIRECTORY_NOTIFY_INFORMATION_CLASS` at its end.
+    const NotifyEx = fn (
+        FileHandle: windows.HANDLE,
+        Event: ?windows.HANDLE,
+        ApcRoutine: ?*const anyopaque,
+        ApcContext: ?*anyopaque,
+        IoStatusBlock: *windows.IO_STATUS_BLOCK,
+        Buffer: *anyopaque,
+        Length: windows.ULONG,
+        CompletionFilter: windows.ULONG,
+        WatchTree: windows.BOOLEAN,
+        DirectoryNotifyInformationClass: c_int,
+    ) callconv(.winapi) windows.NTSTATUS;
+    /// `DirectoryNotifyExtendedInformation`.
+    const directory_notify_extended_information: c_int = 2;
 };
 
 test "a failed Windows removal transfer keeps its held path" {
@@ -1344,13 +1428,16 @@ fn expectHeldTransferFailure(comptime transfer: enum { removal, flush, pair }) !
     try backend.watches.put(testing.allocator, watch.id, &watch);
     var batch: Batch = .init(.{});
     defer batch.deinit(testing.allocator);
+    // What the record said goes with the name, the failed attempt between.
+    watch.held_target = .directory;
+    watch.pending_target = .directory;
     const held = try testing.allocator.dupe(u8, old_path);
     if (transfer == .removal) watch.held_removal = held else watch.pending_rename = held;
 
     const result = switch (transfer) {
         .removal => backend.resolveRemoval(io, &watch, &batch),
         .flush => backend.flushRenames(io, &batch),
-        .pair => backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, &batch),
+        .pair => backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, .unknown, &batch),
     };
     try expect.failure(error.OutOfMemory, result);
     const kept = if (transfer == .removal) watch.held_removal else watch.pending_rename;
@@ -1361,9 +1448,10 @@ fn expectHeldTransferFailure(comptime transfer: enum { removal, flush, pair }) !
     switch (transfer) {
         .removal => try backend.resolveRemoval(io, &watch, &batch),
         .flush => try backend.flushRenames(io, &batch),
-        .pair => try backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, &batch),
+        .pair => try backend.reportRename(io, &watch, c.file_action_renamed_new_name, new_path, .unknown, &batch),
     }
     try expect.equal(@as(usize, 1), batch.events.items.len);
     try expect.equal(if (transfer == .pair) lookout.Kind.renamed else .removed, batch.events.items[0].kind);
+    if (transfer != .pair) try expect.equal(Target.directory, batch.events.items[0].target);
     try testing.expect(watch.held_removal == null and watch.pending_rename == null);
 }

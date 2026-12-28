@@ -113,10 +113,11 @@ pub const Options = struct {
     /// count, `aegis.units.Bytes(usize)`, written `.fromRaw(n)`.
     ///
     /// On `windows` this is the buffer `ReadDirectoryChangesW` writes
-    /// its records into, one per watch. Its default is 64 KiB, which is
-    /// what a network share will take -- Windows refuses a larger one
-    /// there, and lookout falls back to it by itself if a larger one is
-    /// refused. Sizes are held between 4 KiB and 16 MiB.
+    /// its records into, one per watch. Its default is 128 KiB. A network
+    /// share takes 64 KiB at most, and lookout comes down to that by itself
+    /// where a larger one is refused. A record is 84 bytes and two for each
+    /// character of its name, or 12 and those where the system does not say
+    /// what an entry was. Sizes are held between 4 KiB and 16 MiB.
     ///
     /// On `fsevents` this is the buffer the system's delivery thread
     /// copies into, one per watcher, which is what lets that thread do a
