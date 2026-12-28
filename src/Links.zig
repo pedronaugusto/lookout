@@ -122,8 +122,11 @@ pub const Link = struct {
     /// It answers whether a directory is worth walking into, the weaker
     /// of the two questions; what is reported is decided when the change
     /// is spelled, by the watch's filter. See `CompiledFilter.prunes`.
+    /// The depth is what is left of the watch's below the link.
     pub fn filter(link: *const Link) Filter {
-        return .{ .allow = &link.allowing };
+        const l = link.links;
+        const left = if (l.filter.max_depth) |most| most -| (path_cmp.depth(l.root, link.path) orelse 0) else null;
+        return .{ .allow = &link.allowing, .max_depth = left };
     }
 
     fn admits(allow: *const Filter.Allow, subject: []const u8) bool {
@@ -354,7 +357,7 @@ fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.Array
         fn visit(f: Self, entry: walk.Entry) walk.Ended!walk.Step {
             if (try f.l.prunes(f.io, entry.path)) return .over;
             switch (entry.kind) {
-                .directory => return .into,
+                .directory => return if (f.l.filter.ends(f.l.root, entry.path)) .over else .into,
                 .sym_link => {
                     const owned = try f.l.gpa.dupe(u8, entry.path);
                     errdefer f.l.gpa.free(owned);
@@ -383,7 +386,7 @@ fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.Array
 /// leads to no directory, or to one the watch reaches another way, is
 /// remembered as idle. One refused for the moment is put off: `postpone`.
 pub fn follow(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8) Error!?*Link {
-    if (try l.prunes(io, subject)) return null;
+    if (l.filter.ends(l.root, subject) or try l.prunes(io, subject)) return null;
     if (!try l.rooted(io, batch)) return null;
     const verdict = l.consider(io, subject) catch |err| switch (err) {
         error.Refused => {
@@ -497,7 +500,7 @@ fn wake(l: *Links, subject: []const u8, below: bool) void {
 /// still something the watch is about. One that cannot be asked for the
 /// moment is taken to, and looked at again later.
 fn stands(l: *Links, io: Io, batch: *Batch, link: *const Link) Error!bool {
-    if (try l.prunes(io, link.path)) return false;
+    if (l.filter.ends(l.root, link.path) or try l.prunes(io, link.path)) return false;
     return leadsBack(io, link) catch |err| switch (err) {
         error.Refused => {
             try l.postpone(io, batch);

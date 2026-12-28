@@ -77,7 +77,8 @@ checkpoint is released.
 
 `add` accepts file or directory watches, optional recursion and filters. Pending watches
 wait at an existing ancestor for a missing path to appear. Filters select paths by
-pattern or predicate, and `refilter` changes the selection. Patterns are git's, as
+pattern, predicate or depth (`.filter = .{ .max_depth = 2 }` is the root's entries and
+theirs), and `refilter` changes the selection. Patterns are git's, as
 in a `.gitignore` line: `*`, `?` and brackets within a component, `**` as a whole
 component across components, `\` escapes (a separator on Windows), and a pattern
 with no separator matching a name at any depth. A pattern git refuses is

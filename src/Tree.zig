@@ -288,6 +288,7 @@ fn descend(t: *Tree, io: Io, parent_id: NodeId, added: *std.ArrayList(NodeId), b
     if (parent.role != .directory) return;
     const watch = parent.watch;
     const parent_path = parent.path;
+    if (t.endsBelow(watch, parent_path)) return;
 
     var i: usize = 0;
     while (true) : (i += 1) {
@@ -601,7 +602,7 @@ pub fn refilter(t: *Tree, io: Io, id: WatchId, next: Filter, added: *std.ArrayLi
     for (t.nodes.keys(), t.nodes.values()) |node_id, node| {
         if (node.watch != id or path_cmp.eql(node.path, watch.root)) continue;
         const out = switch (node.role) {
-            .directory => try t.pruned(io, id, node.path),
+            .directory => watch.filter.ends(watch.root, node.path) or try t.pruned(io, id, node.path),
             .file => try t.excluded(io, id, node.path),
         };
         if (out) try rejected.append(t.gpa, node_id);
@@ -765,6 +766,12 @@ fn pruned(t: *const Tree, io: Io, id: WatchId, subject: []const u8) CompiledFilt
     return watch.filter.prunesPolicy(io, t.parentPolicy(id, subject), watch.root, subject);
 }
 
+/// Whether the watch `id` goes no further down than the entries of `dir`.
+fn endsBelow(t: *const Tree, id: WatchId, dir: []const u8) bool {
+    const watch = t.watches.get(id) orelse return false;
+    return watch.filter.endsBelow(watch.root, dir);
+}
+
 /// Re-lists the directory node `id`, pushes what changed into `batch`, and
 /// appends the ids of nodes created for newly appeared subdirectories to
 /// `added`.
@@ -786,7 +793,9 @@ pub fn rescanDirectory(
     const node = t.nodes.get(id) orelse return;
     if (node.role != .directory) return;
     const watch = node.watch;
-    const recursive = t.isRecursive(watch);
+    // The last directory the depth reaches is one of a watch that does not
+    // recurse.
+    const recursive = t.isRecursive(watch) and !t.endsBelow(watch, node.path);
     const registration = t.watches.get(watch).?;
     if (!registration.filter.isEmpty()) {
         node.names = identity.read(io, node.path);
@@ -1005,6 +1014,7 @@ fn adopt(
         };
         if (i == 0 and told) try batch.push(t.gpa, io, watch, root, .created, .directory);
         const id = registered orelse continue;
+        const last = t.endsBelow(watch, current);
 
         var j: usize = 0;
         while (true) : (j += 1) {
@@ -1024,7 +1034,7 @@ fn adopt(
             if (!try t.excludedKnown(io, watch, entry, .of(file_kind))) {
                 try batch.push(t.gpa, io, watch, entry, .created, .of(file_kind));
             }
-            if (file_kind == .directory) {
+            if (file_kind == .directory and !last) {
                 try frontier.append(t.gpa, .{ .path = entry, .parent = id });
             } else {
                 t.gpa.free(entry);

@@ -625,6 +625,7 @@ pub fn capture(f: *const FsEvents, gpa: Allocator, batch: *const Batch, include_
             .baseline = paths,
             .ignore = stream.filter.ignore,
             .only = stream.filter.only,
+            .max_depth = stream.filter.max_depth,
             .case = stream.filter.case,
             .normalization = stream.filter.normalization,
             .policy = stream.filter.policy,
@@ -845,7 +846,7 @@ fn startStream(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requeste
         // own; the caller's scope and patterns apply once it is promoted.
         if (path_cmp.eql(abs_path, requested)) {
             if (saved.recursive != options.recursive) return error.InvalidCheckpoint;
-            if (!samePatterns(saved.ignore, options.filter.ignore) or !samePatterns(saved.only, options.filter.only) or saved.case != options.filter.case or saved.normalization != options.filter.normalization or !std.meta.eql(saved.identity_override, options.identity)) return error.InvalidCheckpoint;
+            if (!samePatterns(saved.ignore, options.filter.ignore) or !samePatterns(saved.only, options.filter.only) or saved.max_depth != options.filter.max_depth or saved.case != options.filter.case or saved.normalization != options.filter.normalization or !std.meta.eql(saved.identity_override, options.identity)) return error.InvalidCheckpoint;
         }
         const identity = volume.identity orelse return error.InvalidCheckpoint;
         if (!Volume.matches(identity, f.restarting.?.state.value.watches[index].identity)) return error.InvalidCheckpoint;
@@ -1094,7 +1095,9 @@ pub fn refilter(f: *FsEvents, io: Io, id: WatchId, next: lookout.Filter, batch: 
     var counted = f.budget.counts.all();
     while (counted.next()) |held| {
         const dir = held.path;
-        if (try previous.prunes(io, stream.root, dir) and !try stream.filter.prunes(io, stream.root, dir))
+        const was_out = previous.ends(stream.root, dir) or try previous.prunes(io, stream.root, dir);
+        const out = stream.filter.ends(stream.root, dir) or try stream.filter.prunes(io, stream.root, dir);
+        if (was_out and !out)
             try reached.put(f.gpa, dir, {});
     }
     // From the last, so a swap brings in only an entry already decided.
@@ -1927,6 +1930,7 @@ fn adopt(
     root: []const u8,
     stream: *const Stream,
 ) contract.PollError!void {
+    if (stream.filter.ends(stream.root, root)) return;
     try f.budget.begin(root);
     defer f.budget.end();
     const Adopting = struct {
@@ -1942,13 +1946,14 @@ fn adopt(
             try a.f.budget.found(entry.dir, entry.name);
             if (try a.stream.filter.prunes(a.io, a.stream.root, entry.path)) return .over;
             // Counted again from this walk only where the walk goes in.
-            if (entry.kind == .directory) try a.f.budget.begin(entry.path);
-            if (a.f.known.contains(.{ .id = a.id, .path = entry.path })) return .into;
+            const next: walk.Step = if (a.stream.filter.ends(a.stream.root, entry.path)) .over else .into;
+            if (entry.kind == .directory and next == .into) try a.f.budget.begin(entry.path);
+            if (a.f.known.contains(.{ .id = a.id, .path = entry.path })) return next;
             if (!try a.stream.filter.excludesKnown(a.io, a.stream.filter.policy, a.stream.root, entry.path, .of(entry.kind))) {
                 try a.batch.push(a.f.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
             try a.f.rememberObject(a.id, entry.path, entry.meta);
-            return .into;
+            return next;
         }
 
         fn hole(a: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
@@ -2026,6 +2031,10 @@ fn joined(
         if (f.seeding.getPtr(id)) |seeding| {
             try seeding.walker.rename(f.gpa, from, to);
             if (target == .directory and stream.scope == .tree) try seeding.walker.add(f.gpa, to);
+        } else if (target == .directory and stream.scope == .tree and stream.filter.max_depth != null) {
+            // Moved nearer the root, it brings in what was too far down to be
+            // known. Before the tree has been walked nothing says what was.
+            try f.adopt(io, batch, id, to, stream);
         }
         return;
     }
@@ -2309,6 +2318,7 @@ fn refreshKnown(
     try f.remember(id, root);
     try f.identify(io, id, root);
     if (stream.scope != .tree and !path_cmp.eql(root, stream.root)) return;
+    if (stream.filter.ends(stream.root, root)) return;
 
     const Refreshing = struct {
         f: *FsEvents,
@@ -2322,7 +2332,7 @@ fn refreshKnown(
         fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
             if (try r.stream.filter.prunes(r.io, r.stream.root, entry.path)) return .over;
             try r.f.rememberObject(r.id, entry.path, entry.meta);
-            return if (r.stream.scope == .tree) .into else .over;
+            return if (r.stream.scope == .tree and !r.stream.filter.ends(r.stream.root, entry.path)) .into else .over;
         }
 
         fn hole(r: *Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
@@ -2429,7 +2439,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId, telling: ?*Batch) !bool {
                 if (there and !try filter.excludesKnown(s.io, filter.policy, s.stream.root, entry.path, .of(entry.kind)))
                     try batch.deferChange(s.f.gpa, s.io, s.stream.id, entry.path, .existing, null, .of(entry.kind));
             }
-            return if (s.stream.scope == .tree) .into else .over;
+            return if (s.stream.scope == .tree and !s.stream.filter.ends(s.stream.root, entry.path)) .into else .over;
         }
 
         fn crosses(s: *const Self, at: []const u8) Allocator.Error!void {

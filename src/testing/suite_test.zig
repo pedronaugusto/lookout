@@ -4474,3 +4474,96 @@ test "a watched path that goes ends its watch out loud, whatever was chosen" {
         try f.expectEvent("a.txt", .removed);
     }
 }
+
+test "a depth tells what is within it, a directory at it among them, and moves with a refilter" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(std.testing.io, "a/b");
+        try f.write("a/b/deep.txt", "one");
+        const id = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true, .existing = true, .filter = .{ .max_depth = 2 } });
+        var there = try Told.all(&f);
+        defer there.deinit();
+        for ([_][]const u8{ "", "a", "a/b" }) |sub_path| try there.expectExisting(&f, sub_path);
+        try expect.equal(@as(usize, 0), (try there.of(&f, "a/b/deep.txt")).len);
+
+        // A directory made at the depth is told, and what is in it is not.
+        try f.tmp.dir.createDirPath(std.testing.io, "a/made/in");
+        try f.write("a/b/deep.txt", "one and two");
+        try f.write("a/near.txt", "one");
+        var told = try Told.all(&f);
+        defer told.deinit();
+        try expect.equal(Kind.created, (try told.of(&f, "a/made"))[0]);
+        try std.testing.expect((try told.of(&f, "a/near.txt")).len != 0);
+        for ([_][]const u8{ "a/made/in", "a/b/deep.txt" }) |sub_path|
+            try expect.equal(@as(usize, 0), (try told.of(&f, sub_path)).len);
+
+        try f.watcher.refilter(f.io, id, .{ .max_depth = 3 });
+        try f.settle();
+        try f.write("a/b/deep.txt", "one and two and three");
+        var deeper = try Told.all(&f);
+        defer deeper.deinit();
+        try std.testing.expect((try deeper.of(&f, "a/b/deep.txt")).len != 0);
+
+        try f.watcher.refilter(f.io, id, .{ .max_depth = 1 });
+        try f.settle();
+        try f.write("a/b/deep.txt", "one");
+        try f.write("a/near.txt", "one and two");
+        try f.write("root.txt", "one");
+        var nearer = try Told.all(&f);
+        defer nearer.deinit();
+        try std.testing.expect((try nearer.of(&f, "root.txt")).len != 0);
+        for ([_][]const u8{ "a/near.txt", "a/b/deep.txt" }) |sub_path|
+            try expect.equal(@as(usize, 0), (try nearer.of(&f, sub_path)).len);
+    }
+}
+
+test "a depth of one costs what a watch that does not recurse does" {
+    for (backends) |backend| {
+        var held: [2]usize = undefined;
+        for ([_]lookout.Watcher.AddOptions{ .{}, .{ .recursive = true, .filter = .{ .max_depth = 1 } } }, &held) |options, *registrations| {
+            var f = try Fixture.init(backend);
+            defer f.deinit();
+            for ([_][]const u8{ "a/b", "c" }) |sub_path| try f.tmp.dir.createDirPath(std.testing.io, sub_path);
+            try f.write("file.txt", "one");
+            _ = try wait.add(&f.watcher, f.io, f.root, options);
+            try f.settle();
+            try f.tmp.dir.createDirPath(std.testing.io, "made/in");
+            try f.settle();
+            registrations.* = f.watcher.stats().registrations;
+        }
+        try expect.equal(held[0], held[1]);
+    }
+}
+
+test "a checkpoint resumes only at the depth it was taken with" {
+    if (comptime !lookout.supported(.fsevents)) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const options: lookout.Watcher.AddOptions = .{ .recursive = true, .filter = .{ .max_depth = 2 } };
+    var saved: ?lookout.Checkpoint = null;
+    defer if (saved) |*s| s.deinit();
+    {
+        var watcher = try Watcher.init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, options);
+        try seeded(&watcher, io);
+        saved = (try watcher.checkpoint(gpa)).?;
+    }
+    const token = try saved.?.token(gpa);
+    defer gpa.free(token);
+    var read = try lookout.Checkpoint.parse(gpa, token);
+    defer read.deinit();
+    for ([_]?usize{ null, 3 }) |other| {
+        var refused = try Watcher.init(gpa, io, .{ .backend = .fsevents, .checkpoint = read });
+        defer refused.deinit(io);
+        try expect.failure(error.InvalidCheckpoint, refused.add(io, root, .{ .recursive = true, .filter = .{ .max_depth = other } }));
+    }
+    var resumed = try Watcher.init(gpa, io, .{ .backend = .fsevents, .checkpoint = read });
+    defer resumed.deinit(io);
+    _ = try resumed.add(io, root, options);
+}

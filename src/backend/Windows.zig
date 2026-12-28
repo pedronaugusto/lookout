@@ -378,6 +378,7 @@ fn tellPresent(w: *Windows, io: Io, watch: *const Watch, batch: *Batch) contract
             if (entry.kind != .directory or !t.watch.recursive) return .over;
             const filter = &t.watch.filter;
             if (filter.isEmpty()) return .into;
+            if (filter.ends(t.watch.root, entry.path)) return .over;
             const policy = t.w.names.policy(t.io, entry.dir, t.watch.identity_override);
             return if (try filter.prunesPolicy(t.io, policy, t.watch.root, entry.path)) .over else .into;
         }

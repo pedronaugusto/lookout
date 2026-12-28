@@ -192,7 +192,8 @@ pub const AddOptions = struct {
     /// Explicit name policy, independent of the reported filesystem facts.
     identity: ?identity.Policy = null,
     /// Also watch every directory below this one, and every directory
-    /// created below it afterwards.
+    /// created below it afterwards. `filter` says how far down with
+    /// `max_depth`.
     ///
     /// Recursion is not a kernel feature on either `kqueue` or `inotify`:
     /// lookout walks the tree at `add` time and registers each directory

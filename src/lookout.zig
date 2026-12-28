@@ -1218,7 +1218,7 @@ pub const Watcher = struct {
                 if (!try m.p.filter.excludesKnown(m.io, policy, m.p.target, entry.path, .of(entry.kind))) {
                     try m.w.batch.pushDetail(m.w.gpa, m.io, m.p.id, entry.path, .created, null, Target.of(entry.kind));
                 }
-                return if (entry.kind == .directory and m.p.recursive) .into else .over;
+                return if (entry.kind == .directory and m.p.recursive and !m.p.filter.ends(m.p.target, entry.path)) .into else .over;
             }
 
             fn hole(m: Self, _: []const u8, refused: walk.Refused) walk.Ended!void {

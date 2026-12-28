@@ -380,7 +380,7 @@ fn coverTree(
             if (entry.kind != .directory or !r.recursive) return .over;
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
-            if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
+            if (r.n.ended(r.id, entry.path) or try r.n.pruned(r.io, r.id, entry.path)) return .over;
             switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
                 .new => if (r.covering.counted) try r.n.budget.begin(entry.path),
                 .held => {},
@@ -435,7 +435,7 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
                 // fails. A registration the ignore files would prune stays,
                 // a cost and never a hole.
                 if (!holds(place, id) or path_cmp.eql(place.path, watch.root)) continue;
-                if (previous.prunesWithoutReading(previous.policy, watch.root, place.path)) n.releaseAt(place, id);
+                if (previous.ends(watch.root, place.path) or previous.prunesWithoutReading(previous.policy, watch.root, place.path)) n.releaseAt(place, id);
             }
         }
         n.budget.release(*const Inotify, stillCounted, watch.root, n);
@@ -457,7 +457,7 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
         var below = n.places.below(watch.root);
         while (below.next()) |place| {
             if (!holds(place, id) or path_cmp.eql(place.path, watch.root)) continue;
-            if (try n.pruned(io, id, place.path)) try rejected.append(n.gpa, place);
+            if (n.ended(id, place.path) or try n.pruned(io, id, place.path)) try rejected.append(n.gpa, place);
         }
     }
     for (rejected.items) |place| n.releaseAt(place, id);
@@ -617,6 +617,13 @@ fn pruned(n: *Inotify, io: Io, id: WatchId, subject: []const u8) CompiledFilter.
     if (watch.filter.isEmpty()) return false;
     const parent = std.Io.Dir.path.dirname(subject) orelse watch.root;
     return watch.filter.prunesPolicy(io, n.names.policy(io, parent, watch.identity_override), watch.root, subject);
+}
+
+/// Whether the directory `subject` is as far down as the watch `id` goes, so
+/// that it is not registered either. See `CompiledFilter.ends`.
+fn ended(n: *const Inotify, id: WatchId, subject: []const u8) bool {
+    const watch = n.watches.getPtr(id) orelse return false;
+    return watch.filter.ends(watch.root, subject);
 }
 
 /// Waits on the inotify descriptor until it reports something `batch` did
@@ -1191,6 +1198,7 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
 /// otherwise be lost. One that cannot be listed is let go of and reported,
 /// or put off, `root` among them: `forgo`.
 fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) contract.PollError!void {
+    if (n.ended(id, root)) return;
     switch (try n.cover(io, id, root, batch)) {
         .new, .held => {},
         .gone, .refused => return,
@@ -1220,7 +1228,7 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
             if (!try a.n.excluded(a.io, a.id, entry.path, .of(entry.kind))) {
                 try a.batch.push(a.n.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
-            if (entry.kind != .directory) return .over;
+            if (entry.kind != .directory or a.n.ended(a.id, entry.path)) return .over;
             switch (try a.n.cover(a.io, a.id, entry.path, a.batch)) {
                 .new, .held => try a.n.budget.begin(entry.path),
                 .gone, .refused => return .over,
@@ -1239,7 +1247,7 @@ fn adopt(n: *Inotify, io: Io, id: WatchId, root: []const u8, batch: *Batch) cont
 /// after the one to it: what the first registered there is then let go of
 /// with what the name had led to, and no record after them names it.
 fn revisit(n: *Inotify, io: Io, id: WatchId, subject: []const u8, batch: *Batch) contract.PollError!bool {
-    if (!n.recursive(id) or try n.pruned(io, id, subject)) return false;
+    if (!n.recursive(id) or n.ended(id, subject) or try n.pruned(io, id, subject)) return false;
     try n.adopt(io, id, subject, batch);
     for (n.holdersAt(subject)) |holder| {
         if (holder.watch == id) break;

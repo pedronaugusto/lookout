@@ -49,6 +49,8 @@ fn WatchOf(comptime Baseline: type) type {
         normalization: ?name_policy.Policy.Normalization = null,
         policy: name_policy.Policy = .{},
         identity_override: ?name_policy.Policy = null,
+        /// `Filter.max_depth`, refused where it is another as the patterns are.
+        max_depth: ?usize = null,
         /// The patterns are the bytes a filter was given: text when they are UTF-8.
         pub const strand = .{ .fields = .{ .ignore = .{ .as = .text_or_bytes }, .only = .{ .as = .text_or_bytes } } };
     };

@@ -26,6 +26,8 @@ ignore: []const []const u8 = &.{},
 only: []const []const u8 = &.{},
 /// `Filter.allow`.
 allow: ?*const Filter.Allow = null,
+/// `Filter.max_depth`.
+max_depth: ?usize = null,
 /// `Filter.ignore_files`, its names copied; the reading is the watch's.
 ignore_files: ?Filter.IgnoreFiles = null,
 /// Private: the compiled patterns, or null when there are none.
@@ -77,7 +79,7 @@ pub fn compilePolicy(gpa: Allocator, filter: Filter, policy: identity.Policy) Er
         opts.normalization = if ((filter.normalization orelse policy.normalization) == .nfc) .nfc else .exact;
         slot.* = try Matcher.create(gpa, ignore, only, opts);
     }
-    return .{ .ignore = ignore, .only = only, .allow = filter.allow, .ignore_files = ignore_files, .matcher = matchers, .gpa = gpa, .case = filter.case, .normalization = filter.normalization, .policy = policy };
+    return .{ .ignore = ignore, .only = only, .allow = filter.allow, .max_depth = filter.max_depth, .ignore_files = ignore_files, .matcher = matchers, .gpa = gpa, .case = filter.case, .normalization = filter.normalization, .policy = policy };
 }
 
 /// `compile`, for a filter whose patterns have compiled once already: a
@@ -93,7 +95,7 @@ pub fn recompile(gpa: Allocator, filter: Filter, policy: identity.Policy) Alloca
 
 /// The filter this was compiled from, borrowing this copy's patterns.
 pub fn spec(c: *const CompiledFilter) Filter {
-    return .{ .ignore = c.ignore, .only = c.only, .allow = c.allow, .ignore_files = c.ignore_files, .case = c.case, .normalization = c.normalization };
+    return .{ .ignore = c.ignore, .only = c.only, .allow = c.allow, .max_depth = c.max_depth, .ignore_files = c.ignore_files, .case = c.case, .normalization = c.normalization };
 }
 
 /// Releases a compiled filter. `none` owns nothing.
@@ -109,7 +111,7 @@ pub fn deinit(c: *CompiledFilter) void {
 /// Whether this filter keeps every path. The backends ask first, so a
 /// watch without a filter does no work for one.
 pub fn isEmpty(c: *const CompiledFilter) bool {
-    return c.ignore.len == 0 and c.only.len == 0 and c.allow == null and c.ignore_files == null;
+    return c.ignore.len == 0 and c.only.len == 0 and c.allow == null and c.max_depth == null and c.ignore_files == null;
 }
 
 /// Whether `subject` is outside the part of `root` this watch is about,
@@ -118,7 +120,8 @@ pub fn isEmpty(c: *const CompiledFilter) bool {
 /// The root itself is never excluded: it is what the caller asked for.
 /// Below it, a path is excluded when an `ignore` pattern or `allow` says
 /// so of the path or of any ancestor below the root, or when `only` has
-/// patterns and none of them matches the path.
+/// patterns and none of them matches the path, or when it is further down
+/// than `max_depth`.
 pub fn excludes(c: *const CompiledFilter, io: std.Io, root: []const u8, subject: []const u8) QueryError!bool {
     return c.outside(io, c.policy, root, subject, .report);
 }
@@ -134,6 +137,20 @@ pub fn excludes(c: *const CompiledFilter, io: std.Io, root: []const u8, subject:
 /// and `excludes` is the one every backend asks before reporting a path.
 pub fn prunes(c: *const CompiledFilter, io: std.Io, root: []const u8, subject: []const u8) QueryError!bool {
     return c.outside(io, c.policy, root, subject, .walk);
+}
+
+/// Whether nothing below the directory `subject` is the watch's, being too far
+/// down: it is told as any entry, and there is no use in looking inside. Asked
+/// beside `prunes`, which says that the directory itself is outside.
+pub fn ends(c: *const CompiledFilter, root: []const u8, subject: []const u8) bool {
+    const most = c.max_depth orelse return false;
+    return (path.depth(root, subject) orelse return false) >= most;
+}
+
+/// `ends`, of every directory in `dir`.
+pub fn endsBelow(c: *const CompiledFilter, root: []const u8, dir: []const u8) bool {
+    const most = c.max_depth orelse return false;
+    return (path.depth(root, dir) orelse return false) + 1 >= most;
 }
 
 /// Which of the two questions is being asked. They differ only for
@@ -199,8 +216,11 @@ fn outside(c: *const CompiledFilter, io: std.Io, policy: identity.Policy, root: 
     return files.state.?.excludes(io, files.names, case, root, subject, rest, asked);
 }
 
-/// What `ignore`, `only` and `allow` say, the ignore files left out.
+/// What `max_depth`, `ignore`, `only` and `allow` say, the ignore files left out.
 fn byPatterns(c: *const CompiledFilter, policy: identity.Policy, root: []const u8, subject: []const u8, purpose: Purpose) bool {
+    if (c.max_depth) |most| if (path.depth(root, subject)) |depth| {
+        if (depth > most) return true;
+    };
     if (c.ignore.len == 0 and c.only.len == 0 and c.allow == null) return false;
     const rest = path.relative(root, subject) orelse return false;
     if (rest.len == 0) return false;
@@ -375,6 +395,41 @@ fn sep(comptime p: []const u8) []const u8 {
 
 fn expectCompiled(filter: Filter) !CompiledFilter {
     return compile(testing.allocator, filter);
+}
+
+test "a depth excludes what is further down, and ends at the directories it reaches" {
+    const w = sep("/w");
+    var f = try expectCompiled(.{ .max_depth = 2, .ignore = &.{"*.tmp"} });
+    defer f.deinit();
+    try expect.equal(@as(?usize, 2), f.spec().max_depth);
+    try testing.expect(!f.isEmpty());
+    // path, excluded, ends, ends below
+    const cases = [_]struct { []const u8, bool, bool, bool }{
+        .{ sep("/w"), false, false, false },
+        .{ sep("/w/a"), false, false, true },
+        .{ sep("/w/a/b"), false, true, true },
+        .{ sep("/w/a/b/c"), true, true, true },
+        .{ sep("/w/a/b/c/d"), true, true, true },
+        .{ sep("/w/a.tmp"), true, false, true },
+    };
+    for (cases) |case| {
+        try expect.equal(case[1], try f.excludes(testing.io, w, case[0]));
+        try expect.equal(case[1], try f.prunes(testing.io, w, case[0]));
+        try expect.equal(case[2], f.ends(w, case[0]));
+        try expect.equal(case[3], f.endsBelow(w, case[0]));
+    }
+    // What is not under the root is no concern of its depth.
+    try testing.expect(!try f.excludes(testing.io, w, sep("/other/a/b/c")));
+    try testing.expect(!f.ends(w, sep("/other/a/b/c")));
+
+    var root_alone = try expectCompiled(.{ .max_depth = 0 });
+    defer root_alone.deinit();
+    try testing.expect(!try root_alone.excludes(testing.io, w, w));
+    try testing.expect(try root_alone.excludes(testing.io, w, sep("/w/a")));
+    var all = try expectCompiled(.{ .max_depth = std.math.maxInt(usize) });
+    defer all.deinit();
+    try testing.expect(!try all.excludes(testing.io, w, sep("/w/a/b/c/d")));
+    try testing.expect(!all.endsBelow(w, sep("/w/a/b/c/d")));
 }
 
 test "an empty filter excludes nothing" {

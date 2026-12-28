@@ -21,6 +21,7 @@ pub const State = struct {
     normalization: ?identity.Policy.Normalization = null,
     policy: identity.Policy = .{},
     identity_override: ?identity.Policy = null,
+    max_depth: ?usize = null,
     /// A root and a name are bytes the system gave: text when they are UTF-8.
     pub const strand = .{ .fields = .{ .root = .{ .as = .text_or_bytes }, .ignore = .{ .as = .text_or_bytes }, .only = .{ .as = .text_or_bytes } } };
 };

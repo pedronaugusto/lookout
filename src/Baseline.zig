@@ -213,7 +213,7 @@ pub fn save(b: *const Baseline, io: Io, filename: []const u8, options: SaveOptio
         for (remembered.snapshot.entries.keys(), remembered.snapshot.entries.values(), entries) |name, meta, *entry| entry.* = .{ .name = name, .meta = .of(meta) };
         dir.* = .{ .path = path, .truncated = remembered.snapshot.truncated, .check_contents = remembered.snapshot.check_contents, .entries = entries, .policy = remembered.policy };
     }
-    const bytes = try format.encode(a, .{ .platform = format.platform, .root = b.root, .recursive = b.recursive, .max_dir_entries = b.max_dir_entries, .ignore = b.filter.ignore, .only = b.filter.only, .case = b.filter.case, .normalization = b.filter.normalization, .policy = b.filter.policy, .identity_override = b.identity_override, .dirs = dirs });
+    const bytes = try format.encode(a, .{ .platform = format.platform, .root = b.root, .recursive = b.recursive, .max_dir_entries = b.max_dir_entries, .ignore = b.filter.ignore, .only = b.filter.only, .case = b.filter.case, .normalization = b.filter.normalization, .policy = b.filter.policy, .identity_override = b.identity_override, .max_depth = b.filter.max_depth, .dirs = dirs });
     _ = try airlock.writeFileOrRefuse(io, Io.Dir.cwd(), filename, bytes, .{
         .create = .{ .temp = .{ .random = temp_prefix } },
         .commit = .{ .level = if (options.durable) .data else .none },
@@ -244,7 +244,7 @@ pub fn load(gpa: Allocator, io: Io, filename: []const u8, root: []const u8, opti
     defer gpa.free(real);
     if (!path_cmp.eql(real, state.root) or options.recursive != state.recursive or
         options.max_dir_entries != state.max_dir_entries or !samePatterns(options.filter.ignore, state.ignore) or
-        !samePatterns(options.filter.only, state.only) or options.filter.case != state.case or options.filter.normalization != state.normalization or !std.meta.eql(options.identity, state.identity_override)) return error.ForeignBaseline;
+        !samePatterns(options.filter.only, state.only) or options.filter.max_depth != state.max_depth or options.filter.case != state.case or options.filter.normalization != state.normalization or !std.meta.eql(options.identity, state.identity_override)) return error.ForeignBaseline;
     var b: Baseline = .{ .gpa = gpa, .root = try gpa.dupe(u8, state.root), .recursive = state.recursive, .max_dir_entries = state.max_dir_entries, .filter = .none, .identity_override = options.identity, .dirs = .empty, .changes = .empty, .scratch = .empty };
     errdefer b.deinit();
     b.filter = try .compilePolicy(gpa, options.filter, identity.read(io, real).policy(options.identity));
@@ -367,7 +367,7 @@ const Scan = struct {
                     try s.record(gpa, b.root, .overflow, .directory);
                 try s.reportChanges(gpa, io, path, index);
             }
-            if (!b.recursive) continue;
+            if (!b.recursive or b.filter.endsBelow(b.root, path)) continue;
 
             // The listing just taken is the list of subdirectories to walk,
             // so descending costs no syscall of its own.

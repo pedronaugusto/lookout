@@ -519,6 +519,25 @@ test "a followed link's changes pass through the watch's filter" {
     }
 }
 
+test "a followed link goes as deep as it is spelled, and a link at the depth is an entry" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(io, "outside/target/in");
+        try f.tmp.dir.createDirPath(io, "outside/other");
+        try f.tmp.dir.createDirPath(io, "watched/a");
+        try f.link("outside/target", "watched/link");
+        try f.link("outside/other", "watched/a/link");
+        _ = try f.watch(.{ .filter = .{ .max_depth = 2 } });
+
+        try f.write("outside/target/in/deep.txt");
+        try f.write("outside/other/deep.txt");
+        try f.write("outside/target/near.txt");
+        try f.waitFor("watched/link/near.txt", .created, &.{ "watched/link/in/deep.txt", "watched/a/link", "outside" });
+        try f.quiet(&.{ "watched/link/in/deep.txt", "watched/a/link", "outside" });
+    }
+}
+
 test "a link whose own name the filter leaves out is followed when it appears, and let go of when it goes" {
     for (backends) |backend| {
         var f = try Fixture.init(backend);

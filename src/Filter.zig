@@ -1,10 +1,10 @@
 //! Which paths under a watch the caller wants, and which are not worth
 //! watching at all.
 //!
-//! A filter is three things a caller can combine: a list of patterns
+//! A filter is things a caller can combine: a list of patterns
 //! naming what to leave out, a list naming what to keep and nothing
-//! else, and a predicate of their own for everything a pattern cannot
-//! say. All three answer the same question -- is this path part of the
+//! else, a predicate of their own for everything a pattern cannot
+//! say, and how far below the root to go. The first three answer the same question -- is this path part of the
 //! watch -- and the patterns to leave out and the predicate are asked
 //! about every ancestor of a path, so excluding a directory excludes
 //! everything below it without naming any of it.
@@ -96,6 +96,22 @@ only: []const []const u8 = &.{},
 /// is the caller's, embedded in whatever answers; keeping it alive for the
 /// life of the watch is the caller's too.
 allow: ?*const Allow = null,
+
+/// How many components below the root the watch goes: 1 is the root's own
+/// entries, 2 theirs as well. Null, the default, is all the way down, and 0 is
+/// the root alone.
+///
+/// An entry further down is excluded. A directory at the limit is told as any
+/// entry is, and never looked into: where lookout does the recursion it is not
+/// opened or registered, and elsewhere the system still reads what happens in it
+/// and lookout drops it. It narrows a recursive watch; one that is not recursive
+/// has a depth of 1 whatever this says above that. A path a followed link leads
+/// to is as deep as it is spelled, under the link.
+///
+/// A directory moved nearer the root brings entries into the watch. They are told
+/// `created` where lookout looks into it, and on `windows` its `renamed` stands
+/// for them, as for any directory moved.
+max_depth: ?usize = null,
 
 /// The ignore files under the watch, read as git reads a repository's
 /// `.gitignore` files: each directory's file speaks for the paths below

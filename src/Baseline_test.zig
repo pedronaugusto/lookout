@@ -240,6 +240,36 @@ test "a filter keeps a subtree out of the diff" {
     try testing.expect(try holds(changes, root, "keep/b.txt", .created));
 }
 
+test "a depth keeps what is further down out of the diff, and is saved with the baseline" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree/a/b");
+    const root = try tmp.dir.realPathFileAlloc(io, "tree", gpa);
+    defer gpa.free(root);
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(parent);
+    const file = try std.Io.Dir.path.join(gpa, &.{ parent, "saved" });
+    defer gpa.free(file);
+    const options: Options = .{ .recursive = true, .filter = .{ .max_depth = 2 } };
+    var before = try Baseline.seed(gpa, io, root, options);
+    defer before.deinit();
+    try before.save(io, file, .{});
+    for ([_]?usize{ null, 1, 3 }) |other|
+        try expect.failure(error.ForeignBaseline, Baseline.load(gpa, io, file, root, .{ .recursive = true, .filter = .{ .max_depth = other } }));
+    var after = try Baseline.load(gpa, io, file, root, options);
+    defer after.deinit();
+
+    try tmp.dir.createDirPath(io, "tree/a/c/d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a/b/deep.txt", .data = "one" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a/near.txt", .data = "two" });
+    const changes = try after.diff(io);
+    try expect.equal(@as(usize, 2), changes.len);
+    try testing.expect(try holds(changes, root, "a/c", .created));
+    try testing.expect(try holds(changes, root, "a/near.txt", .created));
+}
+
 test "an only filter traverses ancestors of matching descendants" {
     const gpa = testing.allocator;
     const io = testing.io;

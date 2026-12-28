@@ -43,6 +43,15 @@ pub fn relative(root: []const u8, path: []const u8) ?[]const u8 {
     return rest;
 }
 
+/// How many components below `root` `path` is, 0 for `root` itself, or null when
+/// it is not under it.
+pub fn depth(root: []const u8, path: []const u8) ?usize {
+    var components = std.mem.tokenizeAny(u8, relative(root, path) orelse return null, separators);
+    var count: usize = 0;
+    while (components.next()) |_| count += 1;
+    return count;
+}
+
 /// Whether `path` is `root` or something under it.
 pub fn within(root: []const u8, path: []const u8) bool {
     return relative(root, path) != null;
@@ -161,4 +170,13 @@ test "the directories above a path are the ones it is within" {
     }
     try testing.expect(above("/") == null);
     try testing.expect(above("name") == null);
+}
+
+test "a depth counts the components below a root" {
+    const s = std.Io.Dir.path.sep_str;
+    try std.testing.expectEqual(@as(?usize, 0), depth(s ++ "w", s ++ "w"));
+    try std.testing.expectEqual(@as(?usize, 1), depth(s ++ "w", s ++ "w" ++ s ++ "a"));
+    try std.testing.expectEqual(@as(?usize, 2), depth(s ++ "w", s ++ "w" ++ s ++ "a" ++ s ++ "b"));
+    try std.testing.expectEqual(@as(?usize, 1), depth(s, s ++ "a"));
+    try std.testing.expectEqual(@as(?usize, null), depth(s ++ "w", s ++ "wa"));
 }
