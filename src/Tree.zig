@@ -45,6 +45,8 @@ max_dir_entries: usize,
 track_entries: bool,
 /// Polling enables content checks for timestamps within the snapshot tick.
 check_contents: bool = false,
+/// The largest file polling reads whole on every scan.
+always_to: aegis.units.Bytes(u64) = .fromRaw(0),
 /// Every registered path, keyed by an id that is never reused. The nodes
 /// live in `pool`, so a node stays where it is while the table grows and
 /// shrinks: its directory handle has one owner, at one address.
@@ -237,7 +239,7 @@ pub fn addWatch(
         // frees it on failure, without the two ever both happening.
         errdefer t.gpa.free(node_path);
         if (stat.kind != .directory) {
-            _ = try t.createFile(io, id, null, node_path, try Snapshot.capture(io, .cwd(), abs_path, stat, taken, t.check_contents, false), added);
+            _ = try t.createFile(io, id, null, node_path, try Snapshot.capture(io, .cwd(), abs_path, stat, taken, t.reading(), null), added);
             return;
         }
         _ = try t.createDirectory(io, id, null, node_path, added, batch);
@@ -341,7 +343,7 @@ fn createDirectory(t: *Tree, io: Io, watch: WatchId, parent: ?NodeId, path: []u8
         .names = names,
         .policy = names.policy(t.watches.get(watch).?.identity_override),
         .dir = .init(opened),
-        .snapshot = .{ .entries = .empty, .truncated = false, .check_contents = t.check_contents },
+        .snapshot = .{ .entries = .empty, .truncated = false, .check_contents = t.check_contents, .always_to = t.always_to },
         .meta = undefined,
         .parent = parent,
     });
@@ -1032,6 +1034,10 @@ fn adopt(
     return true;
 }
 
+fn reading(t: *const Tree) Snapshot.Reading {
+    return .{ .racy = t.check_contents, .always_to = t.always_to };
+}
+
 /// Re-stats the file node `id` and pushes what changed into `batch`. Used
 /// by the `poll` backend, which is told nothing by the kernel. One that can
 /// no longer be looked at is dropped, and reported as
@@ -1055,7 +1061,7 @@ pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!vo
         else => return t.refused(io, id, err, batch),
     };
     const before = node.meta;
-    const next = try Snapshot.capture(io, .cwd(), node.path, stat, taken, t.check_contents, before.racy);
+    const next = try Snapshot.capture(io, .cwd(), node.path, stat, taken, t.reading(), before);
     if (before.size != stat.size or !before.mtime.eql(stamp.of(stat.mtime)) or before.contentChanged(next)) {
         try batch.push(t.gpa, io, node.watch, node.path, .modified, .of(stat.kind));
     } else if (!before.ctime.eql(stamp.of(stat.ctime))) {

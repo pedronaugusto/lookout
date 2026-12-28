@@ -28,6 +28,12 @@ entries: std.array_hash_map.String(Meta),
 truncated: bool,
 /// Polling checks content when timestamps can still hide a write.
 check_contents: bool = false,
+/// The largest file whose content is checked however old its timestamps are:
+/// `@import("options.zig").Options.poll_contents`.
+always_to: Size = .fromRaw(0),
+
+/// The size of a file.
+const Size = aegis.units.Bytes(u64);
 
 /// The metadata a scan compares. Deliberately small: a rescan of a large
 /// directory touches one of these per entry.
@@ -45,8 +51,9 @@ pub const Meta = struct {
     file_kind: Io.File.Kind,
     /// The timestamps share or follow the snapshot's filesystem tick.
     racy: bool = false,
-    /// Content remembered for a racy entry, or null if it cannot be read
-    /// within the cap. A null hash never proves a racy entry unchanged.
+    /// Content remembered for a racy entry, or for one checked on every scan,
+    /// or null if it cannot be read within the cap. A null hash never proves a
+    /// racy entry unchanged.
     content_hash: ?u64 = null,
     /// Which object the name led to, or null where nobody read it: a saved
     /// baseline keeps none.
@@ -70,9 +77,8 @@ pub const Meta = struct {
     /// reported an untouched file over the cap `modified` until its
     /// timestamps aged (8078 times in 3.3 s, for one write of 1.25 MiB).
     pub fn contentChanged(old: Meta, next: Meta) bool {
-        if (!old.racy) return false;
         if (old.content_hash) |was| if (next.content_hash) |now| return was != now;
-        return !next.racy;
+        return old.racy and !next.racy;
     }
 
     /// A racy entry whose content cannot be compared: until it leaves the
@@ -84,9 +90,16 @@ pub const Meta = struct {
     }
 };
 
-/// Hash at most 1 MiB per entry per scan, using an 8 KiB stack buffer.
+/// Hash at most 1 MiB per racy entry per scan, using an 8 KiB stack buffer.
 /// Larger or unreadable racy entries conservatively report modification.
 pub const content_hash_cap = 1024 * 1024;
+
+/// What of a listing's entries has its content read: `Snapshot.check_contents`
+/// and `Snapshot.always_to`.
+pub const Reading = struct {
+    racy: bool = false,
+    always_to: Size = .fromRaw(0),
+};
 
 // Use a conservative two-second tick on every platform: FAT modification
 // times have that resolution, and the stat API exposes no filesystem tick.
@@ -98,19 +111,29 @@ const timestamp_tick: stamp.Span = aegis.units.Duration(.second, i64).fromRaw(2)
 /// A filesystem stamps times from a coarser clock than the one `taken` is
 /// read from (a kernel tick of milliseconds behind it), so a write after
 /// the scan can be stamped in the tick before `taken`'s: that tick counts
-/// as racy too.
-pub fn capture(io: Io, dir: Io.Dir, path: []const u8, stat: Io.File.Stat, taken: Stamp, check_contents: bool, was_racy: bool) Io.Cancelable!Meta {
+/// as racy too. `before` is what the last scan took of the same name.
+pub fn capture(io: Io, dir: Io.Dir, path: []const u8, stat: Io.File.Stat, taken: Stamp, reading: Reading, before: ?Meta) Io.Cancelable!Meta {
     const tick = taken.floor(timestamp_tick).saturatingSub(timestamp_tick);
-    const racy = check_contents and stat.kind != .directory and
+    const racy = reading.racy and stat.kind != .directory and
         (stamp.of(stat.mtime).floor(timestamp_tick).compare(tick) != .lt or
             stamp.of(stat.ctime).floor(timestamp_tick).compare(tick) != .lt);
+    const always = stat.kind == .file and stat.size > 0 and
+        Size.fromRaw(stat.size).compare(reading.always_to) != .gt;
+    const aging = racy or if (before) |old| old.racy else false;
+    const within_cap = Size.fromRaw(stat.size).compare(.fromRaw(content_hash_cap)) != .gt;
+    var hash: ?u64 = if (always or (aging and within_cap)) try hashContent(io, dir, path, stat) else null;
+    // One that cannot be read just now, held shut by whoever writes it, is
+    // compared with what it last held once it can be.
+    if (always and hash == null and !racy) if (before) |old| {
+        if (!old.racy and old.size == stat.size and old.mtime.eql(stamp.of(stat.mtime))) hash = old.content_hash;
+    };
     return .{
         .size = stat.size,
         .mtime = stamp.of(stat.mtime),
         .ctime = stamp.of(stat.ctime),
         .file_kind = stat.kind,
         .racy = racy,
-        .content_hash = if (racy or was_racy) try hashContent(io, dir, path, stat) else null,
+        .content_hash = hash,
         .inode = stat.inode,
     };
 }
@@ -119,7 +142,7 @@ pub fn capture(io: Io, dir: Io.Dir, path: []const u8, stat: Io.File.Stat, taken:
 /// takes as modified. A cancel is the caller's, not an answer about the file.
 fn hashContent(io: Io, dir: Io.Dir, path: []const u8, stat: Io.File.Stat) Io.Cancelable!?u64 {
     // Never open a special file or follow a symlink to hash its target.
-    if (stat.kind != .file or stat.size > content_hash_cap) return null;
+    if (stat.kind != .file) return null;
     var file = dir.openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return null,
@@ -271,6 +294,7 @@ pub fn read(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max_en
 fn readListing(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max_entries: usize) RefreshError!Snapshot {
     var next: Snapshot = .empty;
     next.check_contents = before.check_contents;
+    next.always_to = before.always_to;
     errdefer next.deinit(gpa);
     const taken = stamp.now(io);
 
@@ -286,8 +310,8 @@ fn readListing(before: *const Snapshot, gpa: Allocator, io: Io, dir: Io.Dir, max
             error.FileNotFound => continue,
             else => |e| return e,
         };
-        const was_racy = if (before.entries.get(entry.name)) |old| old.racy else false;
-        const meta = try capture(io, dir, entry.name, stat, taken, next.check_contents, was_racy);
+        const reading: Reading = .{ .racy = next.check_contents, .always_to = next.always_to };
+        const meta = try capture(io, dir, entry.name, stat, taken, reading, before.entries.get(entry.name));
         // A name removed and made again while the directory is read may be
         // listed twice: the later look is the truer one.
         if (next.entries.getPtr(entry.name)) |seen| {
@@ -378,7 +402,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     stat.mtime.nanoseconds = 2 * std.time.ns_per_s;
     stat.ctime.nanoseconds = 0;
     const taken: Stamp = .fromRaw(3 * std.time.ns_per_s + 500 * std.time.ns_per_ms);
-    const before = try capture(io, tmp.dir, "file", stat, taken, true, false);
+    const before = try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null);
     try testing.expect(before.racy);
     try testing.expect(before.content_hash != null);
     try testing.expect(fio.count(.fileReadPositional) > 0);
@@ -386,28 +410,28 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     // A scan in the next tick still finds it racy: the filesystem's clock
     // trails the one the scan reads, and stamps a write after the scan in
     // the tick before.
-    const next_tick = try capture(io, tmp.dir, "file", stat, .fromRaw(4 * std.time.ns_per_s + 5 * std.time.ns_per_ms), true, before.racy);
+    const next_tick = try capture(io, tmp.dir, "file", stat, .fromRaw(4 * std.time.ns_per_s + 5 * std.time.ns_per_ms), .{ .racy = true }, before);
     try testing.expect(next_tick.racy);
 
     // Even an entry aging on this scan needs its final content comparison.
-    const aged = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), true, next_tick.racy);
+    const aged = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), .{ .racy = true }, next_tick);
     try testing.expect(!aged.racy);
     try testing.expect(!before.contentChanged(aged));
     const reads = fio.count(.fileReadPositional);
-    const quiet = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), true, aged.racy);
+    const quiet = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), .{ .racy = true }, aged);
     try testing.expect(!quiet.racy);
     try expect.equal(reads, fio.count(.fileReadPositional));
 
     try file.setLength(io, content_hash_cap + 1);
     stat.size = content_hash_cap + 1;
-    const large = try capture(io, tmp.dir, "file", stat, taken, true, false);
+    const large = try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null);
     try testing.expect(large.racy);
     try testing.expect(large.content_hash == null);
     try testing.expect(large.uncertain());
     // Past the cap nothing is compared while the entry is racy, and it is
     // taken as modified once, as it ages.
     try testing.expect(!large.contentChanged(large));
-    const large_aged = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), true, large.racy);
+    const large_aged = try capture(io, tmp.dir, "file", stat, .fromRaw(6 * std.time.ns_per_s), .{ .racy = true }, large);
     try testing.expect(!large_aged.racy);
     try testing.expect(large.contentChanged(large_aged));
     try testing.expect(!large_aged.contentChanged(large_aged));
@@ -415,7 +439,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
 
     stat.size = content_hash_cap;
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 }});
-    const unreadable = try capture(io, tmp.dir, "file", stat, taken, true, false);
+    const unreadable = try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null);
     try testing.expect(unreadable.racy);
     try testing.expect(unreadable.content_hash == null);
     try testing.expect(unreadable.uncertain());
@@ -425,7 +449,7 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     try testing.expect(unreadable.contentChanged(aged));
     // A cancel is the caller's, not a modification: before, it read as one.
     try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.Canceled } }});
-    try expect.failure(error.Canceled, capture(io, tmp.dir, "file", stat, taken, true, false));
+    try expect.failure(error.Canceled, capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null));
     try fio.setPlan(&.{});
 
     // Equality, ctime alone, the tick before and future times all stay
@@ -433,13 +457,47 @@ test "racy content checks stop reading at the cap and after timestamps age" {
     // metadata-only comparison.
     stat.mtime.nanoseconds = 0;
     stat.ctime.nanoseconds = 2 * std.time.ns_per_s;
-    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, true, false)).racy);
+    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null)).racy);
     stat.ctime.nanoseconds = 8 * std.time.ns_per_s;
-    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, true, false)).racy);
+    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null)).racy);
     stat.ctime.nanoseconds = 0;
-    try testing.expect((try capture(io, tmp.dir, "file", stat, .fromRaw(0), true, false)).racy);
-    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, true, false)).racy);
-    try testing.expect(!(try capture(io, tmp.dir, "file", stat, .fromRaw(4 * std.time.ns_per_s), true, false)).racy);
+    try testing.expect((try capture(io, tmp.dir, "file", stat, .fromRaw(0), .{ .racy = true }, null)).racy);
+    try testing.expect((try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true }, null)).racy);
+    try testing.expect(!(try capture(io, tmp.dir, "file", stat, .fromRaw(4 * std.time.ns_per_s), .{ .racy = true }, null)).racy);
+}
+
+test "a file checked on every scan is read up to the size asked, and one held shut is compared when it opens" {
+    const testing = std.testing;
+    const fio = try shakedown.FaultIo.init(testing.allocator, testing.io, .{});
+    defer fio.deinit();
+    const io = fio.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "one" });
+    var stat = try tmp.dir.statFile(io, "file", .{});
+    stat.mtime.nanoseconds = 0;
+    stat.ctime.nanoseconds = 0;
+    const taken: Stamp = .fromRaw(60 * std.time.ns_per_s);
+    const reading: Reading = .{ .racy = true, .always_to = .fromRaw(3) };
+    const first = try capture(io, tmp.dir, "file", stat, taken, reading, null);
+    try testing.expect(!first.racy and first.content_hash != null);
+    try testing.expect(!first.contentChanged(try capture(io, tmp.dir, "file", stat, taken, reading, first)));
+
+    // Unreadable for a scan, and rewritten meanwhile.
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "two" });
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .fileReadPositional, .n = 1 } }, .fault = .{ .fail = error.AccessDenied }, .times = 0 }});
+    const shut = try capture(io, tmp.dir, "file", stat, taken, reading, first);
+    try testing.expect(!first.contentChanged(shut));
+    try fio.setPlan(&.{});
+    const second = try capture(io, tmp.dir, "file", stat, taken, reading, shut);
+    try testing.expect(shut.contentChanged(second));
+    try testing.expect(!second.contentChanged(second));
+
+    // One byte past the size asked is left to its times.
+    const reads = fio.count(.fileReadPositional);
+    const past = try capture(io, tmp.dir, "file", stat, taken, .{ .racy = true, .always_to = .fromRaw(2) }, null);
+    try testing.expect(past.content_hash == null);
+    try expect.equal(reads, fio.count(.fileReadPositional));
 }
 
 test "first refresh reports every entry, second reports the difference" {

@@ -22,6 +22,20 @@ pub const Options = struct {
     /// other backend. Zero is clamped to one millisecond so a quiet
     /// indefinite poll still blocks instead of scanning in a busy loop.
     poll_interval: Io.Duration = aegis.units.Duration(.millisecond, u32).fromRaw(500).toIoDuration(),
+    /// The largest file polling reads whole on every scan, to compare what it
+    /// holds and not only its size and times. Zero, the default, trusts the
+    /// times once they are old enough for a write to have changed them, which
+    /// is wrong where they do not say it: on a file system that does not keep
+    /// them, or under a writer that puts them back.
+    ///
+    /// It is every such file under every polled watch, read each
+    /// `poll_interval`, so the cost is the size of the tree. A larger file is
+    /// judged by its size and times, as without this. One that cannot be read
+    /// is compared with what it last held once it can be. It holds for a watch
+    /// polled beside another backend as well, and other watches ignore it.
+    ///
+    /// An `aegis.units.Bytes(u64)`, written `.fromRaw(n)`.
+    poll_contents: aegis.units.Bytes(u64) = .fromRaw(0),
     /// How long `Watcher.poll` keeps collecting after the first event of a
     /// batch arrives. Everything that lands on one path inside that window
     /// becomes a single `Event`, so a program is not woken once per write

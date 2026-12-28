@@ -41,6 +41,7 @@ tree: Tree,
 pub fn init(gpa: Allocator, _: Io, options: Options) error{}!Poll {
     var tree: Tree = .init(gpa, options.max_dir_entries, false);
     tree.check_contents = true;
+    tree.always_to = options.poll_contents;
     return .{
         .gpa = gpa,
         .interval_ms = @max(1, milliseconds(options.poll_interval)),
@@ -129,6 +130,60 @@ test "polling racy entries compare bytes even when size and timestamps match" {
             try p.scan(timed, &batch);
             try expect.equal(@as(usize, 0), batch.events.items.len);
         }
+    };
+}
+
+test "a rewrite no stamp shows is seen where contents are always read, and is not otherwise" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    // Both timestamps stay an hour old whatever is written: a file system that
+    // does not keep them, or a writer that puts them back.
+    const Still = struct {
+        const L = shakedown.Layer(@This(), .{ .dirStatFile = stat });
+
+        fn stat(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.StatFileOptions) Io.Dir.StatFileError!Io.File.Stat {
+            var result = try dir.statFile(L.of(userdata).base, path, options);
+            if (result.kind == .file) {
+                result.mtime.nanoseconds = 0;
+                result.ctime.nanoseconds = 0;
+            }
+            return result;
+        }
+    };
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const file_path = try std.Io.Dir.path.join(gpa, &.{ root, "file" });
+    defer gpa.free(file_path);
+
+    // The file by itself and in a directory; read, too large to be, and not.
+    for ([_][]const u8{ root, file_path }) |watched| for ([_]u64{ 3, 2, 0 }) |size| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "one" });
+        var clock: shakedown.Clock = .init(io, .{ .real = .fromNanoseconds(3600 * std.time.ns_per_s) });
+        var still: Still.L = .init(clock.io(), .{});
+        const timed = still.io();
+        var p = try Poll.init(gpa, io, .{ .poll_contents = .fromRaw(size) });
+        defer p.deinit(timed);
+        var batch: Batch = .init(.{});
+        defer batch.deinit(gpa);
+        try p.add(timed, .fromRaw(0), watched, .{}, &batch);
+        try p.scan(timed, &batch);
+        try expect.equal(@as(usize, 0), batch.events.items.len);
+        for ([_][]const u8{ "two", "six" }) |bytes| {
+            batch.reset(gpa);
+            try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = bytes });
+            try p.scan(timed, &batch);
+            try expect.equal(@as(usize, if (size == 3) 1 else 0), batch.events.items.len);
+            for (batch.events.items) |event| {
+                try expect.equal(lookout.Kind.modified, event.kind);
+                try testing.expectEqualStrings(file_path, event.path);
+            }
+        }
+        batch.reset(gpa);
+        try p.scan(timed, &batch);
+        try expect.equal(@as(usize, 0), batch.events.items.len);
     };
 }
 
