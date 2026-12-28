@@ -31,7 +31,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  watcher            Watcher: the set of watches, their ids, poll, wake, pending watches
  platform backends  FsEvents, Kqueue, Inotify, Windows, Poll, and which of them a target has
  operation contracts  the results watcher and backends share
- watch trees        Tree (a registration per node), Links (followed symbolic links), present (what a tree holds)
+ watch trees        Tree (a registration per node), Links (followed symbolic links)
  history            ChangeLog: what `poll` handed out, for `since` and `sync`
  batching           Batch: the events of one window, coalescing, holds, the ceiling
  configuration      Options, AddOptions
@@ -352,6 +352,10 @@ the next wait one early return that the loop absorbs.
     compared and the record is told.
   - *`ReadDirectoryChangesW`*: the read is posted before the walk. A removal has
     a record whatever the walk saw.
+
+  A file written while the watch was being added is told as existing whatever
+  the system says of the write: the caller hears of it after `add`, and reads
+  what is in it then.
 
   The doubt goes one way. An entry made while the watch was being added is told
   once where the two can be told apart, and again as its change where they

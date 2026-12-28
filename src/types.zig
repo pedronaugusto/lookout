@@ -219,7 +219,8 @@ pub const WatchId = aegis.id.Id(struct {}, u32);
 ///
 /// Coalescing within one `Watcher.poll` keeps the most significant kind
 /// observed, in this order: `attributes` < `modified` < `closed` <
-/// `created` < `renamed` < `removed` < `overflow` < `unwatched`. A path
+/// `created` < `existing` < `renamed` < `removed` < `overflow` <
+/// `unwatched`. A path
 /// created and then written inside one window reports `created`; a path
 /// written and then deleted reports `removed`. When the window
 /// reports a renamed path as anything but that rename, the name it came
@@ -336,6 +337,14 @@ pub const Kind = enum {
     /// the path back adds a watch on it, at a root after removing the one
     /// that ended.
     unwatched,
+    /// The path was there when the watch was taken. Told only where
+    /// `Watcher.AddOptions.existing` asks for it, of the watched path and of
+    /// each path below it the watch covers, before any change to them.
+    ///
+    /// It is not held back by `Watcher.Options.settle` or `debounce`. What
+    /// else happened to the path in the same window is in it, but for a
+    /// `renamed` or a `removed`, which is then told in its place.
+    existing,
 };
 
 /// Why a path is not watched, as `Event.refusal` says.

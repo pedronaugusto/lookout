@@ -616,7 +616,7 @@ fn noted(l: *Links, io: Io, host: *Host, batch: *Batch, item: Batch.Note) Error!
             }
             return went;
         },
-        .closed, .overflow, .unwatched => return false,
+        .closed, .existing, .overflow, .unwatched => return false,
     }
 }
 

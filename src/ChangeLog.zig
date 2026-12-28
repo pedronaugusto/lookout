@@ -271,6 +271,9 @@ fn cookieNumber(h: *const ChangeLog, path: []const u8) ?u64 {
 /// answer `sync` promises names it. It is kept again when it is handed out.
 /// `sync`'s own files are held back like any other path, and are not kept
 /// from there either.
+///
+/// What exists (`Kind.existing`) is no change and is not kept, unless `batch`
+/// merged one into it.
 pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch) void {
     var guard = h.state.acquireUncancelable(io);
     defer guard.deinit(io);
@@ -310,6 +313,8 @@ pub fn record(h: *ChangeLog, io: Io, events: []const Event, batch: *const Batch)
                 if (state.endWaits(h.gpa, w.root, tick)) signal = true;
                 continue;
             },
+            // Told as there: a change only where one was merged into it.
+            .existing => if (!batch.changedHere(event.id, event.path)) continue,
             else => {},
         }
         h.keep(state, w, event.path, event.target, tick);
@@ -622,4 +627,28 @@ test "a wait ends at the file's removal, whichever watch says it, and at a loss"
     try expect.equal(Cookie.Seen.gone, seen(h, 1));
     try expect.equal(Cookie.Seen.gone, seen(h, 2));
     try expect.equal(Cookie.Seen.no, seen(h, 3));
+}
+
+test "what exists is no change until one is merged into it" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const h = try ChangeLog.create(gpa, io, 16);
+    defer h.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    const id: WatchId = .fromRaw(1);
+    try h.added(io, id, "/w");
+    const start = h.clock(io);
+    try batch.push(gpa, io, id, "/w", .existing, .directory);
+    try batch.push(gpa, io, id, "/w/still", .existing, .file);
+    try batch.push(gpa, io, id, "/w/written", .existing, .file);
+    try batch.push(gpa, io, id, "/w/written", .modified, .file);
+    h.record(io, batch.events.items, &batch);
+    const changed = (try h.changes(io, arena, id, start)).?;
+    try expect.equal(@as(usize, 1), changed.paths.len);
+    try testing.expectEqualStrings("/w/written", changed.paths[0].path);
 }

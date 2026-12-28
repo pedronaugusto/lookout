@@ -693,7 +693,7 @@ test "a file there is no descriptor for is said once, with why, and watched when
         try k.register(io, added.items, &batch);
     }
     batch.reset(gpa);
-    try batch.flush(gpa, io);
+    _ = try batch.flush(gpa, io);
     try expect.equal(@as(usize, 1), batch.events.items.len);
     try expect.equal(lookout.Kind.unwatched, batch.events.items[0].kind);
     try expect.equal(lookout.Target.file, batch.events.items[0].target);
@@ -775,7 +775,7 @@ test "a file gone again before it is registered is no hole in the watch" {
     try tmp.dir.rename("save.tmp", tmp.dir, "save", io);
     try k.register(io, added.items, &batch);
     try expect.equal(@as(usize, 1), k.registrationCount());
-    try batch.flush(gpa, io);
+    _ = try batch.flush(gpa, io);
     for (batch.events.items) |event| try testing.expect(event.kind != .unwatched);
     // The directory says the rest.
     batch.reset(gpa);

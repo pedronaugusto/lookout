@@ -693,7 +693,7 @@ pub fn add(
 /// stream. A fresh watch is walked by `wait`, a slice at a time, and `add`
 /// returns once the stream runs; a watch resumed from a checkpoint is
 /// walked here, since what it reports at once is the comparison of that
-/// walk with the checkpoint's baseline.
+/// walk with the checkpoint's baseline. So is one that tells what exists.
 pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested: []const u8, options: AddOptions, batch: *Batch) contract.AddError!void {
     try f.streams.ensureUnusedCapacity(f.gpa, 1);
     try f.seeding.ensureUnusedCapacity(f.gpa, 1);
@@ -707,7 +707,7 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
     // watched path as readily as it names an entry, and a path the
     // backend has never heard of is a path it reports as created. This
     // is the whole of the seeding for a watch on a single file.
-    f.rememberInitial(io, stream, null, stream.root, null) catch |err| switch (err) {
+    _ = f.rememberInitial(io, stream, null, stream.root, null, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unexpected,
     };
@@ -715,9 +715,10 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
     f.seeding.putAssumeCapacity(id, .{ .walker = try .init(f.gpa, stream.root) });
     if (stream.resume_index == null) {
         trace.log("fsevents seeding watch={d} root={s}", .{ id.raw(), stream.root });
+        if (options.existing) try f.seedTelling(io, id, batch);
         return;
     }
-    while (f.seedStep(io, id) catch |err| switch (err) {
+    while (f.seedStep(io, id, if (options.existing) batch else null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => return error.Unexpected,
@@ -758,6 +759,37 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
         f.resume_used[index] = true;
     }
     trace.log("fsevents seeded watch={d} known={d}", .{ id.raw(), f.known.count() });
+}
+
+/// Walks the whole of the fresh watch `id` at once and tells each entry as
+/// existing. The stream runs, and none of its records is read before the walk
+/// is over: one about an entry the walk found is judged against what the walk
+/// told of it, as one about an entry it did not find is of its creation.
+///
+/// What the walk was refused, and a mount it met, is left to `wait` as for any
+/// other: the caller is told that what is there is not all known.
+fn seedTelling(f: *FsEvents, io: Io, id: WatchId, batch: *Batch) contract.AddError!void {
+    const seeding = f.seeding.getPtr(id).?;
+    const stream = f.streams.get(id).?;
+    while (!seeding.walker.done()) {
+        if (f.seedStep(io, id, batch)) |_| {} else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => |refused| {
+                if (!seeding.told) try batch.deferChange(f.gpa, io, id, stream.root, .overflow, null, stream.rootTarget());
+                seeding.told = true;
+                if (refusal.lasts(refused)) {
+                    seeding.walker.abandon(f.gpa);
+                } else {
+                    try seeding.walker.postpone(f.gpa);
+                    seeding.owes = true;
+                }
+            },
+        }
+    }
+    if (seeding.mount != null or seeding.owes) return;
+    var done = f.seeding.fetchOrderedRemove(id).?.value;
+    done.deinit(f.gpa);
 }
 
 /// Queues a change a checkpoint carried, as the watch resuming it would
@@ -2112,25 +2144,44 @@ fn rememberNew(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!?
 /// `late` is the walk's, `Seeding.late`. A resumed stream's records say what
 /// the log holds, so nothing is compared with a walk until the log has been
 /// read back.
-fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, late: ?stamp.Stamp, subject: []const u8, listed: ?Initial) !void {
-    if (stream.resumed and (late == null or stream.before != null)) return f.rememberObject(stream.id, subject, listed);
+///
+/// `telling` says that the walk tells what it finds. An entry made since the
+/// stream started is then remembered as well, with nothing to compare, since
+/// its going has to be told: its record says at most that it was written.
+/// Answers whether the entry is remembered, and so there to be told.
+fn rememberInitial(f: *FsEvents, io: Io, stream: *const Stream, late: ?stamp.Stamp, subject: []const u8, listed: ?Initial, telling: bool) !bool {
+    if (stream.resumed and (late == null or stream.before != null)) {
+        try f.rememberObject(stream.id, subject, listed);
+        return true;
+    }
     const meta: Initial = listed orelse if (Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false })) |stat|
         .of(stat)
     else |err| switch (err) {
         // Gone already: nothing to remember.
-        error.FileNotFound, error.NotDir => return,
+        error.FileNotFound, error.NotDir => return false,
         // There, and never to be compared with: it is known by its name.
-        else => if (refusal.lasts(err)) return f.rememberObject(stream.id, subject, null) else return err,
+        else => if (refusal.lasts(err)) {
+            try f.rememberObject(stream.id, subject, null);
+            return true;
+        } else return err,
     };
     const is_root = path_cmp.eql(subject, stream.root);
     var perhaps = false;
     if (!is_root and meta.ctime.compare(stream.since()) != .lt) switch (judgeAhead(f.gpa, stream, late, subject)) {
-        .created, .gone => return,
-        .existed, .untouched, .unknown => return f.rememberObject(stream.id, subject, meta),
+        .gone => return false,
+        .created => {
+            if (telling) try f.rememberObject(stream.id, subject, meta);
+            return telling;
+        },
+        .existed, .untouched, .unknown => {
+            try f.rememberObject(stream.id, subject, meta);
+            return true;
+        },
         .perhaps => perhaps = true,
     };
-    const known = try f.rememberNew(stream.id, subject) orelse return;
+    const known = try f.rememberNew(stream.id, subject) orelse return true;
     known.* = .{ .initial = meta, .inode = meta.inode, .perhaps = perhaps };
+    return true;
 }
 
 /// Old replay flags on an unchanged seeded path say nothing new. A missing
@@ -2337,7 +2388,10 @@ fn rekey(f: *FsEvents, id: WatchId, old: []const u8, new: []const u8) Allocator.
 ///
 /// Names and initial metadata only: no descriptor is kept, which is the
 /// difference between this and what the `kqueue` backend has to do.
-fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
+///
+/// `telling` is where each entry is told as existing, for an `add` that asks
+/// for it.
+fn seedStep(f: *FsEvents, io: Io, id: WatchId, telling: ?*Batch) !bool {
     const seeding = f.seeding.getPtr(id).?;
     const stream = f.streams.get(id).?;
     const Seeding_ = struct {
@@ -2346,6 +2400,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
         stream: *const Stream,
         late: ?stamp.Stamp,
         mount: *?[]u8,
+        telling: ?*Batch,
 
         const Self = @This();
 
@@ -2368,7 +2423,12 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
                 if (device) |on| if (on != s.stream.volume.device) try s.crosses(entry.path);
             }
             trace.log("fsevents seed remembered {s}", .{entry.path});
-            try s.f.rememberInitial(s.io, s.stream, s.late, entry.path, entry.meta);
+            const there = try s.f.rememberInitial(s.io, s.stream, s.late, entry.path, entry.meta, s.telling != null);
+            if (s.telling) |batch| {
+                const filter = &s.stream.filter;
+                if (there and !try filter.excludesKnown(s.io, filter.policy, s.stream.root, entry.path, .of(entry.kind)))
+                    try batch.deferChange(s.f.gpa, s.io, s.stream.id, entry.path, .existing, null, .of(entry.kind));
+            }
             return if (s.stream.scope == .tree) .into else .over;
         }
 
@@ -2386,7 +2446,7 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId) !bool {
     defer f.budget.end();
     // A listing that ends early counted a part of the folder.
     errdefer f.budget.partial(walker.frontier.items[walker.next]);
-    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .late = seeding.late, .mount = &seeding.mount };
+    const seeder: Seeding_ = .{ .f = f, .io = io, .stream = stream, .late = seeding.late, .mount = &seeding.mount, .telling = telling };
     return walker.step(*const Seeding_, true, Seeding_.visit, f.gpa, io, &seeder);
 }
 
@@ -2422,7 +2482,7 @@ fn seed(f: *FsEvents, io: Io, batch: *Batch, whole: bool) contract.PollError!boo
     const until = Awake.fromTimestamp(Io.Timestamp.now(io, .awake), .exact).saturatingAdd(seed_slice);
     var dirs: usize = 0;
     while (f.seedingNext()) |id| {
-        const more = f.seedStep(io, id) catch |err| switch (err) {
+        const more = f.seedStep(io, id, null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,
             else => |refused| try f.seedPast(io, batch, id, refused),

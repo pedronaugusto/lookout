@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `lookout.Kind` takes in `existing`. A `switch` over every member names it too; a watch that does not ask for it never tells one.
+
+### Added
+
+- `lookout.Watcher.AddOptions.existing`: a watch tells every path that is there, as `Kind.existing`, before any change, and nothing made, changed or removed while it was being added is left out.
+
 ### Fixed
 
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.

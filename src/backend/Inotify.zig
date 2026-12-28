@@ -297,13 +297,26 @@ pub fn add(
         try n.listenAbove(id);
         try n.budget.seed(io, abs_path);
     }
-    if (stat.kind != .directory or !options.recursive) return;
-    try n.coverTree(io, id, abs_path, .uncounted, batch);
+    if (stat.kind != .directory or !(options.recursive or options.existing)) return;
+    try n.coverTree(io, id, abs_path, .{ .existing = options.existing }, batch);
 }
 
+/// What `coverTree` does with what it finds, beside registering it.
+const Covering = struct {
+    /// Whether the entries of each new directory are counted now, or at its
+    /// first change.
+    counted: bool = false,
+    /// Whether each entry is told as existing.
+    existing: bool = false,
+};
+
 /// Registers every directory below `root` the watch `id` has not, one
-/// kernel watch each: inotify does not recurse. `counting` says whether
-/// the entries of each new one are counted now or at its first change.
+/// kernel watch each: inotify does not recurse. A watch that does not either
+/// has only the entries of `root` looked at.
+///
+/// Each directory is registered before it is listed, `root` by the caller:
+/// what is made or goes after that has a record, and what was there before
+/// is in the listing, so an entry told as existing is one whose going is told.
 ///
 /// One that cannot be listed is a hole in the watch, and said so, or put
 /// off: `forgo`. That `root` itself cannot be is returned, for the caller to
@@ -313,7 +326,7 @@ fn coverTree(
     io: Io,
     id: WatchId,
     root: []const u8,
-    counting: enum { counted, uncounted },
+    covering: Covering,
     batch: *Batch,
 ) (Allocator.Error || walk.Refused)!void {
     const Registering = struct {
@@ -322,7 +335,8 @@ fn coverTree(
         id: WatchId,
         root: []const u8,
         root_refused: ?walk.Refused = null,
-        counted: bool,
+        covering: Covering,
+        recursive: bool,
         batch: *Batch,
 
         const Self = @This();
@@ -339,12 +353,14 @@ fn coverTree(
         fn visit(r: *Self, entry: walk.Entry) walk.Ended!walk.Step {
             // Whatever the filter says of the name: it is an entry.
             try r.n.budget.found(entry.dir, entry.name);
-            if (entry.kind != .directory) return .over;
+            if (r.covering.existing and !try r.n.excluded(r.io, r.id, entry.path, .of(entry.kind)))
+                try r.batch.deferChange(r.n.gpa, r.io, r.id, entry.path, .existing, null, .of(entry.kind));
+            if (entry.kind != .directory or !r.recursive) return .over;
             // An excluded directory costs no kernel watch and is not
             // descended into, so its whole tree costs nothing.
             if (try r.n.pruned(r.io, r.id, entry.path)) return .over;
             switch (try r.n.cover(r.io, r.id, entry.path, r.batch)) {
-                .new => if (r.counted) try r.n.budget.begin(entry.path),
+                .new => if (r.covering.counted) try r.n.budget.begin(entry.path),
                 .held => {},
                 .gone, .refused => return .over,
             }
@@ -355,7 +371,7 @@ fn coverTree(
     // The walk's own listing is the count of each directory it goes into.
     defer n.budget.end();
     errdefer n.budget.abandon();
-    var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .counted = counting == .counted, .batch = batch };
+    var registering: Registering = .{ .n = n, .io = io, .id = id, .root = root, .covering = covering, .recursive = n.recursive(id), .batch = batch };
     try walk.treeWithHoles(*Registering, false, Registering.visit, Registering.hole, n.gpa, io, root, &registering);
     if (registering.root_refused) |refused| return refused;
 }
@@ -406,7 +422,7 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     // A watch that has stopped holds nothing, its root included, and a new
     // filter does not start it again.
     if (watch.recursive and watch.target == .directory and n.rootDescriptor(id) != null) {
-        try n.coverTree(io, id, watch.root, .counted, batch);
+        try n.coverTree(io, id, watch.root, .{ .counted = true }, batch);
     }
     // Every registration is decided before any is dropped: a question that
     // fails leaves the watch to the rollback above. A place in the list has
@@ -455,7 +471,7 @@ fn rescan(n: *Inotify, io: Io, id: WatchId, batch: *Batch) contract.PollError!vo
     }
     // Nothing in the walk adds or removes a watch: `watch` stays good.
     watch.put_off = false;
-    n.coverTree(io, id, watch.root, .counted, batch) catch |err| switch (err) {
+    n.coverTree(io, id, watch.root, .{ .counted = true }, batch) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => |refused| {

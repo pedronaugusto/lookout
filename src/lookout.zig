@@ -227,7 +227,8 @@ pub const WatchId = @import("types.zig").WatchId;
 ///
 /// Coalescing within one `Watcher.poll` keeps the most significant kind
 /// observed, in this order: `attributes` < `modified` < `closed` <
-/// `created` < `renamed` < `removed` < `overflow` < `unwatched`. A path
+/// `created` < `existing` < `renamed` < `removed` < `overflow` <
+/// `unwatched`. A path
 /// created and then written inside one window reports `created`; a path
 /// written and then deleted reports `removed`.
 /// With `Watcher.Options.debounce`, ordinary changes report the kind seen last.
@@ -319,6 +320,9 @@ pub const Watcher = struct {
     again_ms: u32 = refusal.again_ms,
     /// Whether that time has come, and no `collect` has seen it yet.
     due: bool = false,
+    /// Whether what a watch being added holds is to be told as existing:
+    /// set while its links are followed, whose directories are part of it.
+    listing: bool = false,
     /// Overflow notices `poll` has handed out. See `Stats.overflows`.
     overflows: u64 = 0,
     /// What `poll` has handed out, with `Options.history`. Heap-allocated
@@ -648,9 +652,16 @@ pub const Watcher = struct {
             .identity_override = options.identity,
         });
         errdefer _ = w.table.swapRemove(id);
+        const queued = w.batch.deferred.items.len;
+        errdefer w.batch.takeBack(w.gpa, queued);
+        // The path itself, first; what is below it is the backend's to tell,
+        // from the listing it judges the next change against.
+        if (options.existing) try w.batch.deferChange(w.gpa, io, id, abs, .existing, null, .of(stat.kind));
         try w.addBackend(io, id, abs, abs, options);
         w.ids = ids;
         if (options.follow_symlinks and options.recursive and stat.kind == .directory) {
+            w.listing = options.existing;
+            defer w.listing = false;
             w.follow(io, id, abs, options.filter, options.max_followed_links, false) catch |err| {
                 w.removeBackend(io, id);
                 w.batch.discardFuture(w.gpa, id);
@@ -1461,7 +1472,10 @@ pub const Watcher = struct {
         // Before anything blocks: a watch that came back half
         // registered says so at once rather than when the tree next
         // happens to change.
-        try w.batch.flush(w.gpa, io);
+        const listed = try w.batch.flush(w.gpa, io);
+        // What exists comes before any change, over as many windows as it
+        // takes, and only the last of them has room for one.
+        if (listed and w.batch.full()) return w.batch.events.items;
         // A failed poll's wait may have read what its collect never saw:
         // a parked watch's ancestor changing, a link to follow. It is
         // collected now, as the failed poll would have. So is a loss told
@@ -1469,6 +1483,13 @@ pub const Watcher = struct {
         if (w.uncollected or w.batch.changes_lost) try w.collect(io);
         const immediate = timing.expired(io, until);
         if (w.woken.swap(.quiet, .acquire) == .woken) return w.batch.events.items;
+        // What the system queued while the watch was being added is merged
+        // into what was listed then, whatever windows the caller asked for.
+        if (listed) {
+            try w.wait(io, timing.within(0));
+            try w.collect(io);
+            if (w.woken.swap(.quiet, .acquire) == .woken) return w.batch.events.items;
+        }
 
         while (w.batch.events.items.len == 0) {
             // A path that is settling has a deadline of its own, so the
@@ -1595,7 +1616,7 @@ pub const Watcher = struct {
         // at a time: nothing in it is a place to stop.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
-        try w.batch.flush(w.gpa, io);
+        _ = try w.batch.flush(w.gpa, io);
         try w.batch.promote(w.gpa, io);
         try w.settlePending(io);
         try w.followNoted(io);
@@ -1604,7 +1625,7 @@ pub const Watcher = struct {
         // What a refilter made of a rename is this delivery's too: a wait
         // with no deadline would keep it until something else happened. It
         // meets the ceiling like anything else.
-        try w.batch.flush(w.gpa, io);
+        _ = try w.batch.flush(w.gpa, io);
         try w.reportDropped(io);
         w.uncollected = false;
         w.due = false;
@@ -1900,7 +1921,7 @@ pub const Watcher = struct {
             const w = of(h);
             try w.batch.aliases.put(w.gpa, link.id, &link.alias);
             errdefer _ = w.batch.aliases.swapRemove(link.id);
-            w.addBackend(io, link.id, link.target, link.target, .{ .recursive = true, .filter = link.filter() }) catch |err| return switch (err) {
+            w.addBackend(io, link.id, link.target, link.target, .{ .recursive = true, .filter = link.filter(), .existing = w.listing }) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Canceled => error.Canceled,
                 else => |refused| if (passes(refused)) error.Refused else {

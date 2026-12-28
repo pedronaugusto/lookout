@@ -239,6 +239,30 @@ pub const AddOptions = struct {
     /// The patterns are copied by `Watcher.add`; `Filter.context` is
     /// not, and whatever it points at must outlive the watch.
     filter: Filter = .none,
+    /// Tell what is there first. The first `poll` after the `add` hands out
+    /// `Kind.existing` for the watched path and for every path below it that
+    /// the watch covers and its filter keeps, and changes only after those.
+    /// Off by default: a watch is about what changes. A directory comes
+    /// before what is in it.
+    ///
+    /// Nothing falls between the list and the changes. A path made, changed
+    /// or removed while the watch was being added is told as existing, as
+    /// its change, or as both, and never left out: one that is told and goes
+    /// is `Kind.removed`. A file still being written by then is told as
+    /// existing, and holds what it holds when it is read after that. A program can so build its picture of the tree from
+    /// the events alone, and needs no walk of its own beside the watch.
+    ///
+    /// The list is held in memory until it is told, one path for each entry,
+    /// and where it is longer than `Options.max_events` it comes over as many
+    /// polls as it takes. A directory past `Options.max_dir_entries` is told
+    /// as far as it was listed, with the `Kind.overflow` that says so; one
+    /// that cannot be read is told, and nothing in it.
+    ///
+    /// It is the tree as `add` found it. What a later `Watcher.refilter`
+    /// admits is not told, and what a `pending` watch finds when its path
+    /// appears is `Kind.created`, being new. The path and what is in it are
+    /// told if the path is there by the time of the `add`.
+    existing: bool = false,
     /// Accept a path that is not there yet, instead of failing the `add`
     /// with `error.FileNotFound`.
     ///

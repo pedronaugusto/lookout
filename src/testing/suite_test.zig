@@ -4212,3 +4212,218 @@ test "the watches are listed in the order they were added, after a removal too" 
         try std.testing.expectEqualStrings(p, info.path);
     }
 }
+
+/// What a watcher told of each path, in the order it told it.
+const Told = struct {
+    paths: std.array_hash_map.String(std.ArrayList(Kind)) = .empty,
+
+    fn deinit(t: *Told) void {
+        const gpa = std.testing.allocator;
+        for (t.paths.keys(), t.paths.values()) |path, *kinds| {
+            gpa.free(path);
+            kinds.deinit(gpa);
+        }
+        t.paths.deinit(gpa);
+    }
+
+    fn take(t: *Told, events: []const lookout.Event) !void {
+        const gpa = std.testing.allocator;
+        for (events) |event| {
+            if (t.paths.getPtr(event.path)) |kinds| {
+                try kinds.append(gpa, event.kind);
+                continue;
+            }
+            const path = try gpa.dupe(u8, event.path);
+            errdefer gpa.free(path);
+            var kinds: std.ArrayList(Kind) = .empty;
+            errdefer kinds.deinit(gpa);
+            try kinds.append(gpa, event.kind);
+            try t.paths.put(gpa, path, kinds);
+        }
+    }
+
+    /// Everything until the system is past what was done before.
+    fn all(f: *Fixture) !Told {
+        var t: Told = .{};
+        errdefer t.deinit();
+        var pace: wait.Pace = try .start(&f.watcher);
+        defer pace.end();
+        while (try pace.running()) try t.take(try pace.poll(f.io, ms(200)));
+        return t;
+    }
+
+    /// That `sub_path` was told as existing, first and once. FSEvents may add
+    /// that a file written just before the watch was written, and nothing
+    /// else.
+    fn expectExisting(t: *const Told, f: *Fixture, sub_path: []const u8) !void {
+        const kinds = try t.of(f, sub_path);
+        try std.testing.expect(kinds.len != 0);
+        try expect.equal(Kind.existing, kinds[0]);
+        for (kinds[1..]) |kind| try std.testing.expect(f.watcher.backend() == .fsevents and (kind == .modified or kind == .attributes));
+    }
+
+    fn of(t: *const Told, f: *Fixture, sub_path: []const u8) ![]const Kind {
+        const path = if (sub_path.len == 0) try std.testing.allocator.dupe(u8, f.root) else try f.path(sub_path);
+        defer std.testing.allocator.free(path);
+        return if (t.paths.get(path)) |kinds| kinds.items else &.{};
+    }
+};
+
+test "a watch that asks is told what is there, once each, a directory before what is in it" {
+    for (backends) |backend| for ([_]bool{ true, false }) |recursive| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.write("a.txt", "one");
+        try f.tmp.dir.createDirPath(std.testing.io, "sub/inner");
+        try f.write("sub/deep.txt", "two");
+        try f.write("left.log", "three");
+        try f.settle();
+
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = recursive, .existing = true, .filter = .{ .ignore = &.{"*.log"} } });
+        var told = try Told.all(&f);
+        defer told.deinit();
+
+        const wants = [_]struct { []const u8, bool }{ .{ "", true }, .{ "a.txt", true }, .{ "sub", true }, .{ "sub/inner", recursive }, .{ "sub/deep.txt", recursive }, .{ "left.log", false } };
+        var expected: usize = 0;
+        for (wants) |want| {
+            if (want[1]) try told.expectExisting(&f, want[0]) else try expect.equal(@as(usize, 0), (try told.of(&f, want[0])).len);
+            expected += @intFromBool(want[1]);
+        }
+        try expect.equal(expected, told.paths.count());
+        try std.testing.expectEqualStrings(f.root, told.paths.keys()[0]);
+        if (recursive) {
+            const sub = try f.path("sub");
+            defer std.testing.allocator.free(sub);
+            const deep = try f.path("sub/deep.txt");
+            defer std.testing.allocator.free(deep);
+            try std.testing.expect(told.paths.getIndex(sub).? < told.paths.getIndex(deep).?);
+        }
+    };
+}
+
+test "nothing done between the list and the first poll is left out" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.write("kept.txt", "one");
+        try f.write("gone.txt", "one");
+        try f.write("written.txt", "one");
+        try f.tmp.dir.createDirPath(std.testing.io, "sub");
+        try f.write("sub/gone.txt", "one");
+        try f.settle();
+
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true, .existing = true });
+        try f.tmp.dir.deleteFile(std.testing.io, "gone.txt");
+        try f.tmp.dir.deleteFile(std.testing.io, "sub/gone.txt");
+        try f.write("written.txt", "one and two");
+        try f.write("made.txt", "one");
+        var told = try Told.all(&f);
+        defer told.deinit();
+
+        try told.expectExisting(&f, "kept.txt");
+        // The last word on each is what is so: told first or not.
+        for ([_][]const u8{ "gone.txt", "sub/gone.txt" }) |name| {
+            const kinds = try told.of(&f, name);
+            try std.testing.expect(kinds.len != 0);
+            try expect.equal(Kind.removed, kinds[kinds.len - 1]);
+        }
+        const written = try told.of(&f, "written.txt");
+        try std.testing.expect(written.len != 0);
+        try expect.equal(Kind.existing, written[0]);
+        const made = try told.of(&f, "made.txt");
+        try std.testing.expect(made.len != 0);
+        try expect.equal(Kind.created, made[0]);
+    }
+}
+
+test "a list longer than one poll holds comes whole, with no overflow, held back by nothing" {
+    for (backends) |backend| {
+        var f = try Fixture.initOptions(.{ .backend = backend, .poll_interval = .fromMilliseconds(20), .max_events = 4, .debounce = .fromMilliseconds(20) });
+        defer f.deinit();
+        for (0..10) |i| {
+            var name: [8]u8 = undefined;
+            try f.write(try std.mem.print(&name, "f{d}", .{i}), "x");
+        }
+        try f.settle();
+        _ = try wait.add(&f.watcher, f.io, f.root, .{ .existing = true });
+
+        var told: Told = .{};
+        defer told.deinit();
+        // Eleven paths, four to a poll that does not wait.
+        for ([_]usize{ 4, 4, 3 }) |count| {
+            const events = try f.watcher.poll(f.io, ms(0));
+            try expect.equal(count, events.len);
+            try told.take(events);
+        }
+        try expect.equal(@as(usize, 11), told.paths.count());
+        for (told.paths.values()) |kinds| try std.testing.expectEqualSlices(Kind, &.{.existing}, kinds.items);
+        try expect.equal(@as(u64, 0), f.watcher.stats().overflows);
+    }
+}
+
+test "a watch on a file is told of it, and one waiting for its path of what it finds as made" {
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.write("a.txt", "one");
+        try f.settle();
+        const file = try f.path("a.txt");
+        defer std.testing.allocator.free(file);
+        const later = try f.path("later");
+        defer std.testing.allocator.free(later);
+        _ = try wait.add(&f.watcher, f.io, file, .{ .existing = true });
+        _ = try wait.add(&f.watcher, f.io, later, .{ .existing = true, .pending = true });
+        try f.expectEvent("a.txt", .existing);
+        try f.write("later", "one");
+        try f.expectEvent("later", .created);
+    }
+}
+
+test "what a followed link leads to is part of the list, spelled under the link" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for (backends) |backend| {
+        var f = try Fixture.init(backend);
+        defer f.deinit();
+        try f.tmp.dir.createDirPath(std.testing.io, "watched");
+        try f.tmp.dir.createDirPath(std.testing.io, "outside");
+        try f.write("outside/deep.txt", "one");
+        try f.tmp.dir.symLink(std.testing.io, "../outside", "watched/link", .{ .is_directory = true });
+        try f.settle();
+        const root = try f.path("watched");
+        defer std.testing.allocator.free(root);
+        _ = try wait.add(&f.watcher, f.io, root, .{ .recursive = true, .follow_symlinks = true, .existing = true });
+        var told = try Told.all(&f);
+        defer told.deinit();
+        for ([_][]const u8{ "watched", "watched/link", "watched/link/deep.txt" }) |name|
+            try told.expectExisting(&f, name);
+        try expect.equal(@as(usize, 3), told.paths.count());
+    }
+}
+
+test "an add that runs out of memory tells nothing of what it had listed" {
+    for (backends) |backend| {
+        const gpa = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(std.testing.io, "sub");
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/deep.txt", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+        defer gpa.free(root);
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{});
+            var watcher: Watcher = try .init(failing.allocator(), std.testing.io, .{ .backend = backend });
+            defer watcher.deinit(std.testing.io);
+            failing.fail_index = failing.alloc_index + fail_index;
+            const answer = watcher.add(std.testing.io, root, .{ .recursive = true, .existing = true });
+            failing.fail_index = std.math.maxInt(usize);
+            if (answer) |_| {
+                try expect.equal(@as(usize, 3), watcher.batch.deferred.items.len);
+                if (!failing.has_induced_failure) break;
+            } else |err| {
+                try expect.equal(error.OutOfMemory, err);
+                try expect.equal(@as(usize, 0), watcher.batch.deferred.items.len);
+            }
+        }
+    }
+}

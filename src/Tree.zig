@@ -242,15 +242,30 @@ pub fn addWatch(
         }
         _ = try t.createDirectory(io, id, null, node_path, added, batch);
     }
-    if (!recursive) return;
-
     // The initial listing of each directory is the list of subdirectories
     // to descend into, so the walk costs no extra syscalls. The frontier
     // is an index into `added` rather than a pointer because creating a
     // node can rehash `nodes`.
     var frontier = start;
-    while (frontier < added.items.len) : (frontier += 1) {
+    while (recursive and frontier < added.items.len) : (frontier += 1) {
         try t.descend(io, added.items[frontier], added, batch);
+    }
+    if (options.existing) try t.tellListed(io, added.items[start..], batch);
+}
+
+/// Tells each entry the directory nodes `ids` were listed with as existing.
+/// Those listings are what the next ones are compared with, so whatever
+/// becomes of an entry told here is told as well.
+fn tellListed(t: *Tree, io: Io, ids: []const NodeId, batch: *Batch) Batch.PushError!void {
+    for (ids) |id| {
+        const node = t.nodes.get(id) orelse continue;
+        if (node.role != .directory) continue;
+        for (node.snapshot.entries.keys(), node.snapshot.entries.values()) |name, meta| {
+            const child = try std.Io.Dir.path.join(t.gpa, &.{ node.path, name });
+            defer t.gpa.free(child);
+            if (try t.excludedKnown(io, node.watch, child, .of(meta.file_kind))) continue;
+            try batch.deferChange(t.gpa, io, node.watch, child, .existing, null, .of(meta.file_kind));
+        }
     }
 }
 

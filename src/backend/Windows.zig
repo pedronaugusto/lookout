@@ -45,6 +45,7 @@ const refusal = @import("../refusal.zig");
 const records = @import("windows/records.zig");
 const timing = @import("../timing.zig");
 const trace = @import("../trace.zig");
+const walk = @import("../walk.zig");
 const Options = @import("../options.zig").Options;
 const contract = @import("../watch_contract.zig");
 const aegis = @import("aegis");
@@ -270,7 +271,6 @@ pub fn add(
     options: AddOptions,
     batch: *Batch,
 ) contract.AddError!void {
-    _ = batch;
     const stat = try Io.Dir.cwd().statFile(io, abs_path, .{});
     const is_dir = stat.kind == .directory;
 
@@ -316,6 +316,58 @@ pub fn add(
     try w.watches.put(w.gpa, id, watch);
     errdefer _ = w.watches.swapRemove(id);
     try w.arm(watch);
+    if (options.existing and is_dir) {
+        // The kernel writes into the buffer until the read has ended.
+        errdefer w.disarm(io, watch);
+        try w.tellPresent(io, watch, batch);
+    }
+}
+
+/// Ends the read `arm` posted, for a watch that is not to be after all.
+fn disarm(w: *Windows, io: Io, watch: *Watch) void {
+    if (!watch.request.outstanding) return;
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    watch.request.cancel();
+    while (!watch.request.ended()) {
+        w.changes.wait(io, .none) catch aegis.assert.never("an unbounded wait under blocked cancelation has neither a timeout nor a cancel");
+    }
+    _ = watch.request.take();
+}
+
+/// Tells each entry the watch covers as existing. The read is posted before
+/// the first directory is listed: whatever is made, changed or removed after
+/// that has a record, whether or not this saw it.
+fn tellPresent(w: *Windows, io: Io, watch: *const Watch, batch: *Batch) contract.AddError!void {
+    const Telling = struct {
+        w: *Windows,
+        io: Io,
+        watch: *const Watch,
+        batch: *Batch,
+
+        const Self = @This();
+
+        fn hole(t: Self, dir: []const u8, refused: walk.Refused) walk.Ended!void {
+            // The watch reports what happens in it all the same: what is
+            // not known is what it holds, which is what an overflow says.
+            // One that is gone, or is not ours to list, holds nothing for us.
+            if (refusal.lasts(refused)) return;
+            trace.log("windows not listed dir={s} err={t}", .{ dir, refused });
+            try t.batch.deferChange(t.w.gpa, t.io, t.watch.id, t.watch.root, .overflow, null, .directory);
+        }
+
+        fn visit(t: Self, entry: walk.Entry) walk.Ended!walk.Step {
+            if (try t.w.wants(t.io, t.watch, entry.path))
+                try t.batch.deferChange(t.w.gpa, t.io, t.watch.id, entry.path, .existing, null, .of(entry.kind));
+            if (entry.kind != .directory or !t.watch.recursive) return .over;
+            const filter = &t.watch.filter;
+            if (filter.isEmpty()) return .into;
+            const policy = t.w.names.policy(t.io, entry.dir, t.watch.identity_override);
+            return if (try filter.prunesPolicy(t.io, policy, t.watch.root, entry.path)) .over else .into;
+        }
+    };
+    w.names.forget();
+    try walk.treeWithHoles(Telling, false, Telling.visit, Telling.hole, w.gpa, io, watch.root, .{ .w = w, .io = io, .watch = watch, .batch = batch });
 }
 
 /// Takes back a watch's outstanding read and holds a completion that read

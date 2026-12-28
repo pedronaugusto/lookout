@@ -45,6 +45,20 @@ for (try watcher.poll(io, one_second)) |event| {
 ```
 <!-- END GENERATED -->
 
+A program that keeps a picture of the tree asks for what is there first, and needs no
+walk of its own beside the watch:
+
+```zig
+_ = try watcher.add(io, dir_path, .{ .recursive = true, .existing = true });
+while (true) {
+    for (try watcher.poll(io, .none)) |event| switch (event.kind) {
+        .existing, .created, .modified => try index.read(event.path),
+        .removed => index.drop(event.path),
+        else => {},
+    };
+}
+```
+
 ## Design
 
 [docs/design.md](docs/design.md) gives the layers, who owns which state, what
@@ -82,6 +96,12 @@ is judged by the file's own birth and change times against the moment the stream
 (exact on APFS; on a volume with coarse times the doubt goes to reporting), and a removal
 there is `removed`. A watch resumed from a checkpoint is walked by `add`, which reports
 what changed while nothing watched.
+
+`AddOptions.existing` has a watch tell what is there before it tells a change: each path
+as `existing`, a directory before what is in it, over as many polls as `max_events` makes
+of it. Nothing falls between the list and the changes on any backend: a path told and
+then removed is `removed`, and one made or written meanwhile is told as existing, as its
+change, or as both. `add` then walks the tree on every backend, FSEvents included.
 
 Recursive watches do not follow symbolic links unless `follow_symlinks` is set. With it,
 a link to a directory is watched as if the directory were there, wherever it leads,
