@@ -843,7 +843,8 @@ pub fn rescanDirectory(
         // and a non-recursive one deliberately does not look inside.
         // Another directory at the name is not that: the one registered
         // here is gone, and its handle lists nothing of the new one.
-        const remade = recursive and change.replaced and change.file_kind == .directory;
+        // Where the watch does not go into it, its name is all there is to tell.
+        const remade = change.replaced and change.file_kind == .directory;
         if (change.file_kind == .directory and !remade and
             (change.kind == .modified or change.kind == .attributes)) continue;
 
@@ -878,7 +879,7 @@ pub fn rescanDirectory(
             continue;
         }
         if (!out) {
-            try batch.push(t.gpa, io, watch, child, change.kind, .of(change.file_kind));
+            try batch.push(t.gpa, io, watch, child, if (remade) .removed else change.kind, .of(change.file_kind));
         } else if (change.file_kind != .file or change.kind == .created or change.kind == .removed) {
             // A write to a file leads nowhere. A link made to lead elsewhere
             // is a change to it in place.

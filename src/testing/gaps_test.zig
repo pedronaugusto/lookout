@@ -664,6 +664,38 @@ test "a polled root replaced by another directory at its name is gone" {
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
 }
 
+test "a directory replaced by another is told by a watch that does not go into it" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (backends) |backend| for ([_]lookout.Watcher.AddOptions{ .{}, .{ .recursive = true, .filter = .{ .max_depth = 1 } } }) |options| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        for ([_][]const u8{ "w/a", "w/b" }) |name| try tmp.dir.createDirPath(io, name);
+        const root = try tmp.dir.realPathFileAlloc(io, "w", gpa);
+        defer gpa.free(root);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, options);
+        try wait.drain(&watcher, io);
+
+        // The two change names, through one the watch does not see.
+        try tmp.dir.rename("w/a", tmp.dir, "aside", io);
+        try tmp.dir.rename("w/b", tmp.dir, "w/a", io);
+        try tmp.dir.rename("aside", tmp.dir, "w/b", io);
+        var heard: [2]bool = @splat(false);
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(heard[0] and heard[1])) for (try pace.poll(io, ms(200))) |event| {
+            try expect.equal(lookout.Target.directory, event.target);
+            for ([_][]const u8{ "a", "b" }, &heard) |name, *is| {
+                if (std.mem.eql(u8, std.Io.Dir.path.basename(event.path), name)) is.* = true;
+            }
+        };
+        try wait.seen(&watcher, heard[0] and heard[1]);
+    };
+}
+
 /// Takes the way into the directory `name` away, or `error.SkipZigTest`
 /// where permissions do not stop whoever runs the tests: its entries can
 /// still be listed through a handle already open, and none looked at.

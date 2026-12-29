@@ -33,6 +33,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a directory that takes the name of another, by a swap or by a move over an empty one, is told: `removed` at the name, which asks for another look at it, as for a directory deleted and made again. Nothing was said, and a removal of what had come with it was not told either. A file and a directory that swap names are told at both.
 - On FSEvents, a watch on a file says `removed` when the directory the file is in, or one above it, is moved or deleted, and `created` when the file is at its path again. It said nothing then or ever after.
 - On FSEvents, a recursive watch that already crosses a mounted volume says `overflow` for each other volume mounted below it, and for each one unmounted. Only the first mount was told.
+- On `kqueue` and on a polled watch, a directory replaced by another at its name is `removed` where the watch does not recurse, and at the last level of `Filter.max_depth`. It was told only where the watch goes into the directory.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 
 ## [0.10.1] - 2026-12-27
