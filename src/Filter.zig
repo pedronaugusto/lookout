@@ -129,7 +129,8 @@ max_depth: ?usize = null,
 /// The files are read when a path below them is first asked about, and
 /// read again when an event names one of them anywhere under the watch:
 /// the watch is then refiltered (`lookout.Watcher.refilter`) against
-/// what they now say. A `Kind.overflow` reads them again as well, since
+/// what they now say. A directory made at a name, or moved to it, is asked
+/// for its own files, whatever was read there before. A `Kind.overflow` reads them again as well, since
 /// the change to one may be among what was lost. A file that is there and
 /// cannot be read counts as absent, as git warns and goes on, and is listed
 /// by `lookout.Watcher.unreadIgnoreFiles`. A read that runs out of memory

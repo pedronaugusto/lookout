@@ -189,14 +189,24 @@ pub fn prunesPolicy(c: *const CompiledFilter, io: std.Io, policy: identity.Polic
     return c.outside(io, policy, root, subject, .walk);
 }
 
+/// What an event says of the path it names: that something came to be there
+/// or went, or no more than that what is there changed.
+pub const Noticed = enum { name, contents };
+
 /// Notes an event for `subject`, asked before the filter decides whether
 /// to report it: one naming an ignore file under `root` marks the watch's
-/// reading changed, and the watcher refilters the watch. A walk never
+/// reading changed, and the watcher refilters the watch. One that says
+/// another thing is at the name lets go of the ignore files read below it, so
+/// that a directory made, or moved, there is judged by its own. A walk never
 /// asks this, so a refilter's own walk does not refilter again.
-pub fn noticeEvent(c: *const CompiledFilter, root: []const u8, subject: []const u8) void {
+pub fn noticeEvent(c: *const CompiledFilter, root: []const u8, subject: []const u8, noticed: Noticed) void {
     const files = c.ignore_files orelse return;
-    if (path.relative(root, subject) == null) return;
-    if (IgnoreState.namesFile(files.names, root, subject)) files.state.?.changed = true;
+    const rest = path.relative(root, subject) orelse return;
+    if (IgnoreState.namesFile(files.names, root, subject)) {
+        files.state.?.changed = true;
+        return;
+    }
+    if (noticed == .name) files.state.?.forget(root, subject, rest);
 }
 
 /// `prunesPolicy` with everything but the ignore files, which it never

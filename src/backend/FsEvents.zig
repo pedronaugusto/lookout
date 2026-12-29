@@ -1752,8 +1752,11 @@ fn report(
         trace.log("fsevents drop out-of-scope root={s} path={s}", .{ stream.root, record.path });
         return;
     }
-    // An ignore file changed is a change to the rules, reported or not.
-    stream.filter.noticeEvent(stream.root, record.path);
+    // An ignore file changed is a change to the rules, reported or not, and so
+    // is another directory at a name. The flags add up, so a name is one that
+    // may hold another by now for as long as the system says it was made.
+    const moves = flag.item_created | flag.item_removed | flag.item_renamed | flag.root_changed;
+    stream.filter.noticeEvent(stream.root, record.path, if (record.flags & moves != 0) .name else .contents);
     // The watched path itself moved or vanished. FSEvents reports both
     // against the root with one flag and does not say which, and
     // `lookout.reportsRootMove` is what a caller switches on: it answers
@@ -2220,8 +2223,8 @@ fn joined(
     target: Target,
 ) contract.PollError!void {
     const id = stream.id;
-    stream.filter.noticeEvent(stream.root, to);
-    stream.filter.noticeEvent(stream.root, from);
+    stream.filter.noticeEvent(stream.root, to, .name);
+    stream.filter.noticeEvent(stream.root, from, .name);
     const keeps_to = !try stream.filter.excludes(io, stream.root, to);
     const keeps_from = !try stream.filter.excludes(io, stream.root, from);
     if (!keeps_to) try batch.leaveOut(f.gpa, io, id, to, .created);

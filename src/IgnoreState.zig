@@ -13,7 +13,9 @@
 //! An event naming an ignore file under the watch marks it `changed`, and
 //! so does an overflow, which may have swallowed one; the watcher then
 //! drops every reading (`reset`) and refilters the watch, so the next
-//! question reads the files afresh.
+//! question reads the files afresh. What was read of a directory is let go
+//! of when something else is at its name (`forget`), before anything is asked
+//! of that.
 //!
 //! One thread asks at a time: the watcher's.
 
@@ -23,6 +25,7 @@ const sweep = @import("sweep");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const path_cmp = @import("path.zig");
 
 const State = @This();
 
@@ -50,6 +53,10 @@ const Reading = struct {
     dir: ?aegis.own.Dir,
     /// How many of the checker's skipped files are in `unread`.
     listed: usize = 0,
+    /// The root is another directory by now, or what is another below it
+    /// could not be said to the checker: the next question makes the reading
+    /// again.
+    stale: bool = false,
 
     fn deinit(r: *Reading, gpa: Allocator, io: Io) void {
         if (r.checker) |*c| c.deinit();
@@ -96,6 +103,50 @@ pub fn namesFile(names: []const []const u8, root: []const u8, subject: []const u
     const base = std.Io.Dir.path.basename(subject);
     for (names) |name| if (std.mem.eql(u8, base, name)) return true;
     return false;
+}
+
+/// Lets go of what was read of `subject` and of what is below it, `rest` being
+/// its path below `root`: it went, or came to be, and its ignore files are not
+/// those read under its name. Nothing is read here.
+pub fn forget(s: *State, root: []const u8, subject: []const u8, rest: []const u8) void {
+    const r = for (s.readings.items) |*held| {
+        if (std.mem.eql(u8, held.root, root)) break held;
+    } else return;
+    if (rest.len == 0) {
+        r.stale = true;
+        return;
+    }
+    const checker = if (r.checker) |*c| c else return;
+    const skipped = checker.stack.skipped().len;
+    if (builtin.target.os.tag == .windows) {
+        const slashed = s.gpa.dupe(u8, rest) catch |err| switch (err) {
+            // Every file is read again instead.
+            error.OutOfMemory => {
+                r.stale = true;
+                return;
+            },
+        };
+        defer s.gpa.free(slashed);
+        std.mem.replaceScalar(u8, slashed, '\\', '/');
+        checker.forget(slashed);
+    } else checker.forget(rest);
+    if (checker.stack.skipped().len == skipped) return;
+    r.listed = 0;
+    s.dropUnread(subject);
+}
+
+/// Lists none of the unread files at `dir` or below it any more.
+fn dropUnread(s: *State, dir: []const u8) void {
+    var kept: usize = 0;
+    for (s.unread.items) |path| {
+        if (path_cmp.within(dir, path)) {
+            s.gpa.free(path);
+            continue;
+        }
+        s.unread.items[kept] = path;
+        kept += 1;
+    }
+    s.unread.shrinkRetainingCapacity(kept);
 }
 
 /// Whether the ignore files under `root` exclude `rest`, the path below it
@@ -167,7 +218,8 @@ fn ask(checker: *sweep.ignore.Checker, io: Io, path: []const u8, kind: sweep.Kin
 fn reading(s: *State, io: Io, names: []const []const u8, case: sweep.Case, root: []const u8) Error!?*Reading {
     for (s.readings.items, 0..) |*r, i| {
         if (!std.mem.eql(u8, r.root, root)) continue;
-        if (r.case == case and sameNames(r.names, names)) return r;
+        if (!r.stale and r.case == case and sameNames(r.names, names)) return r;
+        if (r.stale) s.dropUnread(root);
         r.deinit(s.gpa, io);
         _ = s.readings.swapRemove(i);
         break;

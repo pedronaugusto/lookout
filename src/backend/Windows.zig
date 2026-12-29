@@ -1018,8 +1018,9 @@ fn report(w: *Windows, io: Io, watch: *Watch, transferred: u32, batch: *Batch) c
         });
 
         const said: Target = if (record.kind()) |kind| .of(kind) else .unknown;
-        // An ignore file changed is a change to the rules, reported or not.
-        watch.filter.noticeEvent(watch.root, path);
+        // An ignore file changed is a change to the rules, reported or not, and
+        // so is another directory at a name.
+        watch.filter.noticeEvent(watch.root, path, if (record.action == c.file_action_modified) .contents else .name);
         // The kernel walked the tree whatever the filter says; what the
         // filter can still do is keep the event from the caller. The two
         // names of a rename are the exception: they are paired first and

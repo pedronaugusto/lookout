@@ -1015,8 +1015,10 @@ fn decode(n: *Inotify, io: Io, event: records.Record, owner: Owner) contract.Pol
     }
     const full: []const u8 = n.named.items;
 
-    // An ignore file changed is a change to the rules, reported or not.
-    if (n.watches.get(watch)) |held| held.filter.noticeEvent(held.root, full);
+    // An ignore file changed is a change to the rules, reported or not, and so
+    // is another directory at a name.
+    const moves = linux.IN.CREATE | linux.IN.DELETE | linux.IN.MOVED_FROM | linux.IN.MOVED_TO;
+    if (n.watches.get(watch)) |held| held.filter.noticeEvent(held.root, full, if (event.mask & moves != 0) .name else .contents);
     // Excluded before anything is reported, registered or counted: the
     // path is not part of this watch at all.
     const vanished = event.mask & (linux.IN.DELETE | linux.IN.MOVED_FROM) != 0;

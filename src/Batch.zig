@@ -772,8 +772,8 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     defer if (there) |spelled| gpa.free(spelled);
     // An ignore file changed is a change to the rules, kept or not. One
     // that is there is what the rules were read from.
-    if (kind != .existing) alias.filter.noticeEvent(alias.root, here);
-    if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled);
+    if (kind != .existing) alias.filter.noticeEvent(alias.root, here, noticedBy(kind));
+    if (there) |spelled| alias.filter.noticeEvent(alias.root, spelled, .name);
     const keeps = try alias.keeps(&b.names, io, here, kind, target, knownOf(kind, target));
     if (kind == .renamed and there != null) {
         const keeps_from = try alias.keeps(&b.names, io, there.?, kind, target, .unknown);
@@ -786,6 +786,15 @@ fn pushAliased(b: *Batch, gpa: Allocator, io: Io, alias: *const Alias, subject: 
     }
     if (!keeps) return b.leaveOut(gpa, io, alias.owner, here, kind);
     try b.pushDetail(gpa, io, alias.owner, here, kind, null, target);
+}
+
+/// What a change of `kind` says to the ignore files read: see
+/// `CompiledFilter.noticeEvent`.
+fn noticedBy(kind: Kind) CompiledFilter.Noticed {
+    return switch (kind) {
+        .created, .removed, .renamed => .name,
+        .modified, .attributes, .closed, .existing, .overflow, .unwatched => .contents,
+    };
 }
 
 /// Records a change to a name the watch's filter leaves out. Nothing is

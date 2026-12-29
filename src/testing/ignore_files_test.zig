@@ -94,6 +94,131 @@ test "a .gitignore added, changed and removed under a live watch admits and drop
     };
 }
 
+test "a directory at the name of another is judged by its own ignore files" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for (wait.backends) |backend| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "d");
+        try tmp.dir.writeFile(io, .{ .sub_path = "d/.gitignore", .data = "*.log\n" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+        try wait.drain(&watcher, io);
+        try expectWrite(&watcher, io, tmp.dir, root, "in d", "d/a.log", false);
+
+        // The file went with its directory.
+        try tmp.dir.rename("d", tmp.dir, "moved", io);
+        try tmp.dir.createDirPath(io, "d");
+        try wait.drain(&watcher, io);
+        try expectWrite(&watcher, io, tmp.dir, root, "moved with d", "d/b.log", true);
+        try expectWrite(&watcher, io, tmp.dir, root, "moved with d", "moved/b.log", false);
+
+        // And it comes back with it.
+        try tmp.dir.rename("d", tmp.dir, "plain", io);
+        try tmp.dir.rename("moved", tmp.dir, "d", io);
+        try wait.drain(&watcher, io);
+        try expectWrite(&watcher, io, tmp.dir, root, "moved back", "d/c.log", false);
+        try expectWrite(&watcher, io, tmp.dir, root, "moved back", "plain/c.log", true);
+    }
+}
+
+test "what was read of a directory goes with its name, and nothing else does" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d/deep");
+    try tmp.dir.createDirPath(io, "kept");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/.gitignore", .data = "*.log\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "kept/.gitignore", .data = "*.log\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const Path = struct {
+        fn below(top: []const u8, parts: []const []const u8) ![]u8 {
+            const rest = try std.Io.Dir.path.join(testing.allocator, parts);
+            defer testing.allocator.free(rest);
+            return std.Io.Dir.path.join(testing.allocator, &.{ top, rest });
+        }
+    };
+    const d = try Path.below(root, &.{"d"});
+    defer gpa.free(d);
+    const in_d = try Path.below(root, &.{ "d", "deep", "a.log" });
+    defer gpa.free(in_d);
+    const in_kept = try Path.below(root, &.{ "kept", "a.log" });
+    defer gpa.free(in_kept);
+    const in_moved = try Path.below(root, &.{ "moved", "deep", "a.log" });
+    defer gpa.free(in_moved);
+
+    const state = try IgnoreState.create(gpa);
+    defer state.destroy(io);
+    var filter: CompiledFilter = try .compile(gpa, .{ .ignore_files = .{ .state = state } });
+    defer filter.deinit();
+    try testing.expect(try filter.excludes(io, root, in_d));
+    try testing.expect(try filter.excludes(io, root, in_kept));
+
+    try tmp.dir.rename("d", tmp.dir, "moved", io);
+    try tmp.dir.deleteFile(io, "kept/.gitignore");
+    // A write below the name, or a change to the directory's own metadata,
+    // says nothing of what is there.
+    filter.noticeEvent(root, d, .contents);
+    try testing.expect(try filter.excludes(io, root, in_d));
+    filter.noticeEvent(root, d, .name);
+    try testing.expect(!try filter.excludes(io, root, in_d));
+    try testing.expect(try filter.excludes(io, root, in_moved));
+    try testing.expect(try filter.excludes(io, root, in_kept));
+    try testing.expect(!state.changed);
+
+    // Another tree at the root: nothing read of the last one stands.
+    filter.noticeEvent(root, root, .name);
+    try testing.expect(!try filter.excludes(io, root, in_kept));
+}
+
+test "an unread ignore file is listed no longer than its directory has the name" {
+    // Windows has no mode bits to take reading away with.
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "d/.gitignore", .data = "*.log\n" });
+    {
+        var unreadable = try tmp.dir.openFile(io, "d/.gitignore", .{});
+        defer unreadable.close(io);
+        try unreadable.setPermissions(io, .fromMode(0));
+    }
+    // A process that reads it anyway (root) has nothing to test.
+    if (tmp.dir.readFileAlloc(io, "d/.gitignore", gpa, .limited(64))) |bytes| {
+        gpa.free(bytes);
+        return error.SkipZigTest;
+    } else |_| {}
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const d = try std.Io.Dir.path.join(gpa, &.{ root, "d" });
+    defer gpa.free(d);
+    const log = try std.Io.Dir.path.join(gpa, &.{ d, "a.log" });
+    defer gpa.free(log);
+
+    const state = try IgnoreState.create(gpa);
+    defer state.destroy(io);
+    var filter: CompiledFilter = try .compile(gpa, .{ .ignore_files = .{ .state = state } });
+    defer filter.deinit();
+    try testing.expect(!try filter.excludes(io, root, log));
+    try expect.equal(@as(usize, 1), state.unread.items.len);
+
+    try tmp.dir.rename("d", tmp.dir, "moved", io);
+    try tmp.dir.createDirPath(io, "d");
+    filter.noticeEvent(root, d, .name);
+    try expect.equal(@as(usize, 0), state.unread.items.len);
+    try testing.expect(!try filter.excludes(io, root, log));
+    try expect.equal(@as(usize, 0), state.unread.items.len);
+}
+
 test "a file that is there is matched once, and every path is answered as when its kind is not known" {
     const gpa = testing.allocator;
     const io = testing.io;

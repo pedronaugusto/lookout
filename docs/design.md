@@ -348,7 +348,12 @@ the next wait one early return that the loop absorbs.
   file is the signal it changed: it is noticed where each backend turns kernel
   output into an event, before the filter drops anything, never by a walk, and
   the watch is refiltered against what the files now say. An `overflow` is that
-  signal too, since the event may be among what was lost. A file that cannot be
+  signal too, since the event may be among what was lost. An event that says
+  something came to a name or went from it has what was read there and below let
+  go of (sweep's `Checker.forget`), before anything is asked of what is there
+  now: a directory moved away takes its files along, and no event names them.
+  FSEvents promises no order, so a change below a directory that is told before
+  the directory's own is judged by the files of the one before it. A file that cannot be
   read counts as absent and is listed; a read that runs out of memory fails the
   operation that asked, never answering kept. Below a followed link the files
   decide what is reported, not what is walked: the link's walk filter is a

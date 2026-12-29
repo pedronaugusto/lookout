@@ -319,8 +319,9 @@ fn handle(k: *Kqueue, io: Io, event: posix.Kevent, batch: *Batch) Tree.ScanError
         if (flags & std.c.NOTE.RENAME != 0) break :gone .renamed;
         break :gone null;
     };
-    // An ignore file written, replaced or removed is a change to the rules.
-    k.tree.noticeEvent(watch, path);
+    // An ignore file written, replaced or removed is a change to the rules, and
+    // so is a directory that goes from its name.
+    k.tree.noticeEvent(watch, path, if (gone == null) .contents else .name);
     if (gone) |kind| {
         // A directory the filter leaves out is registered all the same, for
         // what it wants below it.

@@ -741,11 +741,11 @@ fn parentPolicy(t: *const Tree, id: WatchId, subject: []const u8) identity.Polic
 
 /// Notes an event for `subject` under the watch `id` with its filter
 /// (`CompiledFilter.noticeEvent`): one naming an ignore file is a change to
-/// the rules. A backend calls it for each event it reads, before it asks
-/// whether to report it.
-pub fn noticeEvent(t: *const Tree, id: WatchId, subject: []const u8) void {
+/// the rules, and so is another directory at a name. A backend calls it for
+/// each event it reads, before it asks whether to report it.
+pub fn noticeEvent(t: *const Tree, id: WatchId, subject: []const u8, noticed: CompiledFilter.Noticed) void {
     const watch = t.watches.get(id) orelse return;
-    watch.filter.noticeEvent(watch.root, subject);
+    watch.filter.noticeEvent(watch.root, subject, noticed);
 }
 
 /// Whether `subject` is outside what the watch `id` is about, so no
@@ -810,6 +810,7 @@ pub fn rescanDirectory(
         error.FileNotFound, error.NotDir => {
             const gone = try t.gpa.dupe(u8, node.path);
             defer t.gpa.free(gone);
+            t.noticeEvent(watch, gone, .name);
             if (try t.excluded(io, watch, gone)) {
                 try batch.leaveOut(t.gpa, io, watch, gone, .removed);
             } else try batch.push(t.gpa, io, watch, gone, .removed, .directory);
@@ -851,8 +852,9 @@ pub fn rescanDirectory(
         const child = try std.Io.Dir.path.join(t.gpa, &.{ dir_path, change.name });
         defer t.gpa.free(child);
         // An ignore file changed is a change to the rules, whether or not
-        // the file itself is reported.
-        registration.filter.noticeEvent(registration.root, child);
+        // the file itself is reported. What is new at a name has its own.
+        const named = change.replaced or change.kind == .created or change.kind == .removed;
+        registration.filter.noticeEvent(registration.root, child, if (named) .name else .contents);
         // What held the name before it was new is not what is there now,
         // whatever that is: a directory moved away goes on listing through
         // its handle, and would be reported under the name it left.
@@ -1057,7 +1059,7 @@ fn reading(t: *const Tree) Snapshot.Reading {
 pub fn rescanFile(t: *Tree, io: Io, id: NodeId, batch: *Batch) Tree.ScanError!void {
     const node = t.nodes.get(id) orelse return;
     if (node.role != .file) return;
-    t.noticeEvent(node.watch, node.path);
+    t.noticeEvent(node.watch, node.path, .contents);
 
     const taken = stamp.now(io);
     const stat = Io.Dir.cwd().statFile(io, node.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
