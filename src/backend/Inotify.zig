@@ -677,12 +677,20 @@ const grace_rounds = 4;
 
 /// Reads on while a rename has only its first half: deciding at once would
 /// turn a rename into a removal and a creation on a backend that says it
-/// pairs them. True when `wakeup` ended it, which the wait that saw it has
-/// consumed.
+/// pairs them. A descriptor that always has more to read ends it no later than
+/// the rounds would. True when that did, or `wakeup`, which the wait that saw
+/// it has consumed.
 fn awaitPartners(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, protection: Io.CancelProtection) contract.PollError!bool {
+    const until = timing.within(grace_ms * grace_rounds).toDeadline(io);
+    var patience: timing.Patience = .{};
     var round: usize = 0;
     while (n.pending_renames.count() != 0) {
-        if (try n.read(io, batch)) continue;
+        if (try n.read(io, batch)) {
+            // The wake is the next wait's where there is no more to wait for.
+            if (n.pending_renames.count() == 0) break;
+            if (try patience.over(io, wakeup, until, protection)) return true;
+            continue;
+        }
         if (round == grace_rounds) break;
         round += 1;
         const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, timing.within(grace_ms), protection) orelse break;

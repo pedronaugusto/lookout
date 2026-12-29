@@ -14,6 +14,7 @@ const gen = shakedown.gen;
 const Target = lookout.Target;
 const Inotify = @import("Inotify.zig");
 const walk = @import("../walk.zig");
+const timing = @import("../timing.zig");
 const read_buffer_len = 8192;
 
 test "the kernel's queue overflow record is an overflow against every watch" {
@@ -360,6 +361,50 @@ test "a watched file that is changed and then moved is renamed, though both are 
     var moved = [_]Wanted{.{ .id = id, .kind = .renamed, .path = watched }};
     try expectOnly(&watcher, &moved, &.{});
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
+test "a wait for the other half of a rename ends while there is always more to read" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDir(io, "in", .default_dir);
+    const in = try below(root, "in");
+    defer gpa.free(in);
+    const gone = try below(in, "f");
+    defer gpa.free(gone);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, in, .{});
+    const n = &watcher.impl.inotify;
+    // Zeros without end, each header's worth a record of no watch.
+    const endless = try std.Io.Dir.openFileAbsolute(io, "/dev/zero", .{});
+    defer endless.close(io);
+
+    // Each returns, or the test does not end.
+    for ([_]enum { timeout, wake }{ .timeout, .wake }) |ends| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "in/f", .data = "x" });
+        try wait.drain(&watcher, io);
+        try tmp.dir.rename("in/f", tmp.dir, "f", io);
+        try readQueue(&watcher, io);
+        try expect.equal(@as(usize, 1), n.pending_renames.count());
+
+        const queue = n.ifd;
+        n.ifd = endless.handle;
+        defer n.ifd = queue;
+        if (ends == .wake) watcher.wakeup.signal();
+        const events = try watcher.poll(io, if (ends == .wake) .none else ms(0));
+        try expect.equal(@as(usize, 1), events.len);
+        try expect.equal(id, events[0].id);
+        try expect.equal(lookout.Kind.removed, events[0].kind);
+        try testing.expectEqualStrings(gone, events[0].path);
+        // The wake was this wait's, and the next is not ended by it.
+        var next: timing.Patience = .{};
+        try testing.expect(!try next.over(io, &watcher.wakeup, .none, .unblocked));
+    }
 }
 
 test "a watch let go of leaves the one on the directory now at its name whole" {
