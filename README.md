@@ -48,6 +48,7 @@ for (try watcher.poll(io, one_second)) |event| {
 A program that keeps a picture of the tree asks for what is there first, and needs no
 walk of its own beside the watch:
 
+<!-- BEGIN GENERATED zig build docs -- existing -->
 ```zig
 _ = try watcher.add(io, dir_path, .{ .recursive = true, .existing = true });
 while (true) {
@@ -62,6 +63,7 @@ while (true) {
     };
 }
 ```
+<!-- END GENERATED -->
 
 ## Design
 

@@ -35,6 +35,8 @@ fn inScratch(gpa: std.mem.Allocator, io: std.Io, output: *std.Io.Writer, cwd: st
     defer scratch.close(io);
     const dir_path = try scratch.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(dir_path);
+    // Compiled and not run: it follows the tree for as long as the program lives.
+    _ = &follow;
 
     // --- README:usage ---
 
@@ -117,6 +119,41 @@ fn inScratch(gpa: std.mem.Allocator, io: std.Io, output: *std.Io.Writer, cwd: st
     try output.print("backend: {s}\n", .{@tagName(watcher.backend())});
     try output.print("prunes ignored: {}\n", .{lookout.prunesIgnored(watcher.backend())});
     try output.flush();
+}
+
+/// Stands for what the program keeps of the tree.
+const Index = struct {
+    entries: usize = 0,
+
+    fn read(index: *Index, _: []const u8) !void {
+        index.entries += 1;
+    }
+    fn readAgain(index: *Index, _: []const u8) !void {
+        index.entries = 0;
+    }
+    fn drop(index: *Index, _: []const u8) void {
+        index.entries -|= 1;
+    }
+    fn move(_: *Index, from: []const u8, to: []const u8) !void {
+        if (from.len == 0 or to.len == 0) return error.NoPath;
+    }
+};
+
+fn follow(io: std.Io, watcher: *lookout.Watcher, dir_path: []const u8, index: *Index) !void {
+    // --- README:existing ---
+    _ = try watcher.add(io, dir_path, .{ .recursive = true, .existing = true });
+    while (true) {
+        for (try watcher.poll(io, .none)) |event| switch (event.kind) {
+            .existing, .created, .modified => try index.read(event.path),
+            .removed => index.drop(event.path),
+            // With no `from`, the watched path itself was moved away.
+            .renamed => if (event.from) |from| try index.move(from, event.path) else index.drop(event.path),
+            // What changed there is not known.
+            .overflow, .unwatched => try index.readAgain(event.path),
+            .attributes, .closed => {},
+        };
+    }
+    // --- README:existing ---
 }
 
 /// Polls once and writes whatever came back to `output`, including where a renamed

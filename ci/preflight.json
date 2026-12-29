@@ -13,6 +13,11 @@
       "imports": [
         "lookout"
       ]
+    },
+    "zig build docs -- existing": {
+      "source": "examples/usage.zig",
+      "region": "existing",
+      "imports": []
     }
   }
 }
