@@ -81,8 +81,11 @@ pub const Change = struct {
     kind: lookout.Kind,
     from: ?[]const u8 = null,
     target: lookout.Target,
+    /// Why the path is not watched, of an `unwatched` for which that is known.
+    /// Left out of the token where there is none.
+    refusal: ?lookout.Refusal = null,
     /// Paths, as in a baseline.
-    pub const strand = .{ .fields = .{ .path = .{ .as = .text_or_bytes }, .from = .{ .as = .text_or_bytes } } };
+    pub const strand = .{ .fields = .{ .path = .{ .as = .text_or_bytes }, .from = .{ .as = .text_or_bytes }, .refusal = .{ .omit = .null_value } } };
 };
 
 pub const Half = struct {
@@ -158,6 +161,7 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Owned {
             if (!sound(change.path)) return error.InvalidCheckpoint;
             if ((change.kind == .renamed) != (change.from != null)) return error.InvalidCheckpoint;
             if (change.from) |from| if (!sound(from)) return error.InvalidCheckpoint;
+            if (change.refusal != null and change.kind != .unwatched) return error.InvalidCheckpoint;
         }
         if (watch.half) |half| {
             halves += 1;

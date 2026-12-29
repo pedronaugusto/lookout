@@ -2059,7 +2059,11 @@ fn tokenWith(gpa: std.mem.Allocator, io: Io, root: []const u8, filter: lookout.F
     defer watcher.deinit(io);
     const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = filter });
     stopDeliveries(&watcher.impl.fsevents, watcher.impl.fsevents.streams.get(id).?);
-    for (changes) |change| try watcher.batch.deferChange(gpa, io, id, change.path, change.kind, change.from, change.target);
+    for (changes) |change| {
+        if (change.refusal) |why| {
+            try watcher.batch.trouble(gpa, io, id, change.path, why, change.target);
+        } else try watcher.batch.deferChange(gpa, io, id, change.path, change.kind, change.from, change.target);
+    }
     var checkpoint = (try seededCheckpoint(&watcher, io, gpa)).?;
     defer checkpoint.deinit();
     return checkpoint.token(gpa);
@@ -2089,6 +2093,8 @@ test "a resumed checkpoint restores only the changes its watch reports" {
     defer gpa.free(moved_out);
     const elsewhere = try at(gpa, std.Io.Dir.path.dirname(root).?, "elsewhere.txt");
     defer gpa.free(elsewhere);
+    const refused = try at(gpa, root, "refused");
+    defer gpa.free(refused);
 
     // What a token edited by hand, or written under a broader filter,
     // could carry: a path outside the watch, a path the filter excludes,
@@ -2099,6 +2105,7 @@ test "a resumed checkpoint restores only the changes its watch reports" {
         .{ .path = elsewhere, .kind = .modified, .target = .file },
         .{ .path = moved_in, .kind = .renamed, .from = excluded, .target = .file },
         .{ .path = excluded, .kind = .renamed, .from = moved_out, .target = .file },
+        .{ .path = refused, .kind = .unwatched, .target = .directory, .refusal = .access_denied },
     });
     defer gpa.free(token);
 
@@ -2109,7 +2116,7 @@ test "a resumed checkpoint restores only the changes its watch reports" {
     const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = filter });
     stopDeliveries(&watcher.impl.fsevents, watcher.impl.fsevents.streams.get(id).?);
     const events = try watcher.poll(io, ms(0));
-    try expect.equal(@as(usize, 3), events.len);
+    try expect.equal(@as(usize, 4), events.len);
     for (events) |event| {
         try testing.expect(event.from == null);
         if (path_cmp.eql(event.path, kept)) {
@@ -2118,6 +2125,9 @@ test "a resumed checkpoint restores only the changes its watch reports" {
             try expect.equal(lookout.Kind.created, event.kind);
         } else if (path_cmp.eql(event.path, moved_out)) {
             try expect.equal(lookout.Kind.removed, event.kind);
+        } else if (path_cmp.eql(event.path, refused)) {
+            try expect.equal(lookout.Kind.unwatched, event.kind);
+            try expect.equal(@as(?lookout.Refusal, .access_denied), event.refusal);
         } else return error.TestUnexpectedResult;
     }
 }

@@ -833,7 +833,9 @@ fn restoreChange(gpa: Allocator, io: Io, batch: *Batch, stream: *const Stream, c
         if (keeps_from) return batch.deferChange(gpa, io, stream.id, from, .removed, null, change.target);
         return;
     }
-    if (keeps) try batch.deferChange(gpa, io, stream.id, change.path, change.kind, null, change.target);
+    if (!keeps) return;
+    if (change.refusal) |why| return batch.trouble(gpa, io, stream.id, change.path, why, change.target);
+    try batch.deferChange(gpa, io, stream.id, change.path, change.kind, null, change.target);
 }
 
 /// Whether two pattern lists are the same patterns in the same order.

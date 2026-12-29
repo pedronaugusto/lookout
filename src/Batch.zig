@@ -1342,7 +1342,7 @@ pub fn capture(b: *const Batch, gpa: Allocator, id: WatchId, include_ready: bool
     var placed: std.ArrayList(Placed) = .empty;
     defer placed.deinit(gpa);
     if (include_ready) for (b.events.items, b.marks.items) |event, mark| {
-        if (event.id == id) try placed.append(gpa, .{ .at = mark.told, .change = .{ .path = event.path, .kind = event.kind, .from = event.from, .target = event.target } });
+        if (event.id == id) try placed.append(gpa, .{ .at = mark.told, .change = .{ .path = event.path, .kind = event.kind, .from = event.from, .target = event.target, .refusal = event.refusal } });
     };
     for (b.held.keys(), b.held.values()) |key, held| {
         if (key.id == id) try placed.append(gpa, .{ .at = held.at, .change = .{ .path = key.path, .kind = held.kind, .from = held.from, .target = held.target } });
@@ -1350,7 +1350,7 @@ pub fn capture(b: *const Batch, gpa: Allocator, id: WatchId, include_ready: bool
     std.mem.sort(Placed, placed.items, {}, Placed.before);
     // What is queued has no place among them yet: it is pushed after.
     for (b.deferred.items) |change| {
-        if (change.id == id) try placed.append(gpa, .{ .at = b.revision, .change = .{ .path = change.path, .kind = change.kind, .from = change.from, .target = change.target } });
+        if (change.id == id) try placed.append(gpa, .{ .at = b.revision, .change = .{ .path = change.path, .kind = change.kind, .from = change.from, .target = change.target, .refusal = change.refusal } });
     }
     const changes = try gpa.alloc(checkpoint_format.Change, placed.items.len);
     for (changes, placed.items) |*change, one| change.* = one.change;
@@ -2267,6 +2267,22 @@ test "what a checkpoint keeps is in the order in which it would have been told" 
         try expect.equal(@as(usize, 3), changes.len);
         for (changes, [_][]const u8{ "/w/a~", "/w/a", "/w/late" }) |change, path| try testing.expectEqualStrings(path, change.path);
     }
+}
+
+test "what a checkpoint keeps of a path that is not watched says why" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b = Batch.init(.{});
+    defer b.deinit(gpa);
+    try b.unwatched(gpa, io, id, "/w/told", .{ .system = 5 }, .directory);
+    try b.trouble(gpa, io, id, "/w/queued", .watch_limit, .directory);
+    const changes = try b.capture(gpa, id, true);
+    defer gpa.free(changes);
+    try expect.equal(@as(usize, 2), changes.len);
+    try expect.equal(@as(?Refusal, .{ .system = 5 }), changes[0].refusal);
+    try expect.equal(@as(?Refusal, .watch_limit), changes[1].refusal);
 }
 
 test "a name a rename took away is counted against the ceiling" {

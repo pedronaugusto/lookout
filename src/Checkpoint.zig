@@ -6,6 +6,7 @@ const expect = @import("shakedown").expect;
 const Checkpoint = @This();
 const Allocator = std.mem.Allocator;
 const format = @import("Checkpoint/format.zig");
+const Refusal = @import("refusal.zig").Refusal;
 const builtin = @import("builtin");
 
 state: format.Owned,
@@ -85,6 +86,32 @@ test "a checkpoint token keeps names that are not UTF-8" {
     try testing.expectEqualStrings(names[0], watch.changes[0].path);
     try testing.expectEqualStrings(names[1], watch.changes[0].from.?);
     try testing.expectEqualStrings(names[1], watch.half.?.path);
+}
+
+test "a checkpoint token says why a path is not watched, and only of one that is not" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const root = if (builtin.target.os.tag == .windows) "C:\\watch" else "/watch";
+    const refusals = [_]?Refusal{ .gone, .link_limit, .{ .system = 13 }, .{ .system = null }, null };
+    var changes: [refusals.len]format.Change = undefined;
+    for (refusals, &changes) |refusal, *change| change.* = .{ .path = root, .kind = .unwatched, .target = .directory, .refusal = refusal };
+    const identity: format.Identity = .{ .volume = @splat('1'), .log = @splat('2') };
+    var state: format.State = .{ .version = 3, .backend = .fsevents, .watches = &.{.{ .root = root, .baseline = .{ .flat = &.{} }, .recursive = true, .cursor = 1, .identity = identity, .changes = &changes }} };
+    var original: Checkpoint = .{ .state = try format.copy(gpa, state) };
+    defer original.deinit();
+    const text = try original.token(gpa);
+    defer gpa.free(text);
+    var parsed = try parse(gpa, text);
+    defer parsed.deinit();
+    for (refusals, parsed.state.value.watches[0].changes) |refusal, change| try expect.equal(refusal, change.refusal);
+
+    changes[0].kind = .removed;
+    state.watches = &.{.{ .root = root, .baseline = .{ .flat = &.{} }, .recursive = true, .cursor = 1, .identity = identity, .changes = &changes }};
+    var wrong: Checkpoint = .{ .state = try format.copy(gpa, state) };
+    defer wrong.deinit();
+    const refused = try wrong.token(gpa);
+    defer gpa.free(refused);
+    try expect.failure(error.InvalidCheckpoint, parse(gpa, refused));
 }
 
 // A host cursor alone cannot identify the volume or its current log.
