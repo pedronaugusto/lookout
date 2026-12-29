@@ -394,7 +394,7 @@ pub const SyncError = error{
 /// wait: what was lost may be the file, and `changes` answers null for every
 /// clock from before, for each watch `dir` is under. Called from any thread
 /// but the one that polls, which must be polling meanwhile. The file is never
-/// handed out.
+/// handed out, and is deleted however the wait ends, by a cancel too.
 pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncError!void {
     if (!std.Io.Dir.path.isAbsolute(dir)) return error.RelativePath;
     const deadline = timeout.toDeadline(io);
@@ -429,7 +429,13 @@ pub fn sync(h: *ChangeLog, io: Io, dir: []const u8, timeout: Io.Timeout) SyncErr
     // The cookie is deleted whether its creation was seen or not; a wait that failed is
     // returned before a delete that failed.
     const created = h.waitFor(io, number, .there, deadline);
-    const deleted = Io.Dir.cwd().deleteFile(io, path);
+    const deleted = deleted: {
+        // A cancel does not keep the file there. It is still to come after,
+        // and ends the wait below.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        break :deleted Io.Dir.cwd().deleteFile(io, path);
+    };
     try created;
     try deleted;
     try h.waitFor(io, number, .gone, deadline);

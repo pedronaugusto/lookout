@@ -3,7 +3,8 @@
 //! git's file-monitor question asks them.
 
 const std = @import("std");
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const Io = std.Io;
 
 const lookout = @import("../lookout.zig");
@@ -292,6 +293,27 @@ test "a sync no poll answers times out and leaves no file behind" {
     while (try pace.running()) {
         for (try pace.poll(io, ms(200))) |event| try testing.expect(std.mem.find(u8, event.path, ".lookout-sync-") == null);
     }
+}
+
+test "a cancel that lands as sync deletes its file leaves none behind" {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher = try Watcher.init(gpa, io, .{ .history = 10 });
+    defer watcher.deinit(io);
+    _ = try watcher.add(io, root, .{});
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirDeleteFile, .n = 1 } },
+        .fault = .cancel,
+    }} });
+    defer fio.deinit();
+    try expect.failure(error.SyncTimeout, watcher.sync(fio.io(), root, ms(20)));
+    var it = tmp.dir.iterate();
+    try testing.expect(try it.next(io) == null);
 }
 
 test "a watcher without a history has no clock and answers nothing" {
