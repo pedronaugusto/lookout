@@ -32,6 +32,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, what changes after an `overflow` is told for what it is. What was made while records were lost and then removed was not told, nor was a file or directory made where one of the same name had gone in the loss. The part of the tree the loss was in is walked again by the next `poll`s, and `lookout.Watcher.checkpoint` answers null until that is done.
 - On FSEvents, a directory that takes the name of another, by a swap or by a move over an empty one, is told: `removed` at the name, which asks for another look at it, as for a directory deleted and made again. Nothing was said, and a removal of what had come with it was not told either. A file and a directory that swap names are told at both.
 - On FSEvents, a watch on a file says `removed` when the directory the file is in, or one above it, is moved or deleted, and `created` when the file is at its path again. It said nothing then or ever after.
+- On FSEvents, a recursive watch that already crosses a mounted volume says `overflow` for each other volume mounted below it, and for each one unmounted. Only the first mount was told.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 
 ## [0.10.1] - 2026-12-27

@@ -1492,6 +1492,60 @@ test "a recursive mount keeps live coverage and refuses a single-device checkpoi
     try wait.seen(&watcher, saw);
 }
 
+test "a volume mounted or unmounted below a recursive watch is a loss there, each time" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "first", "second", "beside" }) |name| try tmp.dir.createDirPath(io, name);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const first = try std.Io.Dir.path.join(gpa, &.{ root, "first" });
+    defer gpa.free(first);
+    const second = try std.Io.Dir.path.join(gpa, &.{ root, "second" });
+    defer gpa.free(second);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    stopDeliveries(f, f.streams.get(id).?);
+    try synthesize(gpa, f.streams.get(id).?, &.{.{ .path = first, .flags = flag.mount }});
+    try access.drain(f, io, &watcher.batch);
+    // The stream of the whole host has the tree walked behind it, once.
+    const stream = f.streams.get(id).?;
+    try testing.expect(!stream.persistent);
+    try expect.equal(@as(usize, 1), f.seeding.count());
+    try seeded(&watcher, io);
+    try testing.expect(f.streams.get(id).? == stream);
+    stopDeliveries(f, stream);
+    try forgetEvents(&watcher, io);
+
+    // The records as the system sends them, with nothing beside them. What a
+    // volume shows or hides has none: it is a file here.
+    const told = [_]struct { at: []const u8, flags: u32, shown: ?[]const u8, hidden: ?[]const u8 }{
+        .{ .at = second, .flags = flag.mount, .shown = "second/on it", .hidden = null },
+        .{ .at = second, .flags = flag.unmount, .shown = null, .hidden = "second/on it" },
+        .{ .at = first, .flags = flag.unmount, .shown = "first/under it", .hidden = null },
+    };
+    for (told) |change| {
+        if (change.shown) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        if (change.hidden) |name| try tmp.dir.deleteFile(io, name);
+        try synthesize(gpa, stream, &.{.{ .path = change.at, .flags = change.flags }});
+        try access.drain(f, io, &watcher.batch);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expectTold(&watcher, id, .overflow, root);
+        try seeded(&watcher, io);
+        const path = try std.Io.Dir.path.join(gpa, &.{ root, change.shown orelse change.hidden.? });
+        defer gpa.free(path);
+        try expect.equal(change.shown != null, f.known.contains(.{ .id = id, .path = path }));
+        try testing.expect(f.streams.get(id).? == stream);
+        try forgetEvents(&watcher, io);
+    }
+}
+
 test "an absent pending root refuses a checkpoint from another volume" {
     const io = std.testing.io;
     const testing = std.testing;

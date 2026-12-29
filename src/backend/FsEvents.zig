@@ -948,10 +948,14 @@ fn createStream(
 /// A tree crossing a mount needs the host's live namespace. A host cursor
 /// cannot be persisted safely. The caller reports the registration gap as
 /// loss in its own delivery phase; checkpoints stay unavailable for this watch.
+/// Its tree is walked again behind the new stream.
 fn useLiveStream(f: *FsEvents, io: Io, id: WatchId) contract.AddError!void {
     const old = f.streams.get(id).?;
     if (!old.persistent) return;
     const next = try f.startStream(io, id, old.root, old.root, .{ .recursive = old.scope == .tree, .filter = old.filter.spec(), .identity = old.identity_override }, true);
+    errdefer f.destroy(next);
+    // What the old stream had yet to deliver is told by neither.
+    try f.rewalk(io, old, old.root);
     f.streams.getPtr(id).?.* = next;
     f.destroy(old);
 }
@@ -1409,14 +1413,16 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         for (f.streams.values()) |stream| try f.rewalk(io, stream, stream.root);
     } else for (losses.items) |loss| try f.rewalk(io, loss.stream, loss.at);
     // Mount records belong to the old stream, as do loss pointers above.
-    // Replace it only after the delivery and budget rereads finish.
+    // Replace it only after the delivery and budget rereads finish. What a
+    // volume brought or took has no records, so either is a loss.
     for (delivered.items) |record| {
-        if (record.flags & flag.mount == 0) continue;
+        if (record.flags & (flag.mount | flag.unmount) == 0) continue;
         const stream = f.streams.get(record.id) orelse continue;
         if (stream.scope != .tree or !stream.concerns(record.path)) continue;
-        if (!stream.persistent) continue;
         try batch.push(f.gpa, io, record.id, stream.root, .overflow, stream.rootTarget());
-        _ = try f.crossMount(io, record.id, record.path, batch);
+        if (stream.persistent and record.flags & flag.mount != 0) {
+            _ = try f.crossMount(io, record.id, record.path, batch);
+        } else try f.rewalk(io, stream, record.path);
     }
     f.staging.clearRetainingCapacity();
     f.staging_overflowed = false;
@@ -1435,7 +1441,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 ///
 /// A walk under way takes the place in, from the start where it had listed it,
 /// so however many losses there are, a watch has one walk.
-fn rewalk(f: *FsEvents, io: Io, stream: *const Stream, lost: []const u8) contract.PollError!void {
+fn rewalk(f: *FsEvents, io: Io, stream: *const Stream, lost: []const u8) CompiledFilter.QueryError!void {
     const id = stream.id;
     const at = if (path_cmp.within(lost, stream.root)) stream.root else lost;
     const is_root = path_cmp.eql(at, stream.root);
@@ -2542,7 +2548,8 @@ fn seedStep(f: *FsEvents, io: Io, id: WatchId, telling: ?*Batch) !bool {
                 trace.log("fsevents seed filtered {s}", .{entry.path});
                 return .over;
             }
-            if (entry.kind == .directory and s.stream.scope == .tree) {
+            // A stream of the whole host sees past every mount.
+            if (entry.kind == .directory and s.stream.scope == .tree and s.stream.persistent) {
                 const name = try s.f.gpa.dupeSentinel(u8, entry.path, 0);
                 defer s.f.gpa.free(name);
                 const device = Volume.deviceOf(name) catch {
@@ -2660,6 +2667,8 @@ fn seedOver(f: *FsEvents, io: Io, batch: *Batch, id: WatchId) contract.PollError
         _ = try f.crossMount(io, id, mount, batch);
         f.gpa.free(mount);
         seeding.mount = null;
+        // The stream that sees past it has the tree walked behind it.
+        if (!seeding.walker.done()) return;
     }
     if (seeding.waits()) return;
     if (seeding.owes) try f.incomplete(io, batch, f.streams.get(id).?);
