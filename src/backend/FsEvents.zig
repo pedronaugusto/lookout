@@ -1690,6 +1690,9 @@ fn report(
     if (record.flags & flag.root_changed != 0) {
         trace.log("fsevents push removed root={s}", .{stream.root});
         try batch.push(f.gpa, io, record.id, stream.root, .removed, stream.rootTarget());
+        // What was in it went with it, and none of it has a record. The stream
+        // is on the name, and goes on with whatever is there next.
+        try losses.append(f.gpa, .{ .stream = stream, .at = stream.root });
         return;
     }
 

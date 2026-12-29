@@ -578,6 +578,44 @@ test "a watched file is looked at when its directory is moved, and only another 
     try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
 }
 
+test "a watched directory made anew at its name is known for what is in it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "w");
+    try tmp.dir.writeFile(io, .{ .sub_path = "w/file", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, "w", gpa);
+    defer gpa.free(root);
+    const file = try std.Io.Dir.path.join(gpa, &.{ root, "file" });
+    defer gpa.free(file);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try forgetEvents(&watcher, io);
+
+    // Said once as it goes and once as another is made, as the system does.
+    try tmp.dir.rename("w", tmp.dir, "away", io);
+    for (0..2) |_| {
+        try synthesize(gpa, stream, &.{.{ .path = root, .flags = flag.root_changed, .event = 0 }});
+        try access.drain(f, io, &watcher.batch);
+        try expectTold(&watcher, id, .removed, root);
+        try seeded(&watcher, io);
+        try testing.expect(!f.known.contains(.{ .id = id, .path = file }));
+        try forgetEvents(&watcher, io);
+        try tmp.dir.createDirPath(io, "w");
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "w/file", .data = "another" });
+    try synthesize(gpa, stream, &.{.{ .path = file, .flags = flag.item_created | flag.item_is_file }});
+    try access.drain(f, io, &watcher.batch);
+    try expectTold(&watcher, id, .created, file);
+}
+
 /// The two ways a loss is said: by the system, of a directory, and by the
 /// delivery buffer, of all there is.
 const Lost = enum { by_system, by_buffer };
