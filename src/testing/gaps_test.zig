@@ -696,6 +696,51 @@ test "a directory replaced by another is told by a watch that does not go into i
     };
 }
 
+test "a root made again is heard of where its backend watches the name, and nowhere else" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (backends) |backend| for ([_]bool{ false, true }) |is_dir| {
+        // As `lookout.Kind.removed` has it.
+        const goes_on = switch (backend) {
+            .fsevents => true,
+            .windows => !is_dir,
+            .auto, .kqueue, .inotify, .poll => false,
+        };
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        if (is_dir) try tmp.dir.createDirPath(io, "root") else try tmp.dir.writeFile(io, .{ .sub_path = "root", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, "root", gpa);
+        defer gpa.free(root);
+        const inside = try std.Io.Dir.path.join(gpa, &.{ root, "inside" });
+        defer gpa.free(inside);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{});
+        try wait.drain(&watcher, io);
+
+        if (is_dir) try tmp.dir.deleteDir(io, "root") else try tmp.dir.deleteFile(io, "root");
+        try std.testing.expect(try told(&watcher, io, root, .removed));
+        try wait.drain(&watcher, io);
+
+        if (is_dir) try tmp.dir.createDirPath(io, "root") else try tmp.dir.writeFile(io, .{ .sub_path = "root", .data = "y" });
+        if (goes_on) {
+            try std.testing.expect(try told(&watcher, io, root, if (is_dir) .removed else .created));
+            try wait.drain(&watcher, io);
+        }
+        if (is_dir) try tmp.dir.writeFile(io, .{ .sub_path = "root/inside", .data = "y" });
+        if (goes_on) {
+            if (is_dir) try std.testing.expect(try told(&watcher, io, inside, .created));
+        } else for (0..3) |_| try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(100))).len);
+
+        // Taken again, it is a watch on what is there, on every backend.
+        watcher.remove(io, id);
+        _ = try wait.add(&watcher, io, root, .{});
+        try wait.drain(&watcher, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = if (is_dir) "root/inside" else "root", .data = "longer" });
+        try std.testing.expect(try told(&watcher, io, if (is_dir) inside else root, .modified));
+    };
+}
+
 test "a watched tree that goes with its ignore file is told, and the watcher goes on" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const gpa = std.testing.allocator;

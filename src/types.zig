@@ -243,9 +243,20 @@ pub const Kind = enum {
     /// `Event.from` is reported instead, and `pairsRenames` says which
     /// of the two this backend does.
     ///
-    /// When the path is a watch's own root, that watch stops there: a
-    /// path is watched, not a name, and the name is now empty. The id
-    /// stays valid and `Watcher.remove` still releases it.
+    /// When the path is a watch's own root, `kqueue`, `inotify` and `poll`
+    /// stop there, and so does `windows` for a directory: nothing more is
+    /// told, whatever is at the path later. FSEvents goes on watching the
+    /// name, and `windows` does for a file, whose directory it reads. A
+    /// file that is there again is then `created`. A directory that is
+    /// there again is another one: FSEvents says `removed` once more, which
+    /// asks for a look at it, and then what changes in it. Where the volume
+    /// the path was on was ejected, or one was mounted over the path,
+    /// FSEvents stops too.
+    ///
+    /// No call says whether the watch goes on: `Watcher.watches` lists it
+    /// either way, until `Watcher.remove`. To be sure of one, remove it and
+    /// `Watcher.add` the path again, with `AddOptions.pending` where
+    /// nothing may be there yet.
     removed,
     /// A path was renamed. `Event.path` is where it is now and
     /// `Event.from` is where it was, on the backends `pairsRenames` is
@@ -253,9 +264,9 @@ pub const Kind = enum {
     ///
     /// Against a watch's own root it means something else and carries no
     /// `from`: the watched path itself was moved, so the watch no longer
-    /// stands for the name it was added under and stops, exactly as for
-    /// a `removed` root. Which backends say that, and what the others
-    /// say instead, is `reportsRootMove`.
+    /// stands for the name it was added under and stops, on every backend
+    /// that says so. Which do, and what the others say instead, is
+    /// `reportsRootMove`.
     renamed,
     /// Metadata other than the contents changed — permissions, ownership,
     /// link count, or the status-change time.
