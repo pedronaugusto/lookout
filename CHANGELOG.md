@@ -29,6 +29,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On inotify, `poll` ends at its timeout, at `wake` and at a cancel while the other half of a rename is awaited and programs write without pause. That wait is over in about a tenth of a second, however much there is to read.
 - On inotify, `lookout.Watcher.refilter` fails where the system refuses to say more of the watched path, and the watch keeps the filter it had. A filter that begins to read ignore files, on a watcher that does not tell `modified`, was taken as if it were in force, and a write to the path's own ignore file was then not heard.
 - On inotify, a watched path moved just after a change to its metadata is `renamed`, whether or not one read brings both. A watched file removed while a process has it open is `removed` within some hundredths of a second where nothing else changes, and a tenth of one where something does.
+- On FSEvents, what changes after an `overflow` is told for what it is. What was made while records were lost and then removed was not told, nor was a file or directory made where one of the same name had gone in the loss. The part of the tree the loss was in is walked again by the next `poll`s, and `lookout.Watcher.checkpoint` answers null until that is done.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 
 ## [0.10.1] - 2026-12-27

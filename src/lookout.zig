@@ -1825,8 +1825,9 @@ pub const Watcher = struct {
     ///
     /// Call Checkpoint.deinit to free it. null means the backend has no
     /// persistent log, a watched volume has no unchanged persistent log, a
-    /// watch follows a symbolic link, or a failed delivery must first be
-    /// retried by poll.
+    /// watch follows a symbolic link, a failed delivery must first be
+    /// retried by poll, or poll has yet to finish the walk of a watch: the
+    /// first one, or the one after an `overflow`.
     /// Persist the token after processing the returned events. A crash
     /// before persistence replays work since the previously saved snapshot;
     /// processing and persistence need a caller transaction for exactly once.

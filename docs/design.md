@@ -187,7 +187,11 @@ the next wait one early return that the loop absorbs.
   with coarser stamps widens the window by its grain, so the doubt goes to
   reporting. A resumed watch is walked inside `add`, since the comparison with
   its checkpoint's baseline is what it reports first, and a watch still walking
-  has no checkpoint. The other backends walk to subscribe (a registration per
+  has no checkpoint. A loss has the place it was in walked again the same way,
+  what was known there let go of first, since what the lost records said is in no
+  memory: `overflow` is told at once, the walk tells nothing, and a change after it
+  is judged against what is there and not against what was. However many losses
+  come, a watch has one walk. The other backends walk to subscribe (a registration per
   directory), so their walk stays inside `add`.
 - **`kqueue` and polling compare listings**; `inotify` and Windows are told the
   name. The comparison is the same one `Baseline` offers the caller, kept by the

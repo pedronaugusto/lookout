@@ -408,6 +408,177 @@ test "the flags that say the system lost track are one overflow, and the watch g
     try testing.expect(saw_file);
 }
 
+/// The two ways a loss is said: by the system, of a directory, and by the
+/// delivery buffer, of all there is.
+const Lost = enum { by_system, by_buffer };
+
+fn lose(gpa: std.mem.Allocator, f: *FsEvents, stream: anytype, how: Lost, at: []const u8) !void {
+    switch (how) {
+        .by_system => try synthesize(gpa, stream, &.{.{ .path = at, .flags = flag.must_scan_sub_dirs | flag.kernel_dropped }}),
+        .by_buffer => {
+            var held = f.sink.delivery.acquire();
+            defer held.deinit();
+            held.value().overflowed = true;
+        },
+    }
+}
+
+/// Hands over what the batch holds, unlooked at.
+fn forgetEvents(watcher: *lookout.Watcher, io: Io) !void {
+    _ = try watcher.poll(io, ms(0));
+    _ = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+}
+
+test "after a loss, what was made or removed inside it is known for what it is" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]Lost{ .by_system, .by_buffer }) |how| for ([_][]const u8{ "", "sub" }) |place| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "sub/deep");
+        for ([_][]const u8{ "sub/gone", "sub/kept", "sub/deep/below" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const at = if (place.len == 0) try gpa.dupe(u8, root) else try std.Io.Dir.path.join(gpa, &.{ root, place });
+        defer gpa.free(at);
+        const missed = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "missed" });
+        defer gpa.free(missed);
+        const gone = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "gone" });
+        defer gpa.free(gone);
+        const kept = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "kept" });
+        defer gpa.free(kept);
+        const inside = try std.Io.Dir.path.join(gpa, &.{ gone, "inside" });
+        defer gpa.free(inside);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+        try seeded(&watcher, io);
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        stopDeliveries(f, stream);
+        try forgetEvents(&watcher, io);
+
+        // Neither has a record: they are what was lost.
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/missed", .data = "x" });
+        try tmp.dir.deleteFile(io, "sub/gone");
+        // Several losses, the walk under way or not, are one walk.
+        for (0..3) |_| {
+            try lose(gpa, f, stream, how, at);
+            try access.drain(f, io, &watcher.batch);
+            try expect.equal(@as(usize, 1), f.seeding.count());
+            try expect.equal(@as(usize, 1), f.seeding.values()[0].walker.unlisted.count());
+            // What the walk has not come to yet is no baseline to go on from.
+            try expect.equal(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
+        }
+        // The caller is told to look, and nothing of what the walk finds.
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expectTold(&watcher, id, .overflow, root);
+        const revision = watcher.batch.revision;
+        try seeded(&watcher, io);
+        try expect.equal(revision, watcher.batch.revision);
+        try expect.equal(@as(usize, 0), f.seeding.count());
+        try testing.expect(f.known.contains(.{ .id = id, .path = missed }));
+        try testing.expect(f.known.contains(.{ .id = id, .path = kept }));
+        try testing.expect(!f.known.contains(.{ .id = id, .path = gone }));
+        try forgetEvents(&watcher, io);
+
+        // What was made inside it goes, and is told.
+        try tmp.dir.deleteFile(io, "sub/missed");
+        try synthesize(gpa, stream, &.{.{ .path = missed, .flags = flag.item_created | flag.item_removed | flag.item_is_file }});
+        try access.drain(f, io, &watcher.batch);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expectTold(&watcher, id, .removed, missed);
+        try forgetEvents(&watcher, io);
+
+        // What was removed inside it comes again, with something in it.
+        try tmp.dir.createDirPath(io, "sub/gone");
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/gone/inside", .data = "x" });
+        try synthesize(gpa, stream, &.{.{ .path = gone, .flags = flag.item_created | flag.item_is_dir }});
+        try access.drain(f, io, &watcher.batch);
+        try expectTold(&watcher, id, .created, gone);
+        try expectTold(&watcher, id, .created, inside);
+        try expect.equal(@as(usize, 2), watcher.batch.events.items.len);
+    };
+}
+
+test "a change made while the walk after a loss is under way is told" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    for ([_][]const u8{ "sub/gone", "sub/goes" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const gone = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "gone" });
+    defer gpa.free(gone);
+    const goes = try std.Io.Dir.path.join(gpa, &.{ root, "sub", "goes" });
+    defer gpa.free(goes);
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try tmp.dir.deleteFile(io, "sub/gone");
+    try lose(gpa, f, stream, .by_system, root);
+    try access.drain(f, io, &watcher.batch);
+    // One directory of the walk, the root, is listed by a poll.
+    f.seed_slice_dirs = 1;
+    try expect.equal(@as(usize, 1), (try watcher.poll(io, ms(0))).len);
+    try expect.equal(@as(usize, 1), f.seeding.count());
+
+    // Removed inside the loss, and made again before the walk comes to it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/gone", .data = "again" });
+    try tmp.dir.deleteFile(io, "sub/goes");
+    try synthesize(gpa, stream, &.{
+        .{ .path = gone, .flags = flag.item_created | flag.item_is_file },
+        .{ .path = goes, .flags = flag.item_removed | flag.item_is_file },
+    });
+    try access.drain(f, io, &watcher.batch);
+    try expectTold(&watcher, id, .created, gone);
+    try expectTold(&watcher, id, .removed, goes);
+    try seeded(&watcher, io);
+    // The third is the loss, handed out above.
+    try expect.equal(@as(usize, 3), watcher.batch.events.items.len);
+    try testing.expect(f.known.contains(.{ .id = id, .path = gone }));
+}
+
+test "a watched file removed inside a loss is created when it is there again" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]Lost{ .by_system, .by_buffer }) |how| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
+        const file = try tmp.dir.realPathFileAlloc(io, "file", gpa);
+        defer gpa.free(file);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, file, .{});
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        stopDeliveries(f, stream);
+        try tmp.dir.deleteFile(io, "file");
+        try lose(gpa, f, stream, how, std.Io.Dir.path.dirname(file).?);
+        try access.drain(f, io, &watcher.batch);
+        try expect.equal(@as(usize, 0), f.seeding.count());
+        try forgetEvents(&watcher, io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "again" });
+        try synthesize(gpa, stream, &.{.{ .path = file, .flags = flag.item_created | flag.item_is_file }});
+        try access.drain(f, io, &watcher.batch);
+        try expectTold(&watcher, id, .created, file);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    }
+}
+
 test "a loss the system reports reads the entry counts again, so the budget holds after it" {
     // Three folders made and counted; then the count set back to what it
     // would have been had their records been lost, and the loss said

@@ -259,6 +259,19 @@ pub const Walker = struct {
         try w.enqueue(gpa, try gpa.dupe(u8, dir));
     }
 
+    /// Lists `dir` from the start, whatever of it was listed or still to be.
+    /// On failure the walk is as it was.
+    pub fn again(w: *Walker, gpa: Allocator, dir: []const u8) Allocator.Error!void {
+        const owned = try gpa.dupe(u8, dir);
+        errdefer gpa.free(owned);
+        try w.frontier.ensureUnusedCapacity(gpa, 1);
+        try w.unlisted.ensureUnusedCapacity(gpa, 1);
+        w.drop(gpa, &w.frontier, w.next, dir);
+        w.drop(gpa, &w.postponed, 0, dir);
+        w.unlisted.putAssumeCapacityNoClobber(owned, {});
+        w.frontier.appendAssumeCapacity(owned);
+    }
+
     /// Gives up on the directory the next `step` would list, and on what
     /// the walk was still to list below it. After a `step` that failed.
     pub fn abandon(w: *Walker, gpa: Allocator) void {
@@ -776,6 +789,32 @@ test "a walker follows a rename of what it has yet to list, and drops what the r
     try testing.expectEqualStrings("/w/ab", walker.frontier.items[3]);
     try testing.expect(walker.ahead("/w/z/b/file"));
     try testing.expect(!walker.ahead("/elsewhere/file"));
+}
+
+test "a walker lists a directory again from the start, whatever it had yet to list there" {
+    const gpa = testing.allocator;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var walker = try Walker.init(gpa, "/w");
+        defer walker.deinit(gpa);
+        for ([_][]const u8{ "/w/a", "/w/a/b", "/w/ab" }) |dir| try walker.add(gpa, dir);
+        try walker.addPostponed(gpa, "/w/a/shut");
+        var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const made = walker.again(failing.allocator(), "/w/a");
+        // Nothing of it is lost where the memory was not there.
+        try testing.expect(walker.ahead("/w/a/b/file") and walker.ahead("/w/ab/file"));
+        if (made) |_| {} else |err| {
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(@as(usize, 1), walker.postponed.items.len);
+            continue;
+        }
+        try expect.equal(@as(usize, 0), walker.postponed.items.len);
+        const wanted = [_][]const u8{ "/w", "/w/ab", "/w/a" };
+        try expect.equal(wanted.len, walker.frontier.items.len);
+        for (wanted, walker.frontier.items) |dir, listed| try testing.expectEqualStrings(dir, listed);
+        try expect.equal(wanted.len, walker.unlisted.count());
+        return;
+    }
 }
 
 test "a directory put off is ahead of the walk until it is listed, by the name it has then" {

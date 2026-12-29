@@ -164,8 +164,8 @@ const Awake = aegis.units.Instant(.awake, .nanosecond, i96);
 const Seeding = struct {
     walker: walk.Walker,
     /// When the walk was asked for, where that was after the stream started:
-    /// by a filter replaced, or by a directory that arrived and could not be
-    /// listed. Null for the walk behind a new stream. What was made there
+    /// by a filter replaced, by a directory that arrived and could not be
+    /// listed, or by a loss. Null for the walk behind a new stream. What was made there
     /// before then may have had its record told, dropped or not read yet, or
     /// have none: see `Ahead.perhaps`.
     late: ?stamp.Stamp = null,
@@ -1329,8 +1329,11 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         for (f.streams.values()) |stream| {
             // A delivery that did not fit may have carried the sentinel,
             // and a stream waiting for one that was dropped would catch
-            // up for ever.
+            // up for ever: with the baseline of its checkpoint, which only
+            // the sentinel lets go of.
             if (stream.replayed == null) stream.replayed = .now(io, .awake);
+            if (stream.before) |*before| before.deinit(f.gpa);
+            stream.before = null;
             try batch.push(f.gpa, io, stream.id, stream.root, .overflow, stream.rootTarget());
         }
     }
@@ -1400,6 +1403,11 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     } else if (losses.items.len != 0) {
         f.budget.reread(Losses, Losses.stale, io, .{ .f = f, .items = losses.items });
     }
+    // Nor is it in what the watches know. Here for the same reason, and once
+    // for all this delivery lost.
+    if (overflowed) {
+        for (f.streams.values()) |stream| try f.rewalk(io, stream, stream.root);
+    } else for (losses.items) |loss| try f.rewalk(io, loss.stream, loss.at);
     // Mount records belong to the old stream, as do loss pointers above.
     // Replace it only after the delivery and budget rereads finish.
     for (delivered.items) |record| {
@@ -1412,6 +1420,64 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     }
     f.staging.clearRetainingCapacity();
     f.staging_overflowed = false;
+}
+
+/// Has the seeding walk read again what `stream`'s watch knows at `lost` and
+/// below it, once records of it are lost. What was known there is let go of:
+/// a path gone since would swallow the creation of the next one of its name,
+/// and one made since would have its removal taken for that of a path that
+/// came and went.
+///
+/// Nothing the walk finds is told. The caller was told `overflow` and looks
+/// for itself, and what changes after that look has a record, which is judged
+/// as behind any seeding walk. Until the walk is over there is no checkpoint:
+/// `capture`.
+///
+/// A walk under way takes the place in, from the start where it had listed it,
+/// so however many losses there are, a watch has one walk.
+fn rewalk(f: *FsEvents, io: Io, stream: *const Stream, lost: []const u8) contract.PollError!void {
+    const id = stream.id;
+    const at = if (path_cmp.within(lost, stream.root)) stream.root else lost;
+    const is_root = path_cmp.eql(at, stream.root);
+    if (!is_root and try stream.filter.prunes(io, stream.root, at)) return;
+    trace.log("fsevents walk again root={s} at={s}", .{ stream.root, at });
+    const late = realNow();
+    // Null where it is there and cannot be looked at.
+    const meta: ?Initial, const there = if (Io.Dir.cwd().statFile(io, at, .{ .follow_symlinks = false })) |stat|
+        .{ .of(stat), true }
+    else |err| switch (err) {
+        error.FileNotFound, error.NotDir => .{ null, false },
+        error.Canceled => return error.Canceled,
+        else => .{ null, true },
+    };
+    const ahead = f.aheadOfWalk(id, at);
+    const listed = switch (stream.scope) {
+        .tree => !stream.filter.ends(stream.root, at),
+        .directory => is_root,
+        .file => false,
+    };
+    // The walk is made before anything is let go of: a failure here has the
+    // delivery read again, with what was known still there.
+    if (there and listed and !ahead and (if (meta) |read| read.kind == .directory else true)) {
+        const held = try f.seeding.getOrPut(f.gpa, id);
+        if (!held.found_existing) held.value_ptr.* = .{ .walker = .{} };
+        errdefer if (!held.found_existing) {
+            var none = f.seeding.pop().?.value;
+            none.deinit(f.gpa);
+        };
+        try held.value_ptr.walker.again(f.gpa, at);
+    }
+    if (f.seeding.getPtr(id)) |seeding| seeding.late = late;
+    f.forgetSubtree(id, at);
+    // Ahead of the walk, it is found with the directory it is in.
+    if (!there or ahead) return;
+    const read = meta orelse return f.rememberObject(id, at, null);
+    _ = f.rememberInitial(io, stream, late, at, read, false) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        // Only a look at the path is refused, and that was taken above.
+        else => aegis.assert.never("rememberInitial looks at a path only where it was handed no metadata"),
+    };
 }
 
 /// One place the system said it lost track, for one watch.

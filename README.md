@@ -209,7 +209,7 @@ token records its ignore and include patterns and is refused under others, while
 filter cannot be recorded and is the caller's to keep the same. Saved changes a resumed watch
 would not report live are dropped. A changed
 volume or log yields `InvalidCheckpoint`; watches spanning mounted volumes keep live
-coverage but cannot produce a checkpoint. A watch whose walk is still under way has no
+coverage but cannot produce a checkpoint. A watch whose walk is still under way, the first or the one after an `overflow`, has no
 checkpoint until `poll` finishes it. Other backends return null.
 [examples/since.zig](examples/since.zig) exercises checkpoint tokens and resuming.
 
