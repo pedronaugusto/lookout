@@ -94,6 +94,12 @@ test "the kernel's queue overflow record is an overflow against every watch" {
 /// Loses every record on the watcher's queue the way an overflowing queue
 /// does: they are gone, and one that says so is read in their place.
 fn loseQueue(watcher: *lookout.Watcher, io: std.Io) !void {
+    try dropQueue(watcher);
+    try feed(watcher, io, -1, linux.IN.Q_OVERFLOW);
+}
+
+/// Takes every record off the watcher's queue unread.
+fn dropQueue(watcher: *lookout.Watcher) !void {
     const n = &watcher.impl.inotify;
     // inotify queues an event as the call that caused it returns, so
     // whatever the test did is all there to be lost.
@@ -105,7 +111,6 @@ fn loseQueue(watcher: *lookout.Watcher, io: std.Io) !void {
         };
         if (len == 0) break;
     }
-    try feed(watcher, io, -1, linux.IN.Q_OVERFLOW);
 }
 
 /// Has the backend read one record that names no entry.
@@ -361,6 +366,56 @@ test "a watched file that is changed and then moved is renamed, though both are 
     var moved = [_]Wanted{.{ .id = id, .kind = .renamed, .path = watched }};
     try expectOnly(&watcher, &moved, &.{});
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
+test "a watched file not at its name ends its watch with what the next records say, or as removed" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]enum { moved, back, removed }{ .moved, .back, .removed }) |what| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const watched = try below(root, "f");
+        defer gpa.free(watched);
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+        // Open, so that the kernel says no more than that a name went.
+        const held = try tmp.dir.openFile(io, "f", .{});
+        defer held.close(io);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, watched, .{});
+        try wait.drain(&watcher, io);
+        const n = &watcher.impl.inotify;
+        const wd = n.wds.keys()[0];
+
+        if (what == .removed) try tmp.dir.deleteFile(io, "f") else try tmp.dir.rename("f", tmp.dir, "g", io);
+        try dropQueue(&watcher);
+        // The record of a change, read alone after the name went.
+        try feed(&watcher, io, wd, linux.IN.ATTRIB);
+        try expectBatch(&watcher, &.{});
+        try expect.equal(@as(usize, 1), watcher.stats().registrations);
+
+        if (what == .moved) {
+            try feed(&watcher, io, wd, linux.IN.MOVE_SELF);
+            try expectBatch(&watcher, &.{.{ .id = id, .kind = .renamed, .path = watched }});
+        } else {
+            if (what == .back) try tmp.dir.rename("g", tmp.dir, "f", io);
+            try dropQueue(&watcher);
+            // Nothing more is on the queue, and one look decides.
+            const events = try watcher.poll(io, ms(0));
+            try expect.equal(@as(usize, 1), events.len);
+            try expect.equal(id, events[0].id);
+            try expect.equal(if (what == .back) lookout.Kind.attributes else .removed, events[0].kind);
+            try testing.expectEqualStrings(watched, events[0].path);
+            var nothing = [_]Wanted{};
+            try expectOnly(&watcher, &nothing, &.{});
+        }
+        try expect.equal(@as(usize, if (what == .back) 1 else 0), watcher.stats().registrations);
+        try expect.equal(@as(usize, 0), n.nameless.count());
+        try expectIndexed(&watcher);
+    }
 }
 
 test "a wait for the other half of a rename ends while there is always more to read" {

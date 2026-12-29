@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Windows, a read that ends in the moment it is posted is reported. Its changes were dropped and no further read was posted, so the watch said nothing ever after.
 - On inotify, `poll` ends at its timeout, at `wake` and at a cancel while the other half of a rename is awaited and programs write without pause. That wait is over in about a tenth of a second, however much there is to read.
+- On inotify, a watched path moved just after a change to its metadata is `renamed`, whether or not one read brings both. A watched file removed while a process has it open is `removed` within some hundredths of a second where nothing else changes, and a tenth of one where something does.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 
 ## [0.10.1] - 2026-12-27

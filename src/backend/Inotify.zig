@@ -105,6 +105,13 @@ widened: bool = false,
 /// then is a path that moved out of the watch, which from inside the
 /// watch is a removal.
 pending_renames: std.array_hash_map.Auto(PendingKey, Pending),
+/// The watches whose root was not at its name when a record of its metadata was
+/// read, each with the kernel descriptor of the root. The kernel says that a
+/// name was removed no other way while a process has the file open, and says of
+/// a change before a move the same, so each is held as half a rename is: until
+/// the record of the move is read, or the wait for one is over. See
+/// `flushNameless`.
+nameless: std.array_hash_map.Auto(WatchId, i32) = .empty,
 /// Room for what `handle` copies of one record, kept so that a record that
 /// changes no registration allocates nothing: the watches it reaches with
 /// the bytes of their paths, and the path of the entry it names, for one
@@ -263,6 +270,7 @@ pub fn deinit(n: *Inotify, io: Io) void {
     n.watches.deinit(n.gpa);
     for (n.pending_renames.values()) |half| n.gpa.free(half.path);
     n.pending_renames.deinit(n.gpa);
+    n.nameless.deinit(n.gpa);
     n.owners.deinit(n.gpa);
     n.owner_paths.deinit(n.gpa);
     n.named.deinit(n.gpa);
@@ -640,6 +648,12 @@ pub fn wait(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, timeout: 
     // Whatever is still held when the wait is over never found its other
     // half, however many reads it waited through.
     try n.flushRenames(io, batch);
+    try n.flushNameless(io, batch);
+}
+
+/// Whether something read is held for a record that may still come.
+fn undecided(n: *const Inotify) bool {
+    return n.pending_renames.count() != 0 or n.nameless.count() != 0;
 }
 
 fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.Timeout, protection: Io.CancelProtection) contract.PollError!void {
@@ -647,19 +661,20 @@ fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
     var patience: timing.Patience = .{};
 
     while (true) {
-        // A half still held is of a wait that was canceled.
-        if (n.read_len != 0 or n.pending_renames.count() != 0) {
+        // What is still held is of a wait that was canceled.
+        if (n.read_len != 0 or n.undecided()) {
             _ = try n.read(io, batch);
             const woken = try n.awaitPartners(io, batch, wakeup, protection);
-            if (woken or batch.revision != before or n.pending_renames.count() != 0) return;
+            if (woken or batch.revision != before or n.undecided()) return;
         }
         // A timeout already run out still gets one look.
         const member = try timing.ready(io, &.{ .{ .readable = n.ifd }, .{ .wake = wakeup } }, until, protection) orelse return;
         const woken = member == 1;
         if (!woken and !try n.read(io, batch)) continue;
         // A half alone is something to report: the entry moved out of the
-        // watch, and a wait with no deadline would keep that to itself.
-        if (!woken and batch.revision == before and n.pending_renames.count() == 0) {
+        // watch, and a wait with no deadline would keep that to itself. So is
+        // a root that is not at its name.
+        if (!woken and batch.revision == before and !n.undecided()) {
             if (try patience.over(io, wakeup, until, protection)) return;
             continue;
         }
@@ -671,23 +686,24 @@ fn collect(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
 /// How long a rename's first half is held for its second, and how many
 /// times in a row. The kernel queues the two one after the other, so what is
 /// missing is there within microseconds: the grace is for the renaming
-/// thread to be scheduled. Paid only for a half that is alone.
+/// thread to be scheduled. Paid only for a half that is alone, and for a root
+/// removed while a process has it open.
 const grace_ms = 25;
 const grace_rounds = 4;
 
-/// Reads on while a rename has only its first half: deciding at once would
-/// turn a rename into a removal and a creation on a backend that says it
-/// pairs them. A descriptor that always has more to read ends it no later than
-/// the rounds would. True when that did, or `wakeup`, which the wait that saw
-/// it has consumed.
+/// Reads on while a rename has only its first half, or a root is not at its
+/// name and nothing read says that it moved: deciding at once would turn a
+/// rename into a removal on a backend that says it tells the two apart. A
+/// descriptor that always has more to read ends it about when the rounds would.
+/// True when that did, or `wakeup`, which the wait that saw it has consumed.
 fn awaitPartners(n: *Inotify, io: Io, batch: *Batch, wakeup: *reactor.Wake, protection: Io.CancelProtection) contract.PollError!bool {
     const until = timing.within(grace_ms * grace_rounds).toDeadline(io);
     var patience: timing.Patience = .{};
     var round: usize = 0;
-    while (n.pending_renames.count() != 0) {
+    while (n.undecided()) {
         if (try n.read(io, batch)) {
             // The wake is the next wait's where there is no more to wait for.
-            if (n.pending_renames.count() == 0) break;
+            if (!n.undecided()) break;
             if (try patience.over(io, wakeup, until, protection)) return true;
             continue;
         }
@@ -753,7 +769,7 @@ fn consume(n: *Inotify, io: Io, bytes: []const u8, offset: *usize, batch: *Batch
             },
         }) orelse return;
         if (event.mask & linux.IN.Q_OVERFLOW != 0) lost = true;
-        try n.handle(io, event, it, batch);
+        try n.handle(io, event, batch);
         offset.* = it.offset;
     }
 }
@@ -795,9 +811,8 @@ const Change = struct {
 };
 
 /// Turns one kernel event into lookout events: read the flags, pair what
-/// can be paired, report, then keep the books. `rest` is what the read holds
-/// after it.
-fn handle(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, batch: *Batch) contract.PollError!void {
+/// can be paired, report, then keep the books.
+fn handle(n: *Inotify, io: Io, event: records.Record, batch: *Batch) contract.PollError!void {
     if (event.mask & linux.IN.Q_OVERFLOW != 0) {
         // The kernel does not say what was lost, so every watch is suspect.
         for (n.watches.keys(), n.watches.values()) |id, watch| {
@@ -852,6 +867,7 @@ fn handle(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, ba
             // them that moved.
             const stays = n.leadsTo(watch.root, event.wd);
             try batch.push(n.gpa, io, owner.watch, owner.path, if (stays) .attributes else .renamed, watch.target);
+            _ = n.nameless.swapRemove(owner.watch);
             if (!stays) n.retire(owner.watch);
         }
         return;
@@ -875,7 +891,7 @@ fn handle(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, ba
         };
     }
     for (owners) |owner| {
-        if (try n.unlinked(io, event, rest, owner, batch)) continue;
+        if (try n.unlinked(event, owner)) continue;
         const change = (try n.decode(io, event, owner)) orelse continue;
         const paired = try n.pair(io, &change, batch);
         try n.emit(io, change, paired, batch);
@@ -883,23 +899,19 @@ fn handle(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, ba
     }
 }
 
-/// Ends the watch whose root the record is about where the record is of the
-/// name having gone, and answers whether it did.
+/// Holds the watch whose root the record is about where the root is not at its
+/// name any more, and answers whether it did.
 ///
 /// `IN_DELETE_SELF` waits for the last process that has the file open. What
 /// the kernel says of a file at once is that its number of names changed. The
 /// record is the same for its other metadata, and the name can have moved
-/// since: the move is then in `rest`, and is what the watch ends with.
-fn unlinked(n: *Inotify, io: Io, event: records.Record, rest: records.Iterator, owner: Owner, batch: *Batch) Batch.PushError!bool {
+/// since: the record of the move is then still to be read, in this read or in
+/// a later one, and is what the watch ends with.
+fn unlinked(n: *Inotify, event: records.Record, owner: Owner) Allocator.Error!bool {
     if (event.name != null or event.mask & linux.IN.ATTRIB == 0) return false;
     const watch = n.rootedAt(owner) orelse return false;
     if (n.leadsTo(watch.root, event.wd)) return false;
-    var ahead = rest;
-    while (ahead.next() catch null) |later| {
-        if (later.wd == event.wd and later.mask & linux.IN.MOVE_SELF != 0) return false;
-    }
-    try batch.push(n.gpa, io, owner.watch, owner.path, .removed, watch.target);
-    n.retire(owner.watch);
+    try n.nameless.put(n.gpa, owner.watch, event.wd);
     return true;
 }
 
@@ -1200,6 +1212,20 @@ fn flushRenames(n: *Inotify, io: Io, batch: *Batch) contract.PollError!void {
     }
 }
 
+/// Ends every watch held in `nameless`, no record having said that its root
+/// moved: the name was removed. One whose name leads to the root again goes on,
+/// and only its metadata changed.
+fn flushNameless(n: *Inotify, io: Io, batch: *Batch) Batch.PushError!void {
+    while (n.nameless.count() != 0) {
+        const id = n.nameless.keys()[0];
+        const watch = n.watches.getPtr(id) orelse aegis.assert.never("a watch that is let go of is held no longer");
+        const stays = n.leadsTo(watch.root, n.nameless.values()[0]);
+        try batch.push(n.gpa, io, id, watch.root, if (stays) .attributes else .removed, watch.target);
+        n.nameless.swapRemoveAt(0);
+        if (!stays) n.retire(id);
+    }
+}
+
 /// Registers directories that appeared inside a recursive watch, and
 /// reports whatever is already inside them as created -- a directory can
 /// be populated before the watch on it exists, and those events would
@@ -1431,6 +1457,7 @@ fn forgetSubtree(n: *Inotify, id: WatchId, root: []const u8) void {
 /// id is `id`: all of them are at its root or below it, but for the one on the
 /// directory the root is in.
 fn removeWatchDescriptors(n: *Inotify, id: WatchId, watch: *Watch) void {
+    _ = n.nameless.swapRemove(id);
     n.leaveAbove(id, watch);
     if (watch.recursive) return n.forgetSubtree(id, watch.root);
     // What is below the root is other watches'.
