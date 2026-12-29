@@ -41,6 +41,7 @@ const lookout = @import("../types.zig");
 const Batch = @import("../Batch.zig");
 const stamp = @import("../stamp.zig");
 const Volume = @import("fsevents/Volume.zig");
+const Mounts = @import("fsevents/Mounts.zig");
 const CoreServices = @import("fsevents/CoreServices.zig");
 const CheckpointPaths = @import("../Checkpoint/History.zig");
 const checkpoint_format = @import("../Checkpoint/format.zig");
@@ -75,6 +76,9 @@ gpa: Allocator,
 core_services: *const CoreServices,
 /// The serial queue every stream delivers on.
 queue: c.dispatch_queue_t,
+/// What is mounted where, and the kernel's word that it changed, which it
+/// says on `queue` and through the sink's wake.
+mounts: Mounts,
 /// Shared with the delivery thread. Heap-allocated because its address is
 /// handed to the streams and must outlive any reordering of this struct.
 sink: *Sink,
@@ -378,6 +382,12 @@ pub const Stream = struct {
     /// A mount this stream does not see past, owned, while the stream that
     /// would is refused in passing. See `crossMount`.
     mount: ?[]u8 = null,
+    /// The turn of the mount table (`Mounts.turn`) this watch has heard of all
+    /// before.
+    mounts_seen: u64 = 0,
+    /// Whether the last the caller heard of a watched directory is that it is
+    /// not there. See `lookAtMounts`.
+    told_gone: bool = false,
     /// The path the caller named, absolute and canonical.
     root: []u8,
     /// Which paths under the stream's own root this watch is about.
@@ -527,12 +537,15 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!FsEvent
     const resume_used = try gpa.alloc(bool, if (restarting) |checkpoint| checkpoint.state.value.watches.len else 0);
     errdefer gpa.free(resume_used);
     @memset(resume_used, false);
+    var mounts: Mounts = try .init(gpa, queue, &sink.arrival);
+    errdefer mounts.deinit(gpa);
     const paths = try CheckpointPaths.init(gpa);
     return .{
         .gpa = gpa,
         .core_services = core_services,
         .queue = queue,
         .sink = sink,
+        .mounts = mounts,
         .streams = .empty,
         .staging = .empty,
         .budget = .init(gpa, options.max_dir_entries),
@@ -565,6 +578,7 @@ pub fn deinit(f: *FsEvents, io: Io) void {
     f.folders.deinit(f.gpa);
     f.paths.release();
     if (f.pairing.held) |half| f.gpa.free(half.path);
+    f.mounts.deinit(f.gpa);
     std.c.dispatch.release(f.queue.as_object());
     // Through `io`: a reactor runtime keeps what it knows of a descriptor
     // it has waited on until it is told the descriptor is gone.
@@ -702,12 +716,20 @@ pub fn add(
 pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested: []const u8, options: AddOptions, batch: *Batch) contract.AddError!void {
     try f.streams.ensureUnusedCapacity(f.gpa, 1);
     try f.seeding.ensureUnusedCapacity(f.gpa, 1);
+    const seen = f.mounts.turn();
     const stream = try f.startStream(io, id, abs_path, requested, options, false);
     // The table owns the started stream and its initial state. If the
     // baseline cannot be built, remove stops delivery before releasing
     // the stream, its names, and counts no other watch needs.
     f.streams.putAssumeCapacity(id, stream);
     errdefer f.remove(io, id);
+    stream.mounts_seen = seen;
+    if (!f.mounts.has(stream.volume.device)) {
+        // Mounted since the table was read, or a volume the table does not name
+        // by its device, and whose going nothing here can tell.
+        try f.mounts.refresh(f.gpa);
+        if (!f.mounts.has(stream.volume.device)) stream.mounts_seen = f.mounts.turn();
+    }
     // The root itself, before anything below it: FSEvents names the
     // watched path as readily as it names an entry, and a path the
     // backend has never heard of is a path it reports as created. This
@@ -958,6 +980,8 @@ fn useLiveStream(f: *FsEvents, io: Io, id: WatchId) contract.AddError!void {
     if (!old.persistent) return;
     const next = try f.startStream(io, id, old.root, old.root, .{ .recursive = old.scope == .tree, .filter = old.filter.spec(), .identity = old.identity_override }, true);
     errdefer f.destroy(next);
+    next.mounts_seen = old.mounts_seen;
+    next.told_gone = old.told_gone;
     // What the old stream had yet to deliver is told by neither.
     try f.rewalk(io, old, old.root);
     f.streams.getPtr(id).?.* = next;
@@ -1418,11 +1442,13 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     } else for (losses.items) |loss| try f.rewalk(io, loss.stream, loss.at);
     // Mount records belong to the old stream, as do loss pointers above.
     // Replace it only after the delivery and budget rereads finish. What a
-    // volume brought or took has no records, so either is a loss.
+    // volume brought or took has no records, so either is a loss. Only a stream
+    // of the whole host has such records; one at the root or above it is the
+    // root's own, which `lookAtMounts` tells for every stream.
     for (delivered.items) |record| {
         if (record.flags & (flag.mount | flag.unmount) == 0) continue;
         const stream = f.streams.get(record.id) orelse continue;
-        if (stream.scope != .tree or !stream.concerns(record.path)) continue;
+        if (stream.scope != .tree or !stream.wants(record.path) or path_cmp.eql(record.path, stream.root)) continue;
         try batch.push(f.gpa, io, record.id, stream.root, .overflow, stream.rootTarget());
         if (stream.persistent and record.flags & flag.mount != 0) {
             _ = try f.crossMount(io, record.id, record.path, batch);
@@ -1430,6 +1456,58 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     }
     f.staging.clearRetainingCapacity();
     f.staging_overflowed = false;
+    try f.lookAtMounts(io, batch);
+}
+
+/// Tells each watch what the volumes that came and went since the last look are
+/// to it. A stream on one device has no record of either.
+///
+/// A watch whose own volume went, or whose path another one was mounted over,
+/// is over: what it watched is not at its path, and `removed` says so once,
+/// here or where the system said it first (`flag.root_changed`). One with a
+/// mount below it that its stream does not see is told `overflow`, and takes a
+/// stream that does. Any other mount is nothing to a watch.
+fn lookAtMounts(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
+    if (!f.mounts.take()) return;
+    errdefer f.mounts.giveBack();
+    try f.mounts.refresh(f.gpa);
+    const mounts, const now = try f.mounts.copy(f.gpa);
+    defer f.gpa.free(mounts);
+    // From the last, whose place one that ends gives to a watch already told.
+    var i = f.streams.count();
+    while (i > 0) {
+        i -= 1;
+        const stream = f.streams.values()[i];
+        if (Mounts.covers(mounts, stream.mounts_seen, stream.volume.device, stream.root)) {
+            const told = if (stream.scope == .file)
+                !f.known.contains(.{ .id = stream.id, .path = stream.root })
+            else
+                stream.told_gone;
+            trace.log("fsevents volume gone from root={s}", .{stream.root});
+            if (!told) try batch.push(f.gpa, io, stream.id, stream.root, .removed, stream.rootTarget());
+            f.remove(io, stream.id);
+            continue;
+        }
+        try f.lookBelow(io, batch, stream, mounts);
+        f.streams.values()[i].mounts_seen = now;
+    }
+    f.mounts.settle(f.gpa, now);
+}
+
+/// Tells `stream`'s watch of what was mounted and unmounted below its root,
+/// where it goes that far. A stream of the whole host has a record of each.
+fn lookBelow(f: *FsEvents, io: Io, batch: *Batch, stream: *const Stream, mounts: []const Mounts.Mount) contract.PollError!void {
+    if (stream.scope != .tree or !stream.persistent) return;
+    for (mounts) |mount| {
+        if (!path_cmp.within(stream.root, mount.path) or path_cmp.eql(stream.root, mount.path)) continue;
+        const known = mount.came <= stream.mounts_seen;
+        if (if (mount.gone) |gone| !known or gone <= stream.mounts_seen else known) continue;
+        if (stream.filter.ends(stream.root, mount.path) or try stream.filter.prunes(io, stream.root, mount.path)) continue;
+        try batch.push(f.gpa, io, stream.id, stream.root, .overflow, stream.rootTarget());
+        if (mount.gone != null) {
+            try f.rewalk(io, stream, mount.path);
+        } else if (try f.crossMount(io, stream.id, mount.path, batch)) return;
+    }
 }
 
 /// Has the seeding walk read again what `stream`'s watch knows at `lost` and
@@ -1690,11 +1768,17 @@ fn report(
     if (record.flags & flag.root_changed != 0) {
         trace.log("fsevents push removed root={s}", .{stream.root});
         try batch.push(f.gpa, io, record.id, stream.root, .removed, stream.rootTarget());
+        stream.told_gone = true;
         // What was in it went with it, and none of it has a record. The stream
         // is on the name, and goes on with whatever is there next.
         try losses.append(f.gpa, .{ .stream = stream, .at = stream.root });
         return;
     }
+
+    stream.told_gone = false;
+    // What was mounted here or unmounted, `drain` tells as the loss it is. To
+    // the path itself nothing happened.
+    if (record.flags & (flag.mount | flag.unmount) != 0) return;
 
     const since = try f.sinceSeeded(io, record);
     switch (since) {
@@ -3552,4 +3636,5 @@ const resolveHeldFixture = resolveHeld;
 test {
     _ = records;
     _ = CoreServices;
+    _ = Mounts;
 }

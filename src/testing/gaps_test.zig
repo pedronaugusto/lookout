@@ -696,6 +696,36 @@ test "a directory replaced by another is told by a watch that does not go into i
     };
 }
 
+test "a watched tree that goes with its ignore file is told, and the watcher goes on" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (backends) |backend| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        for ([_][]const u8{ "w/sub", "beside" }) |name| try tmp.dir.createDirPath(io, name);
+        try tmp.dir.writeFile(io, .{ .sub_path = "w/.gitignore", .data = "*.o\n" });
+        const root = try tmp.dir.realPathFileAlloc(io, "w", gpa);
+        defer gpa.free(root);
+        const beside = try tmp.dir.realPathFileAlloc(io, "beside", gpa);
+        defer gpa.free(beside);
+        const made = try std.Io.Dir.path.join(gpa, &.{ beside, "made" });
+        defer gpa.free(made);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = backend, .poll_interval = .fromMilliseconds(20) });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+        _ = try wait.add(&watcher, io, beside, .{});
+        try wait.drain(&watcher, io);
+
+        // One poll reads both: the rules changed, and nothing is left to
+        // apply them to.
+        try tmp.dir.deleteTree(io, "w");
+        try std.testing.expect(try told(&watcher, io, root, .removed));
+        try tmp.dir.writeFile(io, .{ .sub_path = "beside/made", .data = "x" });
+        try std.testing.expect(try told(&watcher, io, made, .created));
+    }
+}
+
 /// Takes the way into the directory `name` away, or `error.SkipZigTest`
 /// where permissions do not stop whoever runs the tests: its entries can
 /// still be listed through a handle already open, and none looked at.

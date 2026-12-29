@@ -39,6 +39,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/Baseline.zig",
         "src/Checkpoint.zig",
         "src/backend/fsevents/Volume.zig",
+        "src/backend/fsevents/Mounts.zig",
     } },
     .{ .name = "configuration", .patterns = &.{
         "src/options.zig",
@@ -112,6 +113,7 @@ pub const required = [_][]const u8{
     "src/Baseline.zig",
     "src/Checkpoint.zig",
     "src/backend/fsevents/Volume.zig",
+    "src/backend/fsevents/Mounts.zig",
     "src/options.zig",
     "src/Batch.zig",
     "src/ChangeLog.zig",

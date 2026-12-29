@@ -1506,9 +1506,11 @@ test "a recursive mount keeps live coverage and refuses a single-device checkpoi
     defer gpa.free(root);
     var watcher = try lookout.Watcher.init(gpa, std.testing.io, .{ .backend = .fsevents, .latency = .fromMilliseconds(0) });
     defer watcher.deinit(io);
+    const mounted = try std.Io.Dir.path.join(gpa, &.{ root, "mounted" });
+    defer gpa.free(mounted);
     const id = try wait.add(&watcher, io, root, .{ .recursive = true });
     const backend = &watcher.impl.fsevents;
-    try synthesize(gpa, backend.streams.get(id).?, &.{.{ .path = root, .flags = 0x40 }});
+    try synthesize(gpa, backend.streams.get(id).?, &.{.{ .path = mounted, .flags = 0x40 }});
     try access.drain(backend, io, &watcher.batch);
     try expect.equal(@as(i32, 0), backend.core_services.FSEventStreamGetDeviceBeingWatched(backend.streams.get(id).?.ref));
     try expect.equal(@as(?Checkpoint, null), try watcher.checkpoint(gpa));
@@ -1582,6 +1584,200 @@ test "a volume mounted or unmounted below a recursive watch is a loss there, eac
         try testing.expect(f.streams.get(id).? == stream);
         try forgetEvents(&watcher, io);
     }
+}
+
+test "a change to the ignore files of a watch that is over is let go by" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true, .filter = .{ .ignore_files = .{} } });
+    try wait.drain(&watcher, io);
+    // As when its volume goes: `lookAtMounts`.
+    watcher.impl.fsevents.remove(io, id);
+    watcher.table.getPtr(id).?.ignore.?.state.changed = true;
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+    watcher.remove(io, id);
+}
+
+/// A disk image of the test's own, in its own directory. `deinit` detaches it,
+/// by the device that attaching it gave, whether or not the test came that far.
+const Image = struct {
+    file: []const u8,
+    device: ?[]const u8 = null,
+
+    fn init(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) !Image {
+        const file = try std.Io.Dir.path.join(gpa, &.{ dir, name });
+        errdefer gpa.free(file);
+        // The system refuses one now and then, while it is busy with another.
+        for (0..5) |_| {
+            if (run(gpa, io, &.{ "/usr/bin/hdiutil", "create", "-size", "4m", "-fs", "HFS+", "-volname", name, "-quiet", file })) |said| {
+                gpa.free(said);
+                return .{ .file = file };
+            } else |err| if (err != error.CommandFailed) return err;
+            try io.sleep(ms(200).duration.raw, .awake);
+        }
+        return error.CommandFailed;
+    }
+
+    fn attach(image: *Image, gpa: std.mem.Allocator, io: Io, at: []const u8) !void {
+        const said = try run(gpa, io, &.{ "/usr/bin/hdiutil", "attach", "-nobrowse", "-noverify", "-mountpoint", at, image.file });
+        defer gpa.free(said);
+        var words = std.mem.tokenizeAny(u8, said, " \t\n");
+        while (words.next()) |word| if (std.mem.startsWith(u8, word, "/dev/disk")) {
+            image.device = try gpa.dupe(u8, word);
+            return;
+        };
+        return error.NoDevice;
+    }
+
+    /// Not forced: whoever has something open on it is in the way.
+    fn detach(image: *Image, gpa: std.mem.Allocator, io: Io) !void {
+        const said = try run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", image.device.? });
+        gpa.free(said);
+        gpa.free(image.device.?);
+        image.device = null;
+    }
+
+    fn deinit(image: *Image, gpa: std.mem.Allocator, io: Io) void {
+        if (image.device) |device| {
+            if (run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", "-force", device })) |said| gpa.free(said) else |err| std.debug.print("{s} is still attached: {t}\n", .{ device, err });
+            gpa.free(device);
+        }
+        gpa.free(image.file);
+    }
+
+    fn run(gpa: std.mem.Allocator, io: Io, argv: []const []const u8) ![]u8 {
+        const result = try std.process.run(gpa, io, .{ .argv = argv });
+        defer gpa.free(result.stderr);
+        errdefer gpa.free(result.stdout);
+        if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
+        return result.stdout;
+    }
+};
+
+/// Polls until `id` hears `kind` at `path`, and fails on whatever else is told.
+fn expectNext(watcher: *lookout.Watcher, io: Io, id: WatchId, kind: lookout.Kind, path: []const u8) !void {
+    var told = false;
+    var pace: wait.Pace = try .start(watcher);
+    defer pace.end();
+    while (try pace.until(told)) for (try pace.poll(io, ms(100))) |event| {
+        errdefer std.debug.print("told {t} at {s}\n", .{ event.kind, event.path });
+        try expect.equal(id, event.id);
+        try expect.equal(kind, event.kind);
+        try std.testing.expectEqualStrings(path, event.path);
+        told = true;
+    };
+    try wait.seen(watcher, told);
+}
+
+/// Fails if anything is told within some tenths of a second.
+fn expectNothing(watcher: *lookout.Watcher, io: Io) !void {
+    for (0..4) |_| for (try watcher.poll(io, ms(100))) |event| {
+        std.debug.print("told {t} at {s}\n", .{ event.kind, event.path });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "a volume that comes or goes is told by the watches it means something to, and by no other" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "tree/at", "tree/left out", "flat/at", "beside/dir", "place", "cover" }) |name| try tmp.dir.createDirPath(io, name);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var first: Image = try .init(gpa, io, root, "one.dmg");
+    defer first.deinit(gpa, io);
+    var second: Image = try .init(gpa, io, root, "two.dmg");
+    defer second.deinit(gpa, io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const at = struct {
+        fn at(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+            return std.Io.Dir.path.join(a, &.{ dir, name });
+        }
+    }.at;
+    const a = arena.allocator();
+    const tree = try at(a, root, "tree");
+    const place = try at(a, root, "place");
+    const cover = try at(a, root, "cover");
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents, .latency = .fromMilliseconds(0) });
+    defer watcher.deinit(io);
+    const f = &watcher.impl.fsevents;
+    const deep = try wait.add(&watcher, io, tree, .{ .recursive = true, .filter = .{ .ignore = &.{"left out"} } });
+    // One that does not go into the mount point, and one that has none.
+    const flat = try wait.add(&watcher, io, try at(a, root, "flat"), .{});
+    const beside = try wait.add(&watcher, io, try at(a, root, "beside"), .{ .recursive = true });
+    const covered = try wait.add(&watcher, io, cover, .{ .recursive = true });
+    try wait.drain(&watcher, io);
+    const streams = [_]*FsEvents.Stream{ f.streams.get(deep).?, f.streams.get(flat).?, f.streams.get(beside).? };
+
+    // Mounted where nobody looks: no word, and every stream is the one it was.
+    for ([_][]const u8{ "tree/left out", "flat/at", "place" }) |name| {
+        try first.attach(gpa, io, try at(a, root, name));
+        try expectNothing(&watcher, io);
+        try first.detach(gpa, io);
+        try expectNothing(&watcher, io);
+    }
+    for ([_]WatchId{ deep, flat, beside }, streams) |id, stream| try testing.expect(f.streams.get(id).? == stream);
+
+    // Mounted in the tree, and what is on it is watched from then on.
+    try first.attach(gpa, io, try at(a, tree, "at"));
+    try expectNext(&watcher, io, deep, .overflow, tree);
+    try wait.drain(&watcher, io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/at/on it", .data = "x" });
+    try expectNext(&watcher, io, deep, .created, try at(a, tree, "at/on it"));
+    try wait.drain(&watcher, io);
+    try first.detach(gpa, io);
+    try expectNext(&watcher, io, deep, .overflow, tree);
+    try wait.drain(&watcher, io);
+
+    // Mounted over a watched folder: what is watched is not there now.
+    try first.attach(gpa, io, cover);
+    try expectNext(&watcher, io, covered, .removed, cover);
+    try expectNothing(&watcher, io);
+    try expect.equal(@as(?*FsEvents.Stream, null), f.streams.get(covered));
+    try first.detach(gpa, io);
+    try expectNothing(&watcher, io);
+    watcher.remove(io, deep);
+
+    // The volume the watched paths are on is ejected, and nothing of the
+    // watcher's is in its way. Another is there before anyone looks.
+    try first.attach(gpa, io, place);
+    try tmp.dir.createDirPath(io, "place/w");
+    try tmp.dir.writeFile(io, .{ .sub_path = "place/w/file", .data = "x" });
+    const own = try at(a, place, "w");
+    const file = try at(a, own, "file");
+    for ([_]bool{ false, true }) |taken| {
+        const ids = [_]WatchId{
+            try wait.add(&watcher, io, own, .{ .recursive = true }),
+            try wait.add(&watcher, io, file, .{}),
+            try wait.add(&watcher, io, place, .{}),
+        };
+        try wait.drain(&watcher, io);
+        try first.detach(gpa, io);
+        if (taken) try second.attach(gpa, io, place);
+        var told: [3]usize = @splat(0);
+        var pace: wait.Pace = try .start(&watcher);
+        defer pace.end();
+        while (try pace.until(told[0] != 0 and told[1] != 0 and told[2] != 0)) for (try pace.poll(io, ms(100))) |event| {
+            try expect.equal(lookout.Kind.removed, event.kind);
+            told[std.mem.findScalar(WatchId, &ids, event.id).?] += 1;
+        };
+        try expectNothing(&watcher, io);
+        for (told) |times| try expect.equal(@as(usize, 1), times);
+        for (ids) |id| watcher.remove(io, id);
+        if (!taken) try first.attach(gpa, io, place);
+    }
+    try second.detach(gpa, io);
 }
 
 test "an absent pending root refuses a checkpoint from another volume" {

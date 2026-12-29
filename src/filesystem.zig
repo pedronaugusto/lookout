@@ -68,10 +68,10 @@ pub fn stampGrain(gpa: std.mem.Allocator, path: []const u8) stamp.Span {
 /// The BSD mount query, declared by hand: lookout compiles no C, and std
 /// declares none of it. Each `Stat` is the system header's structure field
 /// for field, under shorter names for the two fields read.
-const mount = switch (builtin.target.os.tag) {
+pub const mount = switch (builtin.target.os.tag) {
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => struct {
         /// `struct statfs` with 64-bit inodes, the only layout on arm64.
-        const Stat = extern struct {
+        pub const Stat = extern struct {
             block_size: u32,
             io_size: i32,
             counts: [5]u64,
@@ -89,11 +89,32 @@ const mount = switch (builtin.target.os.tag) {
         const local = 0x1000; // MNT_LOCAL
         // x86_64 keeps the 32-bit inode layout under the plain name.
         const stat = if (builtin.target.cpu.arch == .x86_64) externs.@"statfs$INODE64" else externs.statfs;
+        const fsstat = if (builtin.target.cpu.arch == .x86_64) externs.@"getfsstat$INODE64" else externs.getfsstat;
+        /// What the kernel has in memory: no volume is asked.
+        const no_wait = 2; // MNT_NOWAIT
+
+        /// How many volumes are mounted, or null when the system does not say.
+        pub fn count() ?usize {
+            return std.math.cast(usize, fsstat(null, 0, no_wait));
+        }
+
+        /// The mount table, as much of it as `into` holds, or null when the
+        /// system does not say.
+        pub fn list(into: []Stat) ?[]Stat {
+            const size = std.math.cast(c_int, into.len * @sizeOf(Stat)) orelse return null;
+            // getfsstat(2) writes as many structures as it answers
+            return into[0 .. std.math.cast(usize, fsstat(into.ptr, size, no_wait)) orelse return null];
+        }
+
         const externs = struct {
             // libc's statfs, declared as the system documents it, called only from this file
             extern "c" fn statfs(path: [*:0]const u8, buf: *Stat) c_int;
             // libc's statfs$INODE64, declared as the system documents it, called only from this file
             extern "c" fn @"statfs$INODE64"(path: [*:0]const u8, buf: *Stat) c_int;
+            // libc's getfsstat, declared as the system documents it, called only from this file
+            extern "c" fn getfsstat(buf: ?[*]Stat, size: c_int, flags: c_int) c_int;
+            // libc's getfsstat$INODE64, declared as the system documents it, called only from this file
+            extern "c" fn @"getfsstat$INODE64"(buf: ?[*]Stat, size: c_int, flags: c_int) c_int;
         };
     },
     .freebsd => struct {

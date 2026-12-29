@@ -193,6 +193,20 @@ the next wait one early return that the loop absorbs.
   is judged against what is there and not against what was. However many losses
   come, a watch has one walk. The other backends walk to subscribe (a registration per
   directory), so their walk stays inside `add`.
+- **A mount is told by the kernel's notice and the mount table, not by FSEvents.** A
+  stream on one device, which every watch has that can be resumed, has no record of a
+  volume mounted below its root nor of its own being ejected. The kernel says of every
+  mount on the machine that there was one (`EVFILT_FS`), and `getfsstat` says which,
+  from memory: no volume is asked, since one on a server that has gone would hold the
+  look up, and no descriptor is held on any. The notice is asked for before the table is
+  first read. An unmount has the table read at once, on the delivery queue: a volume
+  that takes another's path can take its device number too, and only having seen the
+  place empty tells the two apart. A mount below a recursive watch is an `overflow` and
+  a stream of the whole host. Where the watch does not go into the mount point, by its
+  depth, its filter or not being recursive, there is nothing to tell. A volume mounted
+  over the watched path, or over a directory above it, is `removed`, as is the ejection
+  of the volume the path is on: the watch is on what the path named, which the path no
+  longer leads to.
 - **`kqueue` and polling compare listings**; `inotify` and Windows are told the
   name. The comparison is the same one `Baseline` offers the caller, kept by the
   watcher instead. A directory that may no longer be listed is let go of as

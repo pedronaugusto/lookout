@@ -1686,8 +1686,10 @@ pub const Watcher = struct {
                 error.Canceled => return error.Canceled,
                 // unreachable: the patterns compiled when the watch took them
                 error.InvalidPattern, error.PatternTooLong => unreachable,
+                // The watch is over, and its backend has let go of it.
+                error.UnknownWatch => continue,
                 // unreachable: a refilter takes no new watch
-                error.UnknownWatch, error.PathAlreadyWatched, error.InvalidCheckpoint => unreachable,
+                error.PathAlreadyWatched, error.InvalidCheckpoint => unreachable,
                 // The watch could not take on what its files now say, and
                 // keeps its registrations as they were: what it reports
                 // until it can may miss paths the files now admit, and the
