@@ -275,6 +275,15 @@ the next wait one early return that the loop absorbs.
   is the least of the kinds in all three: it ends no hold, lengthens none and
   replaces nothing held, since a write followed by a change of mode is still a
   file to be read again, and an editor's save ends with one.
+- **A delivery is in the order in which things happened**, because an event with
+  `from` cannot be applied without one. Merging keeps one event for each path,
+  so its place is that of the change it tells: a name's when it came or went,
+  contents' when they last changed, and a held path's when it changed and not
+  when it fell due. A name that a rename took away and that is there again is
+  another thing, so what is told of it is what happened after the rename,
+  whatever the ranks say. The window is sorted once, as it is handed out, and
+  not at all where it is in order. FSEvents delivers in no promised order, and
+  its records are taken as they come.
 - **A hold goes where its path goes.** A rename moves what is held of the path
   under `settle`, and of every path below it in both modes, to the new names:
   the write is still untold, and the old name is not there to be read. The room

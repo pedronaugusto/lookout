@@ -286,9 +286,13 @@ the first watcher is made, so the build links only libSystem, from what Zig
 ships, and a named Apple target builds on any host with no SDK. A system
 without CoreServices makes `Watcher.init` return `error.BackendUnavailable`.
 
-FSEvents promises no order across files and events: a loaded Mac's fseventsd can hand a
-stream one change after a later one, so lookout reports each change as delivered and promises
-nothing about which of two comes first.
+The events of one `poll` are in the order in which what each tells happened, so a program
+can apply them one after another: `mv log log.1` and a new `log` come as the rename and then
+the creation, whatever was written to either in between. `kqueue` and polling find changes
+by listing and tell them in the order found. FSEvents promises no order across
+files and events: a loaded Mac's fseventsd can hand a stream one change after a later one,
+so there lookout tells changes in the order delivered and promises nothing about which of two
+was made first.
 
 ## Built with
 

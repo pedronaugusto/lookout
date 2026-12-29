@@ -1404,6 +1404,19 @@ pub const Watcher = struct {
     /// in the batch until handed out, even if later ordinary changes name
     /// the same path. See `Kind` for precedence.
     ///
+    /// The events are in the order in which what each tells happened: a rename
+    /// before what is made at the name it took away, a directory before what is
+    /// made in it, and of two files written several times the one written last
+    /// after the other. A program that applies them one after another, and
+    /// looks at the disk where one says to, has what was there when `poll`
+    /// returned. A path's name counts from when it came or went, not from a
+    /// later write to it that the same event tells.
+    ///
+    /// On `kqueue` and `poll`, which find changes by listing a directory, and
+    /// so cannot tell which of two in it was first, it is the order in which
+    /// they were found. On FSEvents it is that in which the system delivered
+    /// them, which it does not promise to be that in which they were made.
+    ///
     /// The returned slice, and every path in it, is owned by the watcher
     /// and is invalidated by the next call to `poll` or by `deinit`. An
     /// empty slice means the timeout expired with nothing to report.
@@ -1454,6 +1467,8 @@ pub const Watcher = struct {
         };
         for (w.table.values()) |*held| held.incomplete = false;
         w.handed_out = true;
+        // In place, so `events` is in order with it.
+        w.batch.arrange();
         const handed = if (w.history) |h| handed: {
             h.record(io, events, &w.batch);
             w.batch.discardWhere(w.gpa, h);

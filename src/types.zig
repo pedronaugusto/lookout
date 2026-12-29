@@ -232,6 +232,8 @@ pub const WatchId = aegis.id.Id(struct {}, u32);
 /// `unwatched` wins when both loss notices name the same watch and path.
 /// A loss notice clears any held change on that path; later changes in
 /// the same batch cannot start another hold there.
+/// A path renamed away and made again is told by both events, the rename and
+/// what is at the name now, in that order (`Watcher.poll`).
 pub const Kind = enum {
     /// The path did not exist at the previous observation and does now.
     created,
