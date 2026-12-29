@@ -20,12 +20,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On inotify, `lookout.Watcher.add` of a directory, which has the directory it is in watched too, fails with `FileNotFound` where that one is gone, with `SystemResources` where the kernel has no memory for the watch, and with `Unexpected` where it refuses for a reason lookout has no name for. Where that one is not this process's to read, or is past the user's limit on watches, `add` succeeds, and its documents say what is told later for it.
 - On Windows 10 1709 and later, `removed` of an entry in a watched directory says whether it was a file or a directory, where the file system says so. It was `Target.unknown`. What a changed entry is comes with its record and no longer costs a `stat`. The records are longer, and the default of `Options.buffer_bytes` there is 128 KiB, twice what it was.
 
 ### Fixed
 
 - On Windows, a read that ends in the moment it is posted is reported. Its changes were dropped and no further read was posted, so the watch said nothing ever after.
 - On inotify, `poll` ends at its timeout, at `wake` and at a cancel while the other half of a rename is awaited and programs write without pause. That wait is over in about a tenth of a second, however much there is to read.
+- On inotify, `lookout.Watcher.refilter` fails where the system refuses to say more of the watched path, and the watch keeps the filter it had. A filter that begins to read ignore files, on a watcher that does not tell `modified`, was taken as if it were in force, and a write to the path's own ignore file was then not heard.
 - On inotify, a watched path moved just after a change to its metadata is `renamed`, whether or not one read brings both. A watched file removed while a process has it open is `removed` within some hundredths of a second where nothing else changes, and a tenth of one where something does.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
 

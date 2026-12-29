@@ -51,6 +51,7 @@ const PathTree = @import("../path/tree.zig").PathTree;
 const records = @import("inotify/records.zig");
 const walk = @import("../walk.zig");
 const timing = @import("../timing.zig");
+const trace = @import("../trace.zig");
 const Options = @import("../options.zig").Options;
 const contract = @import("../watch_contract.zig");
 const refusal = @import("../refusal.zig");
@@ -452,7 +453,7 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
     // A watch that has stopped holds nothing, its root included, and a new
     // filter does not start it again.
     n.heedRules(&watch.filter);
-    if (n.widened) n.widen(id, watch);
+    if (n.widened) try n.widen(id, watch);
     if (watch.recursive and watch.target == .directory and n.rootDescriptor(id) != null) {
         try n.coverTree(io, id, watch.root, .{ .counted = true }, batch);
     }
@@ -475,10 +476,14 @@ pub fn refilter(n: *Inotify, io: Io, id: WatchId, next: lookout.Filter, batch: *
 
 /// Has the kernel say of the root of `watch` what is asked for now, as
 /// `coverTree` does for each directory below it.
-fn widen(n: *Inotify, id: WatchId, watch: *const Watch) void {
+fn widen(n: *Inotify, id: WatchId, watch: *const Watch) contract.AddError!void {
     const held = n.rootDescriptor(id) orelse return;
-    // glint-ignore: Z026 -- a root that is not at its name any more has a record of that to be read
-    const found = n.kernelWatch(watch.root, n.mask | linux.IN.MASK_ADD) catch return;
+    const found = n.kernelWatch(watch.root, n.mask | linux.IN.MASK_ADD) catch |err| switch (err) {
+        // The root is not at its name any more, and a record of that is to
+        // be read. The last is another there, that would take a watch of its own.
+        error.FileNotFound, error.NotDir, error.WatchLimitReached => return,
+        else => return err,
+    };
     if (found != held) n.letGo(found);
 }
 
@@ -917,12 +922,16 @@ fn unlinked(n: *Inotify, event: records.Record, owner: Owner) Allocator.Error!bo
 
 /// Has the kernel say when the directory the watch `id` is on is removed from
 /// the directory it is in, which `IN_DELETE_SELF` does only once no process has
-/// it open. Where that one cannot be watched the later record is what there is.
+/// it open. Where that one cannot be watched the later record is what there is:
+/// it is not this process's to read, a link, or one more than the user may have.
+/// `lookout.Watcher.add` says what that comes to.
 fn listenAbove(n: *Inotify, id: WatchId) contract.AddError!void {
     const watch = n.watches.getPtr(id).?;
     const dir = std.Io.Dir.path.dirname(watch.root) orelse return;
-    // glint-ignore: Z026 -- without this watch the removal is still reported, by the later IN_DELETE_SELF
-    const wd = n.kernelWatch(dir, above_mask | linux.IN.MASK_ADD) catch return;
+    const wd = n.kernelWatch(dir, above_mask | linux.IN.MASK_ADD) catch |err| switch (err) {
+        error.AccessDenied, error.NotDir, error.WatchLimitReached => return,
+        else => return err,
+    };
     errdefer n.letGo(wd);
     const slot = try n.above.getOrPut(n.gpa, wd);
     if (!slot.found_existing) slot.value_ptr.* = .empty;
@@ -988,8 +997,8 @@ fn narrow(n: *const Inotify, wd: i32) void {
     // Asked first, which takes nothing off what is there: another directory by
     // now can be one a watch is on, and narrowed it would say no more to it.
     if (!n.leadsTo(dir, wd)) return;
-    // glint-ignore: Z026 -- a watch left wide says more than is needed, and nothing is lost
-    _ = n.kernelWatch(dir, above_mask) catch return;
+    // Left wide it says more than is needed, and nothing is lost.
+    _ = n.kernelWatch(dir, above_mask) catch |err| trace.log("inotify not narrowed wd={d} path={s} err={t}", .{ wd, dir, err });
 }
 
 /// Reads the flags, and answers everything that is over before an entry

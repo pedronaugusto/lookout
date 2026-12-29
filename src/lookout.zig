@@ -575,6 +575,12 @@ pub const Watcher = struct {
     /// Changes made after `add` returns are reported, subject to the
     /// watch's scope, filters and coalescing.
     ///
+    /// On `inotify` a watched directory that is removed while a process has
+    /// it open is told by the directory it is in, which is watched for that.
+    /// Where this process may not read that one, or the user has no watch
+    /// left for it, `add` succeeds, and `Kind.removed` comes once the last
+    /// process lets go. A directory that is moved is told either way.
+    ///
     /// The returned id is valid until `remove` is called with it or the
     /// watcher is deinitialized.
     ///

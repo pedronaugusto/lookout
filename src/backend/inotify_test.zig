@@ -1779,3 +1779,46 @@ test "a file that loses its name while it is open ends every watch on it, metada
     }
     try wait.seen(&watcher, std.mem.allEqual(bool, &ended, true));
 }
+
+test "a filter the kernel refuses the root for is refused, and the watch keeps the one it had" {
+    // inotify_add_watch(2): "EACCES Read access to the given file is not
+    // permitted." It is asked of a path watched already too, and an
+    // administrator is refused nothing.
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "watched", .default_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, "watched", gpa);
+    defer gpa.free(root);
+    // Writes are not told, so the kernel is asked for them only once a
+    // filter reads ignore files. Nothing else opens a root whose watch does
+    // not recurse. The changed permissions are nothing to tell either.
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify, .kinds = .{ .modified = false, .attributes = false } });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{ .filter = .{ .ignore = &.{"*.old"} } });
+    try wait.drain(&watcher, io);
+
+    try tmp.dir.setFilePermissions(io, "watched", .fromMode(0), .{});
+    const answer = watcher.refilter(io, id, .{ .ignore = &.{"*.new"}, .ignore_files = .{} });
+    try tmp.dir.setFilePermissions(io, "watched", .fromMode(0o755), .{});
+    try expect.failure(error.AccessDenied, answer);
+
+    // The first filter still judges, and then the second does.
+    const kept = try below(root, "a.new");
+    defer gpa.free(kept);
+    try tmp.dir.writeFile(io, .{ .sub_path = "watched/a.old", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "watched/a.new", .data = "" });
+    var first = [_]Wanted{.{ .id = id, .kind = .created, .path = kept }};
+    try expectOnly(&watcher, &first, &.{});
+
+    try watcher.refilter(io, id, .{ .ignore = &.{"*.new"}, .ignore_files = .{} });
+    const told = try below(root, "b.old");
+    defer gpa.free(told);
+    try tmp.dir.writeFile(io, .{ .sub_path = "watched/b.new", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "watched/b.old", .data = "" });
+    var second = [_]Wanted{.{ .id = id, .kind = .created, .path = told }};
+    try expectOnly(&watcher, &second, &.{});
+}

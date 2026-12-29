@@ -214,7 +214,9 @@ the next wait one early return that the loop absorbs.
   open lets go of it, which can be never. What it says at once is that a file's
   number of names changed, and, in the directory that held it, that a directory
   was removed. So a watch on a file looks at its path at the one, and a watch on
-  a directory has the directory it is in watched too, for removals alone. The
+  a directory has the directory it is in watched too, for removals alone. One
+  that is not this process's to read, or past the user's limit, is gone without:
+  the removal is then told when the last process lets go. The
   record of a file is the same for its other metadata, and the file can have
   moved since: where it is not at its name, `removed` is said once no record of
   a move came within the moment that half a rename is held for. A
