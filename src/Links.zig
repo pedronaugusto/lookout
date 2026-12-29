@@ -575,9 +575,12 @@ pub fn settle(l: *Links, io: Io, host: *Host, batch: *Batch, notes: []const Batc
     errdefer l.stale = true;
     if (l.stale and (due or !l.owed)) return l.refresh(io, host, batch);
     var went = false;
+    // Borrows the notes' paths.
+    var walked: path_cmp.Set(void) = .empty;
+    defer walked.deinit(l.gpa);
     for (notes) |item| {
-        if (item.id != l.owner) continue;
-        if (try l.noted(io, host, batch, item)) went = true;
+        if (item.id != l.owner or l.covered(&walked, item.path)) continue;
+        if (try l.noted(io, host, batch, item, &walked)) went = true;
     }
     if (went) try l.retry(io, host, batch);
 }
@@ -598,8 +601,21 @@ pub fn refresh(l: *Links, io: Io, host: *Host, batch: *Batch) Error!void {
     l.owed = false;
 }
 
-/// What one change means for the links. Whether a followed link went.
-fn noted(l: *Links, io: Io, host: *Host, batch: *Batch, item: Batch.Note) Error!bool {
+/// Whether `subject` is one of the directories `walked` or below one. Every
+/// link there was looked at after the change that is noted of it.
+fn covered(l: *const Links, walked: *const path_cmp.Set(void), subject: []const u8) bool {
+    if (walked.count() == 0) return false;
+    var at: ?[]const u8 = subject;
+    while (at) |dir| : (at = std.Io.Dir.path.dirname(dir)) {
+        if (walked.contains(dir)) return true;
+        if (dir.len <= l.root.len) return false;
+    }
+    return false;
+}
+
+/// What one change means for the links. Whether a followed link went. A
+/// directory all of whose links were looked at for it is put in `walked`.
+fn noted(l: *Links, io: Io, host: *Host, batch: *Batch, item: Batch.Note, walked: *path_cmp.Set(void)) Error!bool {
     switch (item.kind) {
         // Retargeting a link in place shows as a change to its metadata
         // on the backends that compare listings.
@@ -623,10 +639,14 @@ fn noted(l: *Links, io: Io, host: *Host, batch: *Batch, item: Batch.Note) Error!
                 return went;
             };
             switch (named.kind) {
-                .sym_link => if (try l.follow(io, host, batch, item.path)) |link| try l.followBelow(io, host, batch, link.path),
+                .sym_link => {
+                    const link = try l.follow(io, host, batch, item.path) orelse return went;
+                    try l.followBelow(io, host, batch, link.path);
+                },
                 .directory => try l.followBelow(io, host, batch, item.path),
-                else => {},
+                else => return went,
             }
+            try walked.put(l.gpa, item.path, {});
             return went;
         },
         .closed, .existing, .overflow, .unwatched => return false,
@@ -801,6 +821,50 @@ test "looking for links asks once of each directory how it compares names" {
     try l.discover(io, &batch, root, &found);
     try expect.equal(@as(usize, 2), names.test_access.reads - before);
     try expect.equal(@as(usize, 0), found.items.len);
+}
+
+test "a tree that appears is looked through once for links, however many of its directories are noted" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const shakedown = @import("shakedown");
+    const sep = std.Io.Dir.path.sep_str;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "a/b/c/d/e");
+    try tmp.dir.createDirPath(io, "ab");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const Idle = struct {
+        fn issue(_: *Host) Host.IssueError!WatchId {
+            unreachable;
+        }
+        fn register(_: Io, _: *Host, _: *Link) Host.RegisterError!void {
+            unreachable;
+        }
+        fn unregister(_: Io, _: *Host, _: WatchId) void {}
+    };
+    var idle: Host = .{ .issue_fn = Idle.issue, .register_fn = Idle.register, .unregister_fn = Idle.unregister };
+    const l = (try create(gpa, io, .fromRaw(0), root, .none, .{}, null, 64)) orelse return error.SkipZigTest;
+    defer l.destroy(io, &idle);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+
+    const made = [_][]const u8{ "a", "a" ++ sep ++ "b", "a" ++ sep ++ "b" ++ sep ++ "c", "a" ++ sep ++ "b" ++ sep ++ "c" ++ sep ++ "d", "ab" };
+    var notes: std.ArrayList(Batch.Note) = .empty;
+    defer {
+        for (notes.items) |item| gpa.free(item.path);
+        notes.deinit(gpa);
+    }
+    for (made) |name| {
+        try notes.ensureUnusedCapacity(gpa, 1);
+        notes.appendAssumeCapacity(.{ .id = l.owner, .path = try std.Io.Dir.path.join(gpa, &.{ root, name }), .kind = .created });
+    }
+    const fio = try shakedown.FaultIo.init(gpa, io, .{});
+    defer fio.deinit();
+    try l.settle(fio.io(), &idle, &batch, notes.items, false);
+    // Each of the six directories, one time.
+    try expect.equal(@as(u64, 6), fio.count(.dirOpenDir));
 }
 
 test "a link that is not followed costs the same to find among many as among few" {
