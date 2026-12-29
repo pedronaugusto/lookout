@@ -331,7 +331,9 @@ the next wait one early return that the loop absorbs.
   or volume and file id, never by path. Each followed link is a registration of
   its own, made with whatever backend the watcher uses, and `Links` spells what
   it reports under the link, so no backend learns that links exist. At most
-  `max_followed_links` are followed; one past that is `unwatched`. A watch that
+  `max_followed_links` are followed; one past that is `unwatched`. A look at the
+  followed links asks each where it leads once: what changes meanwhile is told
+  by an event of its own, and the next look is for that. A watch that
   follows links produces no checkpoint, since its history is not the log's.
 - **Patterns are git's, and matching is sweep's.** One grammar for every site
   that matches a path, so an exponential matcher is closed by

@@ -98,6 +98,8 @@ stale: bool = false,
 /// The system would not have a link, or where it leads, looked at for the
 /// moment, and the caller was told. See `postpone`.
 owed: bool = false,
+/// How many times the followed links were looked at again (`recheck`).
+round: u64 = 0,
 
 /// One followed link. Heap-allocated and never moved: the batch holds its
 /// alias, and its registration's filter holds the link.
@@ -112,6 +114,9 @@ pub const Link = struct {
     /// What it leads to, when it was followed.
     identity: Identity,
     alias: Batch.Alias,
+    /// The last `recheck` that is done with it, having followed it, or having
+    /// found it to lead where it was followed to or not to be asked about.
+    seen: u64,
     /// Why its target could not be registered. See `Host.RegisterError`.
     refusal: ?refusal.Refusal = null,
     /// The predicate `filter` hands the registration, answered by `admits`.
@@ -454,6 +459,7 @@ fn adopt(l: *Links, subject: []const u8, target: []u8, identity: Identity, id: W
         .path = owned,
         .target = target,
         .identity = identity,
+        .seen = l.round,
         .alias = .{ .identity_override = l.identity_override, .owner = l.owner, .root = l.root, .filter = &l.filter, .physical = target, .logical = owned },
     };
     l.followed.appendAssumeCapacity(link);
@@ -533,13 +539,20 @@ fn leadsBack(io: Io, link: *const Link) LookError!bool {
 /// Looks again at the followed links at `subject`, or at and below it:
 /// one that is gone, or leads somewhere else now, is let go with what it
 /// led to, and followed again where it leads now. Whether any went.
+///
+/// Each link is asked where it leads once, and one followed here not again:
+/// a link that is changed for as long as this goes on does not keep it going.
+/// Where it leads by the end is told by a change that is still to be read,
+/// which has it looked at then.
 fn recheck(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8, below: bool) Error!bool {
     var went = false;
+    l.round += 1;
     var i: usize = 0;
     while (i < l.followed.items.len) {
         const link = l.followed.items[i];
         const named = if (below) path_cmp.within(subject, link.path) else path_cmp.eql(subject, link.path);
-        if (!named or try l.stands(io, batch, link)) {
+        if (!named or link.seen == l.round or try l.stands(io, batch, link)) {
+            link.seen = l.round;
             i += 1;
             continue;
         }
@@ -549,7 +562,8 @@ fn recheck(l: *Links, io: Io, host: *Host, batch: *Batch, subject: []const u8, b
         went = true;
         // A link changed to lead somewhere else is followed there.
         if (try l.follow(io, host, batch, spelled)) |again| try l.followBelow(io, host, batch, again.path);
-        // The list shrank by an unknown number of entries below this one.
+        // The list shrank by an unknown number of entries below this one, and
+        // may have grown by links that need no look.
         i = 0;
     }
     return went;
@@ -865,6 +879,84 @@ test "a tree that appears is looked through once for links, however many of its 
     try l.settle(fio.io(), &idle, &batch, notes.items, false);
     // Each of the six directories, one time.
     try expect.equal(@as(u64, 6), fio.count(.dirOpenDir));
+}
+
+test "a link that changes as often as it is followed is followed once by each look" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(base);
+    const root = try std.Io.Dir.path.join(gpa, &.{ base, "root" });
+    defer gpa.free(root);
+    const subject = try std.Io.Dir.path.join(gpa, &.{ root, "link" });
+    defer gpa.free(subject);
+
+    // Its target is another as soon as a registration on the last one stands.
+    const Restless = struct {
+        host: Host = .{ .issue_fn = issue, .register_fn = register, .unregister_fn = unregister },
+        dir: Io.Dir,
+        base: []const u8,
+        issued: u32 = 1,
+        /// How often it still changes, so that a look with no end has one.
+        changes: usize = 0,
+        now: usize = 0,
+
+        const Self = @This();
+        const targets = [_][]const u8{ "one", "two" };
+
+        fn of(h: *Host) *Self {
+            return @alignCast(@fieldParentPtr("host", h));
+        }
+        fn lead(s: *Self) !void {
+            s.now = 1 - s.now;
+            const target = try std.Io.Dir.path.join(testing.allocator, &.{ s.base, targets[s.now] });
+            defer testing.allocator.free(target);
+            s.dir.deleteFile(testing.io, "root/link") catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+            try s.dir.symLink(testing.io, target, "root/link", .{ .is_directory = true });
+        }
+
+        fn issue(h: *Host) Host.IssueError!WatchId {
+            of(h).issued += 1;
+            return .fromRaw(of(h).issued);
+        }
+        fn register(_: Io, h: *Host, _: *Link) Host.RegisterError!void {
+            const s = of(h);
+            if (s.changes == 0) return;
+            s.changes -= 1;
+            s.lead() catch return error.Refused;
+        }
+        fn unregister(_: Io, _: *Host, _: WatchId) void {}
+    };
+    for (Restless.targets) |name| try tmp.dir.createDirPath(io, name);
+    var restless: Restless = .{ .dir = tmp.dir, .base = base };
+    restless.lead() catch |err| {
+        // Windows asks for a privilege to make a symbolic link.
+        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    const l = (try create(gpa, io, .fromRaw(0), root, .none, .{}, null, 64)) orelse return error.SkipZigTest;
+    defer l.destroy(io, &restless.host);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    try l.followBelow(io, &restless.host, &batch, root);
+    try expect.equal(@as(usize, 1), l.followed.items.len);
+
+    try restless.lead();
+    restless.changes = 8;
+    try testing.expect(try l.recheck(io, &restless.host, &batch, subject, false));
+    try expect.equal(@as(usize, 7), restless.changes);
+    // The change made meanwhile is noted, and has it looked at again.
+    restless.changes = 0;
+    try testing.expect(try l.recheck(io, &restless.host, &batch, subject, false));
+    try testing.expectEqualStrings(Restless.targets[restless.now], std.Io.Dir.path.basename(l.followed.items[0].target));
+    try testing.expect(!try l.recheck(io, &restless.host, &batch, subject, false));
 }
 
 test "a link that is not followed costs the same to find among many as among few" {
