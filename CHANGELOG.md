@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-30
+
 ### Breaking
 
 - `lookout.Kind` takes in `existing`. A `switch` over every member names it too; a watch that does not ask for it never tells one.
@@ -28,7 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On inotify, FSEvents and Windows, a directory past `lookout.Watcher.Options.max_dir_entries` is an `overflow` once when it goes past, and once when it is within the limit again. Changes in it are told as in any other.
 - With a filter, looking for links to follow, beginning a watch on a path that was waited for, and `lookout.Watcher.refilter` ask the system once how a directory compares names, and not once for each entry or change in it.
 - With `follow_symlinks`, a tree that appears under a watch is listed once for the links in it, however many of its directories one `poll` tells.
-- Pins aegis 0.7.0, airlock 0.11.0, sweep 0.6.0, reactor 0.13.0 and strand 0.19.0.
+- Pins aegis 0.7.0, airlock 0.11.0, sweep 0.6.1, reactor 0.13.0 and strand 0.19.0.
 
 ### Fixed
 
@@ -1021,7 +1023,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/pedronaugusto/lookout/compare/v0.10.1...v0.11.0
 [0.8.2]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/pedronaugusto/lookout/compare/v0.7.4...v0.8.0
