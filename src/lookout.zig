@@ -1215,12 +1215,14 @@ pub const Watcher = struct {
             w: *Watcher,
             io: Io,
             p: *const Pending,
+            /// The entries of one directory come one after another.
+            names: *identity.Last,
 
             const Self = @This();
 
             fn visit(m: Self, entry: walk.Entry) walk.Ended!walk.Step {
                 const parent = Io.Dir.path.dirname(entry.path) orelse m.p.target;
-                const policy = if (m.p.filter.isEmpty()) m.p.filter.policy else identity.read(m.io, parent).policy(m.p.identity_override);
+                const policy = if (m.p.filter.isEmpty()) m.p.filter.policy else m.names.policy(m.io, parent, m.p.identity_override);
                 if (try m.p.filter.prunesPolicy(m.io, policy, m.p.target, entry.path)) return .over;
                 if (!try m.p.filter.excludesKnown(m.io, policy, m.p.target, entry.path, .of(entry.kind))) {
                     try m.w.batch.pushDetail(m.w.gpa, m.io, m.p.id, entry.path, .created, null, Target.of(entry.kind));
@@ -1236,7 +1238,8 @@ pub const Watcher = struct {
                 }
             }
         };
-        try walk.treeWithHoles(Made, false, Made.visit, Made.hole, w.gpa, io, p.target, .{ .w = w, .io = io, .p = p });
+        var names: identity.Last = .{};
+        try walk.treeWithHoles(Made, false, Made.visit, Made.hole, w.gpa, io, p.target, .{ .w = w, .io = io, .p = p, .names = &names });
     }
 
     fn destroyPending(w: *Watcher, p: *Pending) void {
@@ -1374,6 +1377,8 @@ pub const Watcher = struct {
             io: Io,
             filter: *const CompiledFilter,
             override: ?NamePolicy,
+            /// Changes to one directory often come one after another.
+            names: *identity.Last,
             pub const Self = @This();
             pub fn excludes(q: Self, root: []const u8, subject: []const u8) CompiledFilter.QueryError!bool {
                 if (q.filter.isEmpty()) return false;
@@ -1384,11 +1389,12 @@ pub const Watcher = struct {
                 return q.filter.prunesPolicy(q.io, q.policyAt(root, subject), root, subject);
             }
             fn policyAt(q: Self, root: []const u8, subject: []const u8) NamePolicy {
-                return identity.read(q.io, Io.Dir.path.dirname(subject) orelse root).policy(q.override);
+                return q.names.policy(q.io, Io.Dir.path.dirname(subject) orelse root, q.override);
             }
         };
         const held = w.table.get(id).?;
-        try w.batch.refilter(w.gpa, id, held.path, Query{ .watcher = w, .io = io, .filter = &compiled, .override = held.identity_override }, w.handed_out);
+        var names: identity.Last = .{};
+        try w.batch.refilter(w.gpa, id, held.path, Query{ .watcher = w, .io = io, .filter = &compiled, .override = held.identity_override, .names = &names }, w.handed_out);
     }
 
     /// Waits for something to happen and returns what did.
@@ -2512,6 +2518,42 @@ test "what a pending path holds as it appears is reported, or said to be missed"
         }
         try testing.expect(told >= files.len);
     }
+}
+
+test "what a directory holds as a watch begins on it, and what a refilter keeps, asks once how it compares names" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var asked: [2][2]usize = undefined;
+    for ([_]usize{ 5, 50 }, &asked) |count, *reads| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        for (0..count) |i| {
+            var buffer: [16]u8 = undefined;
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&buffer, "{d}", .{i}), .data = "" });
+        }
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var watcher: Watcher = try .init(gpa, io, .{ .backend = .poll });
+        defer watcher.deinit(io);
+        const id = try watcher.add(io, root, .{});
+        var filter: CompiledFilter = try .compilePolicy(gpa, .{ .ignore = &.{"skip"} }, .{});
+        defer filter.deinit();
+        const waited: Watcher.Pending = .{ .id = id, .target = root, .anchor = null, .next = root, .recursive = false, .follow = false, .max_followed_links = 0, .filter = filter };
+        var before = identity.test_access.reads;
+        try watcher.reportMade(io, &waited);
+        reads[0] = identity.test_access.reads - before;
+        try expect.equal(count, watcher.batch.events.items.len);
+        // Gathered and not handed out, as after a `poll` that failed.
+        watcher.handed_out = false;
+        before = identity.test_access.reads;
+        try watcher.refilter(io, id, .{ .ignore = &.{"other"} });
+        reads[1] = identity.test_access.reads - before;
+        try expect.equal(count, watcher.batch.events.items.len);
+    }
+    try expect.equal(@as(usize, 1), asked[0][0]);
+    try expect.equal(@as(usize, 1), asked[1][0]);
+    try expect.equal(asked[0][1], asked[1][1]);
 }
 
 test "auto chooses polling per network or FUSE watch and explicit backends retain their choice" {

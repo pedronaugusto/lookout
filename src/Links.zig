@@ -179,9 +179,16 @@ fn postpone(l: *Links, io: Io, batch: *Batch) Batch.PushError!void {
 }
 
 fn prunes(l: *const Links, io: Io, subject: []const u8) CompiledFilter.QueryError!bool {
+    var last: names.Last = .{};
+    return l.prunesIn(io, &last, subject);
+}
+
+/// `prunes`, of one of many: `last` keeps how the directory they are in
+/// compares names from one to the next.
+fn prunesIn(l: *const Links, io: Io, last: *names.Last, subject: []const u8) CompiledFilter.QueryError!bool {
     if (l.filter.isEmpty()) return false;
     const parent = std.Io.Dir.path.dirname(subject) orelse l.root;
-    return l.filter.prunesPolicy(io, names.read(io, parent).policy(l.identity_override), l.root, subject);
+    return l.filter.prunesPolicy(io, last.policy(io, parent, l.identity_override), l.root, subject);
 }
 
 /// The links of the watch `owner`, of which none are followed yet. Null
@@ -351,11 +358,13 @@ fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.Array
         found: *std.ArrayList([]u8),
         io: Io,
         batch: *Batch,
+        /// The entries of one directory come one after another.
+        last: *names.Last,
 
         const Self = @This();
 
         fn visit(f: Self, entry: walk.Entry) walk.Ended!walk.Step {
-            if (try f.l.prunes(f.io, entry.path)) return .over;
+            if (try f.l.prunesIn(f.io, f.last, entry.path)) return .over;
             switch (entry.kind) {
                 .directory => return if (f.l.filter.ends(f.l.root, entry.path)) .over else .into,
                 .sym_link => {
@@ -374,7 +383,8 @@ fn discover(l: *Links, io: Io, batch: *Batch, dir: []const u8, found: *std.Array
             if (!refusal.lasts(refused)) try f.l.postpone(f.io, f.batch);
         }
     };
-    try walk.treeWithHoles(Finding, false, Finding.visit, Finding.hole, l.gpa, io, dir, .{ .l = l, .found = found, .io = io, .batch = batch });
+    var last: names.Last = .{};
+    try walk.treeWithHoles(Finding, false, Finding.visit, Finding.hole, l.gpa, io, dir, .{ .l = l, .found = found, .io = io, .batch = batch, .last = &last });
 }
 
 /// Follows the link at `subject` if it leads somewhere the watch does
@@ -755,6 +765,42 @@ test "a directory that cannot be listed hides no link outside it" {
         // Refused for the moment, it is looked into again.
         try expect.equal(failure == error.SystemResources, l.stale);
     }
+}
+
+test "looking for links asks once of each directory how it compares names" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    for (0..40) |i| {
+        var buffer: [16]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&buffer, "{d}", .{i}), .data = "" });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.print(&buffer, "sub/{d}", .{i}), .data = "" });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const Idle = struct {
+        fn issue(_: *Host) Host.IssueError!WatchId {
+            unreachable;
+        }
+        fn register(_: Io, _: *Host, _: *Link) Host.RegisterError!void {
+            unreachable;
+        }
+        fn unregister(_: Io, _: *Host, _: WatchId) void {}
+    };
+    var idle: Host = .{ .issue_fn = Idle.issue, .register_fn = Idle.register, .unregister_fn = Idle.unregister };
+    const l = (try create(gpa, io, .fromRaw(0), root, .{ .ignore = &.{"skip"} }, .{}, null, 64)) orelse return error.SkipZigTest;
+    defer l.destroy(io, &idle);
+    var batch: Batch = .init(.{});
+    defer batch.deinit(gpa);
+    var found: std.ArrayList([]u8) = .empty;
+    defer found.deinit(gpa);
+    const before = names.test_access.reads;
+    try l.discover(io, &batch, root, &found);
+    try expect.equal(@as(usize, 2), names.test_access.reads - before);
+    try expect.equal(@as(usize, 0), found.items.len);
 }
 
 test "a link that is not followed costs the same to find among many as among few" {
