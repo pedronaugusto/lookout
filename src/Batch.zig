@@ -479,16 +479,146 @@ fn pushChosen(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
             return;
         };
         // A rename nobody asked for is the two changes it is made of.
-        if (!path_cmp.eql(source, subject)) try b.pushChosen(gpa, io, id, source, .removed, null, target);
-        return b.pushChosen(gpa, io, id, subject, .created, null, target);
+        if (path_cmp.eql(source, subject)) return b.pushChosen(gpa, io, id, subject, .created, null, target);
+        // `created` says all there is of the path itself. Where nobody asked
+        // for that either, what is held of it is what there is to say.
+        const own = if (b.kinds.created) null else b.held.get(.{ .id = id, .path = source });
+        const stays = if (own) |entry| entry.kind != .removed else false;
+        var moves = try b.planMoves(gpa, id, subject, source, if (stays) own else null, target);
+        defer moves.deinit(gpa);
+        try b.pushChosen(gpa, io, id, source, .removed, null, target);
+        try b.pushChosen(gpa, io, id, subject, .created, null, target);
+        if (!b.kinds.removed) b.release(gpa, id, source);
+        b.moveHolds(gpa, io, id, &moves);
+        return;
     }
-    const source = if (kind == .renamed and from != null and !path_cmp.eql(subject, from.?)) from else null;
-    const replaced_hold: usize = if (source) |path| @intFromBool(b.held.contains(.{ .id = id, .path = path })) else 0;
-    if (source) |path| try b.reserveRelease(gpa, id, path);
-    try b.pushAtPath(gpa, io, id, subject, kind, from, target, replaced_hold);
-    // Only a successfully recorded destination ends the source's hold.
-    // This applies to native renames and restored deferred changes alike.
-    if (source) |path| b.release(gpa, id, path);
+    const source = from orelse return b.pushAtPath(gpa, io, id, subject, kind, null, target, 0);
+    if (path_cmp.eql(subject, source)) return b.pushAtPath(gpa, io, id, subject, kind, source, target, 0);
+    try b.pushPair(gpa, io, id, subject, source, target);
+}
+
+/// Records that `source` is `subject` now, another name, and moves what is
+/// held under the old one. This applies to native renames and restored
+/// deferred changes alike, and nothing of it is done where it fails.
+fn pushPair(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u8, source: []const u8, target: Target) Allocator.Error!void {
+    // Under `debounce` the rename itself is what is held of the path now.
+    const own = if (b.hold_all) null else b.held.get(.{ .id = id, .path = source });
+    var moves = try b.planMoves(gpa, id, subject, source, own, target);
+    defer moves.deinit(gpa);
+    try b.reserveRelease(gpa, id, source);
+    const replaced_hold = @intFromBool(b.held.contains(.{ .id = id, .path = source }));
+    try b.pushAtPath(gpa, io, id, subject, .renamed, source, target, replaced_hold);
+    b.release(gpa, id, source);
+    b.moveHolds(gpa, io, id, &moves);
+}
+
+/// What is held of a renamed path, with the names it is to be held under.
+const Moves = struct {
+    items: std.ArrayList(Move) = .empty,
+
+    const Move = struct {
+        /// The path it is held under, which `Batch.held` owns until the hold is
+        /// taken out. Null for the renamed path itself, whose hold has ended by
+        /// then.
+        old: ?[]const u8,
+        /// The hold: of the renamed path itself from the start, of a path below
+        /// it once it is taken out.
+        entry: ?Held,
+        /// Owned until the hold takes it, and so is `from`.
+        path: ?[]u8,
+        /// `Held.from` under the new name, where that was below the old one.
+        from: ?[]u8,
+    };
+
+    fn deinit(m: *Moves, gpa: Allocator) void {
+        for (m.items.items) |move| {
+            if (move.path) |path| gpa.free(path);
+            if (move.from) |from| gpa.free(from);
+        }
+        m.items.deinit(gpa);
+        m.* = undefined;
+    }
+};
+
+/// Finds what is held below `source`, which becomes `subject`, and takes in
+/// `own`, what of `source` itself is to be held under the new name. Makes the
+/// new names and the room for them, and changes nothing. A file has nothing
+/// below it, and costs one look-up.
+fn planMoves(b: *Batch, gpa: Allocator, id: WatchId, subject: []const u8, source: []const u8, own: ?Held, target: Target) Allocator.Error!Moves {
+    var moves: Moves = .{};
+    errdefer moves.deinit(gpa);
+    if (own) |entry| {
+        assert(entry.from == null, "entry.from == null");
+        try moves.items.ensureUnusedCapacity(gpa, 1);
+        moves.items.appendAssumeCapacity(.{ .old = null, .entry = entry, .path = try gpa.dupe(u8, subject), .from = null });
+    }
+    if (target != .file) for (b.held.keys(), b.held.values()) |key, entry| {
+        // What is held of the new name is the rename's to end.
+        if (key.id != id or path_cmp.eql(key.path, subject)) continue;
+        const path = try respelled(gpa, subject, source, key.path) orelse continue;
+        errdefer gpa.free(path);
+        const from = if (entry.from) |held| try respelled(gpa, subject, source, held) else null;
+        errdefer if (from) |made| gpa.free(made);
+        try moves.items.append(gpa, .{ .old = key.path, .entry = null, .path = path, .from = from });
+    };
+    if (moves.items.items.len == 0) return moves;
+    try b.held.ensureUnusedCapacity(gpa, moves.items.items.len + 2);
+    try b.dropped.ensureUnusedCapacity(gpa, 1);
+    return moves;
+}
+
+/// The name `old` has now that `source` is `subject`, or null where it is not
+/// below `source`.
+fn respelled(gpa: Allocator, subject: []const u8, source: []const u8, old: []const u8) Allocator.Error!?[]u8 {
+    const rest = path_cmp.relative(source, old) orelse return null;
+    if (rest.len == 0) return null;
+    // With the separator before it, as the kernel wrote it.
+    return try std.mem.concat(gpa, u8, &.{ subject, old[old.len - rest.len - 1 ..] });
+}
+
+/// Holds what `moves` names under its new names, for which `planMoves` made
+/// the room. Every one is out before the first is put down, as one may come to
+/// the name another had. A path still held at a new name was there before the
+/// rename, and gives way as to any later change. Under `settle` each stays due when it was; under
+/// `debounce` not before the rename, which is held from now.
+fn moveHolds(b: *Batch, gpa: Allocator, io: Io, id: WatchId, moves: *Moves) void {
+    if (moves.items.items.len == 0) return;
+    const now: Awake = .fromTimestamp(Io.Timestamp.now(io, .awake), .exact);
+    for (moves.items.items) |*move| {
+        const old = move.old orelse continue;
+        const entry = b.held.getPtr(.{ .id = id, .path = old }).?;
+        if (move.from) |from| {
+            gpa.free(entry.from.?);
+            entry.from = from;
+            move.from = null;
+        }
+    }
+    var out: usize = 0;
+    for (moves.items.items) |*move| {
+        const old = move.old orelse continue;
+        const was = b.held.fetchSwapRemove(.{ .id = id, .path = old }).?;
+        gpa.free(was.key.path);
+        move.entry = was.value;
+        out += 1;
+    }
+    for (moves.items.items) |*move| {
+        var entry = move.entry.?;
+        if (move.old != null) out -= 1;
+        if (b.hold_all) {
+            entry.last = now;
+            entry.pinned = false;
+        }
+        // One hold became two where the going of the old name is held too.
+        if (b.hold_all and move.old == null and b.limit != 0 and b.events.items.len + b.held.count() + out >= b.limit) {
+            b.dropped.putAssumeCapacity(id, {});
+            continue;
+        }
+        const path = move.path.?;
+        move.path = null;
+        b.release(gpa, id, path);
+        b.held.putAssumeCapacity(.{ .id = id, .path = path }, entry);
+        b.dueBy(entry.due(b.hold));
+    }
 }
 
 /// Whether a change is told: its kind was chosen, or it is one of those told
@@ -1520,6 +1650,32 @@ fn expectEvents(expected: []const u8, b: *const Batch) !void {
     try testing.expectEqualStrings(expected, out.items);
 }
 
+/// `expectEvents`, the lines sorted by their bytes.
+fn expectSorted(expected: []const u8, b: *const Batch) !void {
+    const gpa = testing.allocator;
+    var lines: std.ArrayList([]u8) = .empty;
+    defer {
+        for (lines.items) |line| gpa.free(line);
+        lines.deinit(gpa);
+    }
+    for (b.events.items) |event| {
+        const line = if (event.from) |from|
+            try gpa.print("{t} {s} < {s}\n", .{ event.kind, event.path, from })
+        else
+            try gpa.print("{t} {s}\n", .{ event.kind, event.path });
+        errdefer gpa.free(line);
+        try lines.append(gpa, line);
+    }
+    std.mem.sort([]u8, lines.items, {}, struct {
+        fn lessThan(_: void, a: []u8, c: []u8) bool {
+            return std.mem.lessThan(u8, a, c);
+        }
+    }.lessThan);
+    const sorted = try std.mem.concat(gpa, u8, lines.items);
+    defer gpa.free(sorted);
+    try testing.expectEqualStrings(expected, sorted);
+}
+
 /// One change: `source` renamed to `subject`, or `subject` changed otherwise.
 const Step = struct { kind: Kind, subject: []const u8, source: ?[]const u8 = null };
 
@@ -2374,7 +2530,7 @@ test "a failed batch replacement leaves the settling event held" {
     try expect.equal(Kind.created, b.events.items[0].kind);
 }
 
-test "a paired rename ends the source path's settling hold" {
+test "what settles of a renamed path settles under the new name, and is told after the rename" {
     const gpa = testing.allocator;
     var clock: shakedown.Clock = .init(testing.io, .{});
     const io = clock.io();
@@ -2382,11 +2538,130 @@ test "a paired rename ends the source path's settling hold" {
     defer b.deinit(gpa);
     const id: WatchId = .fromRaw(0);
     try b.push(gpa, io, id, "/watch/old", .modified, .file);
+    // What was held of the name it takes was of another file.
+    try b.push(gpa, io, id, "/watch/new", .modified, .file);
+    clock.advance(.fromMilliseconds(30));
     try b.pushRename(gpa, io, id, "/watch/new", "/watch/old", .file);
-    try expect.equal(@as(usize, 0), b.held.count());
-    try expect.equal(@as(usize, 1), b.events.items.len);
-    try expect.equal(Kind.renamed, b.events.items[0].kind);
-    try testing.expectEqualStrings("/watch/old", b.events.items[0].from.?);
+    try expectEvents("renamed /watch/new < /watch/old\n", &b);
+    try expect.equal(@as(usize, 1), b.held.count());
+    // Quiet since the write, which the rename is not.
+    try expect.equal(@as(?u32, 21), b.nextDueMs(io));
+    b.reset(gpa);
+    clock.advance(.fromMilliseconds(20));
+    try b.promote(gpa, io);
+    try expectEvents("modified /watch/new\n", &b);
+}
+
+/// What a directory's rename is tried with: two paths held below it, one of
+/// which was held at its new name as well, and one beside it.
+const directory_holds = [_][]const u8{ "/w/d/x", "/w/d/s/y", "/w/dd", "/w/n/x" };
+
+test "what is held below a renamed directory is told under its new name, whatever memory does" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const hold = Io.Duration.fromMilliseconds(50);
+    const all: lookout.Kinds = .{};
+    const split: lookout.Kinds = .{ .renamed = false };
+    const Case = struct { options: Options, expected: []const []const u8 };
+    const written = "modified /w/dd\nmodified /w/n/s/y\nmodified /w/n/x\n";
+    for ([_]Case{
+        .{ .options = .{ .settle = hold, .kinds = all }, .expected = &.{ "renamed /w/n < /w/d\n", written } },
+        .{ .options = .{ .settle = hold, .kinds = split }, .expected = &.{ "created /w/n\nremoved /w/d\n", written } },
+        .{ .options = .{ .debounce = hold, .kinds = all }, .expected = &.{ "", "modified /w/dd\nmodified /w/n/s/y\nmodified /w/n/x\nrenamed /w/n < /w/d\n" } },
+        .{ .options = .{ .debounce = hold, .kinds = split }, .expected = &.{ "", "created /w/n\nmodified /w/dd\nmodified /w/n/s/y\nmodified /w/n/x\nremoved /w/d\n" } },
+    }) |case| {
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var clock: shakedown.Clock = .init(testing.io, .{});
+            const io = clock.io();
+            var b = Batch.init(case.options);
+            defer b.deinit(gpa);
+            try b.placeRoot(gpa, id, "/w");
+            for (directory_holds) |path| try b.push(gpa, io, id, path, .modified, .file);
+            var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+            b.pushRename(failing.allocator(), io, id, "/w/n", "/w/d", .directory) catch |err| {
+                try expect.equal(error.OutOfMemory, err);
+                // Each is held under one name still, and none under two.
+                try testing.expect(b.held.count() >= directory_holds.len);
+                try testing.expect(b.held.contains(.{ .id = id, .path = "/w/d/x" }));
+                try b.pushRename(gpa, io, id, "/w/n", "/w/d", .directory);
+            };
+            try expectSorted(case.expected[0], &b);
+            b.reset(gpa);
+            clock.advance(.fromMilliseconds(100));
+            try b.promote(gpa, io);
+            try expectSorted(case.expected[1], &b);
+            try expect.equal(@as(usize, 0), b.held.count());
+            if (!failing.has_induced_failure) break;
+        }
+        try testing.expect(fail_index > 0);
+    }
+}
+
+test "what is held below a directory that comes to its parent's name is told of each path, equal names nested or not" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const hold = Io.Duration.fromMilliseconds(50);
+    for ([_]bool{ false, true }) |removed| for ([_]bool{ false, true }) |debounced| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        const kinds: lookout.Kinds = .{ .removed = removed };
+        var b = Batch.init(if (debounced) .{ .debounce = hold, .kinds = kinds } else .{ .settle = hold, .kinds = kinds });
+        defer b.deinit(gpa);
+        try b.placeRoot(gpa, id, "/w");
+        // The first comes to the name the second is held under.
+        try b.push(gpa, io, id, "/w/a/b/b/x", .modified, .file);
+        try b.push(gpa, io, id, "/w/a/b/x", .modified, .file);
+        try b.pushRename(gpa, io, id, "/w/a", "/w/a/b", .directory);
+        try expect.equal(@as(usize, if (debounced) 3 else 2), b.held.count());
+        clock.advance(.fromMilliseconds(100));
+        try b.promote(gpa, io);
+        try expectSorted("modified /w/a/b/x\nmodified /w/a/x\nrenamed /w/a < /w/a/b\n", &b);
+        try expect.equal(@as(usize, 0), b.held.count());
+    };
+}
+
+test "what is held of a renamed path is told under the new name where the rename and its halves are not asked for" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const hold = Io.Duration.fromMilliseconds(50);
+    for ([_]bool{ false, true }) |removed| for ([_]bool{ false, true }) |created| for ([_]bool{ false, true }) |debounced| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        const kinds: lookout.Kinds = .{ .created = created, .removed = removed, .renamed = false };
+        var b = Batch.init(if (debounced) .{ .debounce = hold, .kinds = kinds } else .{ .settle = hold, .kinds = kinds });
+        defer b.deinit(gpa);
+        try b.placeRoot(gpa, id, "/w");
+        try b.push(gpa, io, id, "/w/a", .modified, .file);
+        try b.pushRename(gpa, io, id, "/w/b", "/w/a", .file);
+        clock.advance(.fromMilliseconds(100));
+        try b.promote(gpa, io);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try out.appendSlice(gpa, if (created) "created /w/b\n" else "modified /w/b\n");
+        if (removed) try out.appendSlice(gpa, "removed /w/a\n");
+        try expectSorted(out.items, &b);
+    };
+}
+
+test "a rename held below a renamed directory keeps where it came from, under the name that has now" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    var clock: shakedown.Clock = .init(testing.io, .{});
+    const io = clock.io();
+    var b = Batch.init(.{ .debounce = .fromMilliseconds(50) });
+    defer b.deinit(gpa);
+    try b.pushRename(gpa, io, id, "/w/d/new", "/w/d/old", .file);
+    try b.pushRename(gpa, io, id, "/w/d/in", "/w/out", .file);
+    clock.advance(.fromMilliseconds(40));
+    try b.pushRename(gpa, io, id, "/w/n", "/w/d", .directory);
+    // None is due before the rename of the directory it is told in.
+    clock.advance(.fromMilliseconds(40));
+    try b.promote(gpa, io);
+    try expectEvents("", &b);
+    clock.advance(.fromMilliseconds(10));
+    try b.promote(gpa, io);
+    try expectSorted("renamed /w/n < /w/d\nrenamed /w/n/in < /w/out\nrenamed /w/n/new < /w/n/old\n", &b);
 }
 
 test "a debounced rename replaces its source within the same event ceiling" {
@@ -2419,7 +2694,8 @@ test "a failed rename leaves its source hold available for retry" {
     try testing.expectEqualStrings("/watch/old", b.held.keys()[0].path);
     try expect.equal(@as(usize, 0), b.events.items.len);
     try b.pushRename(gpa, io, id, "/watch/new", "/watch/old", .file);
-    try expect.equal(@as(usize, 0), b.held.count());
+    try expect.equal(@as(usize, 1), b.held.count());
+    try testing.expectEqualStrings("/watch/new", b.held.keys()[0].path);
 }
 
 test "a change below a followed link is its watch's, spelled under the link" {

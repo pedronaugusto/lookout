@@ -59,7 +59,9 @@ pub const Options = struct {
     /// facts about a name rather than about contents, and are reported at
     /// once whatever this is set to. A change of attributes is as well, but
     /// where a `modified` of the path is waiting: that one goes on waiting, no
-    /// longer for it, and tells both, as the stronger of the two kinds.
+    /// longer for it, and tells both, as the stronger of the two kinds. A
+    /// rename is told at once too, and what waits of the path, or of one below
+    /// a renamed directory, goes on waiting under the new name.
     settle: Io.Duration = .zero,
     /// How long an ordinary change must be quiet before it is reported. Zero,
     /// the default, is off.
@@ -76,6 +78,8 @@ pub const Options = struct {
     /// because `removed` outranks `created`. `attributes` alone never takes
     /// the place of another kind, nor has one wait longer: a file written and
     /// then given another mode is `modified`, a window after the write.
+    /// What is held of a path below a directory that is renamed is held under
+    /// its new name, and told after the rename.
     /// `overflow` and `unwatched` are immediate and retain their precedence
     /// over ordinary changes; see `Kind`.
     ///
