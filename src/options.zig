@@ -57,7 +57,9 @@ pub const Options = struct {
     ///
     /// It delays only `modified`. A creation, a removal and a rename are
     /// facts about a name rather than about contents, and are reported at
-    /// once whatever this is set to.
+    /// once whatever this is set to. A change of attributes is as well, but
+    /// where a `modified` of the path is waiting: that one goes on waiting, no
+    /// longer for it, and tells both, as the stronger of the two kinds.
     settle: Io.Duration = .zero,
     /// How long an ordinary change must be quiet before it is reported. Zero,
     /// the default, is off.
@@ -71,7 +73,9 @@ pub const Options = struct {
     /// **last** rather than the most significant one. A file created and
     /// then deleted inside one window is one `removed`; a file deleted
     /// and then recreated is one `created`, which coalescing cannot say
-    /// because `removed` outranks `created`.
+    /// because `removed` outranks `created`. `attributes` alone never takes
+    /// the place of another kind, nor has one wait longer: a file written and
+    /// then given another mode is `modified`, a window after the write.
     /// `overflow` and `unwatched` are immediate and retain their precedence
     /// over ordinary changes; see `Kind`.
     ///

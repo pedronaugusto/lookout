@@ -125,8 +125,9 @@ links and reports a link past that as `unwatched`. Such a watch produces no chec
 Their spans are `std.Io.Duration`s, kept to the millisecond and rounded up.
 `latency` combines events collected together. `settle` waits for modified file
 contents to stop changing. `debounce` holds ordinary changes until the path is quiet
-and reports the last kind; it takes precedence over the other windows. Overflow and
-unwatched notices bypass these waits.
+and reports the last kind; it takes precedence over the other windows. A change of
+attributes neither ends a wait nor starts it again, and never takes the place of another kind: a file written and
+then given another mode is `modified`. Overflow and unwatched notices bypass these waits.
 
 `Options.kinds` chooses which changes are told, `.{ .attributes = false }` for one that
 does not care for permissions and times. By default it is all but `closed`, which only

@@ -9,7 +9,8 @@
 //! Two options hold a path back rather than recording it at once.
 //! `@import("options.zig").Options.settle` holds `modified` until the file has
 //! stopped changing; `@import("options.zig").Options.debounce` holds ordinary changes
-//! until the path has been quiet, and then reports the kind seen last.
+//! until the path has been quiet, and then reports the kind seen last, but
+//! for `attributes`, which no other kind gives way to.
 //! Loss notices are recorded at once and outrank ordinary changes in
 //! every mode: `overflow` < `unwatched`. See `promote`.
 
@@ -269,7 +270,8 @@ const notes_limit = 4096;
 
 const Held = struct {
     id: WatchId,
-    /// What happened. Under `debounce` this is the kind seen last.
+    /// What happened. Under `debounce` this is the kind seen last, and
+    /// `attributes` only where nothing else was.
     kind: Kind,
     /// Where a paired rename came from, owned here.
     from: ?[]u8,
@@ -602,6 +604,12 @@ fn pushAtPath(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
         !holds(b.events.items[i].kind)
     else
         false;
+    if (kind == .attributes) if (b.held.getPtr(.{ .id = id, .path = subject })) |entry| if (entry.kind != .attributes) {
+        // The least of the kinds: what is held says all of it and more, and is
+        // due when it was, so that what is held after it is told after it.
+        if (entry.target == .unknown) entry.target = target;
+        return;
+    };
     if (holds(kind) and !recorded_now and b.hold.compare(.fromRaw(0)) == .gt and (b.hold_all or kind == .modified)) {
         // Room for what a replaced rename came from, before anything moves.
         if (b.hold_all) try b.reserveRelease(gpa, id, subject);
@@ -613,7 +621,8 @@ fn pushAtPath(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u
             if (kind == .modified) entry.size = sizeOf(io, subject);
             entry.target = target;
             // Under `debounce` the window reports what happened last,
-            // which is the end state; under `settle` only `modified`
+            // which is the end state, `attributes` having been seen to above;
+            // under `settle` only `modified`
             // is ever held, so there is nothing to replace.
             if (b.hold_all) {
                 const owned_from = if (from) |source| try gpa.dupe(u8, source) else null;
@@ -1310,7 +1319,12 @@ fn record(
         // Debouncing already decided what the window says: the kind seen
         // last, and the rename it came with or none at all.
         // What exists was looked at after whatever was recorded before it.
-        const replaces = if (kind == .existing) !isLoss(existing.kind) else b.hold_all and holds(kind) and holds(existing.kind);
+        // A change of attributes says less than any other and replaces none.
+        const replaces = switch (kind) {
+            .existing => !isLoss(existing.kind),
+            .attributes => false,
+            else => b.hold_all and holds(kind) and holds(existing.kind),
+        };
         const pairs = kind == .renamed and existing.kind == .renamed and existing.from == null;
         const wins = replaces or pairs or rank(kind) > rank(existing.kind);
         const incoming: ?[]const u8 = if (from) |source| try gpa.dupe(u8, source) else null;
@@ -1908,6 +1922,58 @@ test "debouncing holds ordinary kinds and reports the one seen last" {
     // whole difference from coalescing.
     try expect.equal(@as(usize, 1), b.events.items.len);
     try expect.equal(Kind.modified, b.events.items[0].kind);
+}
+
+test "a change of attributes neither ends a hold nor replaces what is held" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    const hold = Io.Duration.fromMilliseconds(50);
+    for ([_]Options{ .{ .settle = hold }, .{ .debounce = hold } }) |options| {
+        var clock: shakedown.Clock = .init(testing.io, .{});
+        const io = clock.io();
+        var b = Batch.init(options);
+        defer b.deinit(gpa);
+        // A write, and a change of mode while it is held.
+        try b.push(gpa, io, id, "/w/a", .modified, .unknown);
+        clock.advance(.fromMilliseconds(30));
+        try b.push(gpa, io, id, "/w/a", .attributes, .file);
+        try b.promote(gpa, io);
+        try expectEvents("", &b);
+        try expect.equal(@as(usize, 1), b.held.count());
+        // The quiet is measured from the write.
+        clock.advance(.fromMilliseconds(30));
+        try b.promote(gpa, io);
+        try expectEvents("modified /w/a\n", &b);
+        try expect.equal(Target.file, b.events.items[0].target);
+        // Nor does it take the place of one the window already tells.
+        try b.push(gpa, io, id, "/w/a", .attributes, .file);
+        clock.advance(.fromMilliseconds(100));
+        try b.promote(gpa, io);
+        try expectEvents("modified /w/a\n", &b);
+    }
+}
+
+test "debounced attributes leave every other kind in place, and give way to each" {
+    const gpa = testing.allocator;
+    const id: WatchId = .fromRaw(0);
+    for (std.enums.values(Kind)) |kind| {
+        if (!holds(kind) or kind == .attributes) continue;
+        for ([_]bool{ false, true }) |first| {
+            var clock: shakedown.Clock = .init(testing.io, .{});
+            const io = clock.io();
+            var b = Batch.init(.{ .debounce = .fromMilliseconds(50) });
+            defer b.deinit(gpa);
+            const from: ?[]const u8 = if (kind == .renamed) "/w/from" else null;
+            if (first) try b.push(gpa, io, id, "/w/a", .attributes, .file);
+            try b.pushDetail(gpa, io, id, "/w/a", kind, from, .file);
+            if (!first) try b.push(gpa, io, id, "/w/a", .attributes, .file);
+            clock.advance(.fromMilliseconds(100));
+            try b.promote(gpa, io);
+            try expect.equal(@as(usize, 1), b.events.items.len);
+            try expect.equal(kind, b.events.items[0].kind);
+            try testing.expect((b.events.items[0].from != null) == (kind == .renamed));
+        }
+    }
 }
 
 test "a debounced rename keeps where it came from" {

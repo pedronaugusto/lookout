@@ -225,7 +225,8 @@ pub const WatchId = aegis.id.Id(struct {}, u32);
 /// written and then deleted reports `removed`. When the window
 /// reports a renamed path as anything but that rename, the name it came
 /// from is reported `removed`, unless something is there again.
-/// With `Watcher.Options.debounce`, ordinary changes report the kind seen last.
+/// With `Watcher.Options.debounce`, ordinary changes report the kind seen last,
+/// and `attributes` only where no other was seen.
 /// `overflow` and `unwatched` bypass holding in every mode and keep the
 /// precedence above: neither can be replaced by an ordinary change, and
 /// `unwatched` wins when both loss notices name the same watch and path.
@@ -269,7 +270,9 @@ pub const Kind = enum {
     /// `reportsRootMove`.
     renamed,
     /// Metadata other than the contents changed — permissions, ownership,
-    /// link count, or the status-change time.
+    /// link count, or the status-change time. The weakest kind in every mode:
+    /// a path that was written or renamed as well is told as that, also while
+    /// `Watcher.Options.settle` or `debounce` holds it back.
     attributes,
     /// A file that was open for writing has been closed: the writing is
     /// over, said by the operating system rather than inferred from a

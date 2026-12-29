@@ -231,7 +231,8 @@ pub const WatchId = @import("types.zig").WatchId;
 /// `unwatched`. A path
 /// created and then written inside one window reports `created`; a path
 /// written and then deleted reports `removed`.
-/// With `Watcher.Options.debounce`, ordinary changes report the kind seen last.
+/// With `Watcher.Options.debounce`, ordinary changes report the kind seen last,
+/// and `attributes` only where no other was seen.
 /// `overflow` and `unwatched` bypass holding in every mode and keep the
 /// precedence above: neither can be replaced by an ordinary change, and
 /// `unwatched` wins when both loss notices name the same watch and path.

@@ -271,7 +271,10 @@ the next wait one early return that the loop absorbs.
   quiet and reports the kind seen last, which is what a caller rebuilding from
   the end state wants (a file created and removed in one window is one
   `removed`, removed and recreated one `created`, which coalescing by
-  significance cannot say). `debounce` supersedes the other two.
+  significance cannot say). `debounce` supersedes the other two. `attributes`
+  is the least of the kinds in all three: it ends no hold, lengthens none and replaces nothing
+  held, since a write followed by a change of mode is still a file to be read
+  again, and an editor's save ends with one.
 - **A held path has a deadline of its own**, and the wait is the shorter of the
   caller's timeout and the next one due, so a `poll` with no timeout cannot
   sleep through a deadline the watcher set itself. A backend waits until the
