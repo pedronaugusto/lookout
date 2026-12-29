@@ -52,9 +52,10 @@ fn WatchOf(comptime Baseline: type) type {
         /// `Filter.max_depth`, refused where it is another as the patterns are.
         max_depth: ?usize = null,
         /// The patterns are the bytes a filter was given: text when they are UTF-8.
-        /// So are the baseline's names, which a walk reads from the disk: not
-        /// every file system keeps to UTF-8.
-        pub const strand = .{ .fields = .{ .ignore = .{ .as = .text_or_bytes }, .only = .{ .as = .text_or_bytes }, .baseline = .{ .as = .text_or_bytes } } };
+        /// So are the root, which is the name the system gave it, and the
+        /// baseline's names, which a walk reads from the disk: not every file
+        /// system keeps to UTF-8.
+        pub const strand = .{ .fields = .{ .root = .{ .as = .text_or_bytes }, .ignore = .{ .as = .text_or_bytes }, .only = .{ .as = .text_or_bytes }, .baseline = .{ .as = .text_or_bytes } } };
     };
 }
 
@@ -197,8 +198,8 @@ pub fn write(gpa: Allocator, state: State) Allocator.Error![]u8 {
     const wire: Wire.State = .{ .version = state.version, .backend = state.backend, .watches = watches };
     strand.json.write(&text.writer, wire, .{ .limits = .sized(std.math.maxInt(usize)) }) catch |err| return switch (err) {
         error.WriteFailed, error.OutOfMemory => error.OutOfMemory,
-        // unreachable: a watcher's state is JSON within limits as large as memory: its roots are
-        // UTF-8, which a stream's path has to be, and its other names and its patterns text or bytes
+        // unreachable: a watcher's state is JSON within limits as large as memory: its names and
+        // its patterns are text or bytes
         else => unreachable,
     };
     return text.toOwnedSlice();

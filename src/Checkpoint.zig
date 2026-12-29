@@ -58,7 +58,7 @@ test "checkpoint tokens own their paths and refuse unknown formats" {
 test "a checkpoint token keeps names that are not UTF-8" {
     const testing = std.testing;
     const gpa = testing.allocator;
-    const root = if (builtin.target.os.tag == .windows) "C:\\watch" else "/watch";
+    const root = if (builtin.target.os.tag == .windows) "C:\\watch\xfe" else "/watch\xfe";
     // A byte no UTF-8 has, and half a surrogate pair as UTF-8 would spell it.
     const names = [_][]const u8{ root ++ "/raw\xff", root ++ "/lone\xed\xa0\x80", root ++ "/text" };
     var original: Checkpoint = .{ .state = try format.copy(gpa, .{ .version = 3, .backend = .fsevents, .watches = &.{.{
@@ -77,6 +77,7 @@ test "a checkpoint token keeps names that are not UTF-8" {
     var parsed = try parse(gpa, text);
     defer parsed.deinit();
     const watch = parsed.state.value.watches[0];
+    try testing.expectEqualStrings(root, watch.root);
     var known = watch.baseline.iterator();
     defer known.deinit();
     for (names) |name| try testing.expectEqualStrings(name, known.next().?);

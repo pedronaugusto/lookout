@@ -45,7 +45,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On FSEvents, a watch whose volume is ejected, or whose path another volume is mounted over, says `removed`, once, and is over. It said nothing. No descriptor of a watcher keeps a volume from being ejected.
 - On Windows, a `poll` that reads both that a watch can no longer be read and that one of its ignore files changed reports the first and leaves the second. It was illegal behavior.
 - On `kqueue` and on a polled watch, a directory replaced by another at its name is `removed` where the watch does not recurse, and at the last level of `Filter.max_depth`. It was told only where the watch goes into the directory.
-- `lookout.Checkpoint.token` keeps a name that is not UTF-8, as its bytes. It was illegal behavior, for a watch on a file system that lists one. Earlier versions refuse such a token.
+- `lookout.Checkpoint.token` keeps a name that is not UTF-8, the watched path's own included, as its bytes. It was illegal behavior, for a watch on a file system that lists one. Earlier versions refuse such a token.
 - On FSEvents, a watch resumed from a checkpoint no longer says `created` for good of a path that was made and removed while nobody watched: `removed` follows. The removal was not told, nor that of a path made meanwhile and removed before the system's log was read back.
 - On FSEvents, a watched directory that is moved away or deleted, and made again at its path, is watched for what is in the new one. What the old one held was still taken as there.
 - A watch with `.pending` on a path with a name longer than the file system's names may be waits as for any path that is not there, whatever the build mode.
