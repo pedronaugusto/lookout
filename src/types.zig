@@ -265,6 +265,11 @@ pub const Kind = enum {
     /// `Event.from` is where it was, on the backends `pairsRenames` is
     /// true for.
     ///
+    /// It stands for a write to the path in the same window too, before the
+    /// rename or after it, so a program that keeps what a file holds reads it
+    /// again. What changed below a directory that was renamed is told by
+    /// events of its own.
+    ///
     /// Against a watch's own root it means something else and carries no
     /// `from`: the watched path itself was moved, so the watch no longer
     /// stands for the name it was added under and stops, on every backend

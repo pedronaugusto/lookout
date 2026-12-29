@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows 10 1709 and later, `removed` of an entry in a watched directory says whether it was a file or a directory, where the file system says so. It was `Target.unknown`. What a changed entry is comes with its record and no longer costs a `stat`. The records are longer, and the default of `Options.buffer_bytes` there is 128 KiB, twice what it was.
 - The events of a `lookout.Watcher.poll` are in the order in which what each tells happened, on every backend but FSEvents, whose own order is not promised. `mv log log.1` and a new `log` in one window are the rename and then `created`, also where `log` had changed before.
 - With `settle` or `debounce`, a file that is written and then has its mode or times changed is `modified`. `attributes` neither ends the wait of a held change, nor has it wait longer, nor takes its place, whatever kind that is.
+- The documents of `lookout.Kind.renamed` and the example of a program that keeps an index say that a renamed path may have been written as well, and read it after the move.
 - Pins aegis 0.7.0, airlock 0.11.0, sweep 0.6.0, reactor 0.13.0 and strand 0.19.0.
 
 ### Fixed
