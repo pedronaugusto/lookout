@@ -492,6 +492,92 @@ test "a directory that takes another's name is told, and what is in it is known"
     };
 }
 
+test "a watched file whose directory, or one above it, is moved is removed, and created when it is back" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_][2][]const u8{ .{ "up/dir", "up/moved" }, .{ "up", "moved" } }) |names| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "up/dir");
+        try tmp.dir.writeFile(io, .{ .sub_path = "up/dir/file", .data = "x" });
+        const file = try tmp.dir.realPathFileAlloc(io, "up/dir/file", gpa);
+        defer gpa.free(file);
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        _ = try wait.add(&watcher, io, file, .{});
+        try wait.drain(&watcher, io);
+
+        for ([_]lookout.Kind{ .removed, .created }) |kind| {
+            const from: usize, const to: usize = if (kind == .removed) .{ 0, 1 } else .{ 1, 0 };
+            try tmp.dir.rename(names[from], tmp.dir, names[to], io);
+            var told: usize = 0;
+            var pace: wait.Pace = try .start(&watcher);
+            defer pace.end();
+            while (try pace.until(told != 0)) for (try pace.poll(io, ms(200))) |event| {
+                try testing.expectEqualStrings(file, event.path);
+                try expect.equal(kind, event.kind);
+                told += 1;
+            };
+            try wait.seen(&watcher, told != 0);
+            // Once: what the system says of the move after that adds nothing.
+            for (0..3) |_| told += (try pace.poll(io, ms(100))).len;
+            try expect.equal(@as(usize, 1), told);
+        }
+    }
+}
+
+test "a watched file is looked at when its directory is moved, and only another one there is told" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.createDirPath(io, "other");
+    for ([_][]const u8{ "dir/file", "other/file" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    const dir = try tmp.dir.realPathFileAlloc(io, "dir", gpa);
+    defer gpa.free(dir);
+    const file = try tmp.dir.realPathFileAlloc(io, "dir/file", gpa);
+    defer gpa.free(file);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, file, .{});
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    const moved: access.Synthetic = .{ .path = dir, .flags = flag.root_changed, .event = 0 };
+
+    // Moved and back before anyone looked.
+    try tmp.dir.rename("dir", tmp.dir, "away", io);
+    try tmp.dir.rename("away", tmp.dir, "dir", io);
+    try synthesize(gpa, stream, &.{moved});
+    try access.drain(f, io, &watcher.batch);
+    try expect.equal(@as(usize, 0), watcher.batch.events.items.len);
+
+    // The system will not say.
+    const fio = try shakedown.FaultIo.init(gpa, io, .{ .plan = &.{.{
+        .at = .{ .nth = .{ .call = .dirStatFile, .n = 1, .path = .{ .exact = file } } },
+        .fault = .{ .fail = error.SystemResources },
+    }} });
+    defer fio.deinit();
+    try synthesize(gpa, stream, &.{moved});
+    try access.drain(f, fio.io(), &watcher.batch);
+    try expectTold(&watcher, id, .overflow, file);
+    try forgetEvents(&watcher, io);
+
+    // Another directory in its place, with a file of the same name.
+    try tmp.dir.rename("dir", tmp.dir, "away", io);
+    try tmp.dir.rename("other", tmp.dir, "dir", io);
+    try synthesize(gpa, stream, &.{moved});
+    try access.drain(f, io, &watcher.batch);
+    try expectTold(&watcher, id, .removed, file);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+    try synthesize(gpa, stream, &.{moved});
+    try access.drain(f, io, &watcher.batch);
+    try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+}
+
 /// The two ways a loss is said: by the system, of a directory, and by the
 /// delivery buffer, of all there is.
 const Lost = enum { by_system, by_buffer };

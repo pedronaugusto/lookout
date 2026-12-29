@@ -1656,6 +1656,10 @@ fn report(
         trace.log("fsevents history done root={s}", .{stream.root});
         return;
     }
+    // So is a move of the directory a watched file is in, or of one above it:
+    // the system says it of the path the stream is on, which is that directory.
+    if (stream.scope == .file and record.flags & flag.root_changed != 0 and path_cmp.within(record.path, stream.root))
+        return f.lookAtFile(io, batch, stream);
     if (!stream.wants(record.path)) {
         trace.log("fsevents drop out-of-scope root={s} path={s}", .{ stream.root, record.path });
         return;
@@ -1731,6 +1735,33 @@ fn report(
     }
 
     try f.reportLooked(io, batch, record, stream, since == .gone);
+}
+
+/// Says what became of a watched file whose directory was moved, or came to be
+/// where one was moved from. Of the file there is no record, so its path is
+/// looked at: nothing there, or another file, is `removed`, as for any watched
+/// path that moves (`lookout.reportsRootMove`).
+fn lookAtFile(f: *FsEvents, io: Io, batch: *Batch, stream: *const Stream) contract.PollError!void {
+    const was = f.known.getPtr(.{ .id = stream.id, .path = stream.root });
+    switch (try look(io, stream.root)) {
+        .unknown => try f.incomplete(io, batch, stream),
+        .absent => if (was != null) {
+            trace.log("fsevents push removed root={s}", .{stream.root});
+            try batch.push(f.gpa, io, stream.id, stream.root, .removed, .file);
+            f.forget(stream.id, stream.root);
+        },
+        .object => |now| if (was) |known| {
+            if (known.inode == now) return;
+            const other = known.inode != null;
+            if (other) try batch.push(f.gpa, io, stream.id, stream.root, .removed, .file);
+            known.* = .{ .inode = now };
+        } else {
+            trace.log("fsevents push created root={s}", .{stream.root});
+            try batch.push(f.gpa, io, stream.id, stream.root, .created, .file);
+            try f.remember(stream.id, stream.root);
+            try f.identify(io, stream.id, stream.root);
+        },
+    }
 }
 
 /// `reportLooked`, of a path nobody has looked at yet.
@@ -3473,8 +3504,11 @@ pub const test_access = if (builtin.is_test) struct {
     pub const resolveHeld = resolveHeldFixture;
     pub const settled = settledFixture;
     pub const synthesize = synthesizeFixture;
+    pub const Synthetic = SyntheticFixture;
 } else struct {};
 const synthesizeFixture = synthesize;
+
+const SyntheticFixture = Synthetic;
 
 const AskingFixture = Asking;
 
