@@ -299,8 +299,9 @@ pub const Kind = enum {
     closed,
     /// Changes were lost and the caller should rescan the watch itself.
     /// Emitted when the kernel event queue overflowed, or when a watched
-    /// directory holds more entries than `Watcher.Options.max_dir_entries`. The
-    /// `path` is the watch root, not an entry inside it.
+    /// directory holds more entries than `Watcher.Options.max_dir_entries`,
+    /// which says how often. The `path` is the watch root, not an entry inside
+    /// it.
     ///
     /// It is also what a look the system refused for the moment comes to: no
     /// descriptor left, no memory, a read that failed. The watch stays, and

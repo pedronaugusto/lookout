@@ -184,9 +184,11 @@ pub const Options = struct {
     /// The backends reach that answer differently and it is deliberate
     /// that they all reach it. `kqueue` and `poll` name an entry by
     /// comparing directory listings, so past the limit they genuinely
-    /// cannot see a change. `inotify` is told every name by the kernel
-    /// and keeps reporting them, and counts entries only so that the
-    /// signal a caller handles is the same one on every platform.
+    /// cannot see a change, and say so at every listing. `inotify`, FSEvents
+    /// and Windows are told every name by the system and keep reporting them,
+    /// and count entries only so that the signal a caller handles is the same
+    /// one on every platform: once when a directory is past the limit, and
+    /// once when it is within it again.
     ///
     /// It is the budget of a directory a watch reports the entries of:
     /// a watched directory, and every directory below it for a recursive

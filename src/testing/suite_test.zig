@@ -1676,6 +1676,44 @@ test "a directory past the entry limit when it is watched says so, or says every
     }
 }
 
+test "a directory past the entry limit says so once where the system names every entry, and once as it comes back" {
+    for (backends) |backend| {
+        // These list the directory, and miss names past the limit each time.
+        if (backend == .kqueue or backend == .poll) continue;
+        var f = try Fixture.initOptions(.{ .backend = backend, .max_dir_entries = 2 });
+        defer f.deinit();
+        const id = try wait.add(&f.watcher, f.io, f.root, .{ .recursive = true });
+        try f.settle();
+        var ledger: Ledger = .{};
+        defer ledger.deinit();
+        for ([_][]const u8{ "a", "b", "c" }) |name| try f.write(name, "one");
+        try ledger.await(&f, &.{.{ .id = id, .sub_path = "", .kind = .overflow }});
+        try ledger.drain(&f);
+        const past = ledger.count(id, .overflow, f.root);
+
+        // Told as any change is.
+        const one = try f.path("a");
+        defer std.testing.allocator.free(one);
+        for ([_][]const u8{ "one and two", "one and two and three" }, 1..) |text, writes| {
+            try f.overwrite("a", text);
+            var pace: wait.Pace = try .start(&f.watcher);
+            defer pace.end();
+            while (try pace.until(ledger.count(id, .modified, one) >= writes)) try ledger.note(try pace.poll(f.io, ms(200)));
+            try ledger.drain(&f);
+        }
+        try expect.equal(past, ledger.count(id, .overflow, f.root));
+
+        try f.tmp.dir.deleteFile(std.testing.io, "c");
+        var pace: wait.Pace = try .start(&f.watcher);
+        defer pace.end();
+        while (try pace.until(ledger.count(id, .overflow, f.root) > past)) try ledger.note(try pace.poll(f.io, ms(200)));
+        try wait.seen(&f.watcher, ledger.count(id, .overflow, f.root) > past);
+        try f.tmp.dir.deleteFile(std.testing.io, "b");
+        try ledger.drain(&f);
+        try expect.equal(past + 1, ledger.count(id, .overflow, f.root));
+    }
+}
+
 test "an overflow is returned before the debounce window closes" {
     var f = try Fixture.initOptions(.{
         .backend = .poll,

@@ -849,8 +849,7 @@ test "a loss the system reports reads the entry counts again, so the budget hold
         }
     }
     try wait.seen(&watcher, overflowed);
-    // `sub` is past the budget now, so each record left of `sub/d` says
-    // so again; they are read out before the next loss is made.
+    // What is left of `sub/d` is read out before the next loss is made.
     try wait.drain(&watcher, io);
 
     // A delivery that did not fit: every watch lost it, so every count

@@ -1066,6 +1066,7 @@ pub fn remove(f: *FsEvents, io: Io, id: WatchId) void {
         seeding.deinit(f.gpa);
     }
     f.budget.release(*const FsEvents, stillCounted, entry.value.root, f);
+    f.budget.leave(entry.value.root, id);
     f.forgetWatch(id);
     f.destroy(entry.value);
     // destroy waits for callbacks already running. Only then can the
@@ -3361,14 +3362,15 @@ test "removing an FSEvents stream releases its unreported delivery state" {
 }
 
 /// Keeps the entry budget of the directory a change happened in, and
-/// reports `lookout.Kind.overflow` when it is past.
+/// reports `lookout.Kind.overflow` when it is past, and when it is within it
+/// again.
 ///
 /// Every stream the change is in hands over its own record of it -- two
 /// watches over one folder, or a pending watch parked in a folder another
 /// watch holds -- and counting each record reached the budget at a
 /// fraction of the folder's size. One record counts, chosen by
-/// `Budget.counter`, and when that takes the directory past the budget
-/// every watch the change reached is told.
+/// `Budget.counter`, and with it every watch the change reached is told what
+/// it has not heard of the directory yet.
 fn recount(
     f: *FsEvents,
     io: Io,
@@ -3397,10 +3399,11 @@ fn recount(
     };
     const counting = Budget.counter(*Stream, Reached, Reached.reads, streams, .{ .streams = streams, .reached = reached }) orelse return;
     if (counting != stream) return;
-    if (!try f.budget.note(io, change.dir, std.Io.Dir.path.basename(subject), move)) return;
+    const standing = try f.budget.note(io, change.dir, std.Io.Dir.path.basename(subject), move);
     for (streams, reached) |other, reaches| {
-        if (!reaches) continue;
+        if (!reaches or !try f.budget.owes(change.dir, other.id, standing)) continue;
         try batch.push(f.gpa, io, other.id, other.root, .overflow, other.rootTarget());
+        f.budget.said(change.dir, other.id, standing);
     }
 }
 

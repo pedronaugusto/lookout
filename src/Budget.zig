@@ -19,6 +19,7 @@ const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
+const WatchId = @import("types.zig").WatchId;
 const path = @import("path.zig");
 const PathTree = @import("path/tree.zig").PathTree;
 
@@ -45,10 +46,34 @@ pub const Names = path.Set(void);
 const Remembered = struct {
     names: Names = .empty,
     complete: bool = true,
+    /// The watches that were told that the directory is past the budget, and
+    /// not yet that it is within it again. See `owes`.
+    told: std.ArrayList(WatchId) = .empty,
+
+    fn deinit(r: *Remembered, gpa: Allocator) void {
+        freeNames(gpa, &r.names);
+        r.told.deinit(gpa);
+    }
+
+    /// Takes a whole listing for what was counted.
+    fn renew(r: *Remembered, gpa: Allocator, names: Names) void {
+        freeNames(gpa, &r.names);
+        r.names = names;
+        r.complete = true;
+    }
+
+    fn unsay(r: *Remembered, id: WatchId) void {
+        const at = std.mem.findScalar(WatchId, r.told.items, id) orelse return;
+        _ = r.told.swapRemove(at);
+    }
 };
 
 /// What happened to a directory's entry count.
 pub const Move = enum { appeared, vanished, unchanged };
+
+/// Where a directory stands against the budget. `unknown` where it cannot be
+/// listed, so that what it holds is not known.
+pub const Standing = enum { within, past, unknown };
 
 pub fn init(gpa: Allocator, max: usize) Budget {
     return .{ .gpa = gpa, .limit = .init(max), .counts = .empty, .walking = .empty };
@@ -56,7 +81,7 @@ pub fn init(gpa: Allocator, max: usize) Budget {
 
 pub fn deinit(b: *Budget) void {
     var all = b.counts.all();
-    while (all.next()) |counted| freeNames(b.gpa, &counted.value.?.names);
+    while (all.next()) |counted| counted.value.?.deinit(b.gpa);
     b.counts.deinit(b.gpa);
     b.walking.deinit(b.gpa);
     b.* = undefined;
@@ -88,11 +113,7 @@ pub fn seed(b: *Budget, io: Io, dir: []const u8) Allocator.Error!void {
         },
     };
     errdefer freeNames(b.gpa, &names);
-    if (b.counts.getPtr(dir)) |remembered| {
-        freeNames(b.gpa, &remembered.names);
-        remembered.* = .{ .names = names };
-        return;
-    }
+    if (b.counts.getPtr(dir)) |remembered| return remembered.renew(b.gpa, names);
     _ = try b.counts.put(b.gpa, dir, .{ .names = names });
 }
 
@@ -145,10 +166,10 @@ pub fn abandon(b: *Budget) void {
     b.end();
 }
 
-/// Records what happened to the entry `name` of `dir` and answers whether
-/// the directory is now past the budget. A directory nothing has been
+/// Records what happened to the entry `name` of `dir` and answers how the
+/// directory stands against the budget now. A directory nothing has been
 /// said about yet is counted first, from disk, where the change already
-/// is.
+/// is. Which watches are to be told is `owes`'s to say.
 ///
 /// A name that appears is counted once however often it is reported,
 /// and one that goes is uncounted only if it was counted: the count is
@@ -156,17 +177,16 @@ pub fn abandon(b: *Budget) void {
 /// one heard of it before -- a watch parked on a folder for one name in
 /// it, which lets every other change there go by, leaves the count as
 /// true as any other.
-pub fn note(b: *Budget, io: Io, dir: []const u8, name: []const u8, move: Move) Allocator.Error!bool {
+pub fn note(b: *Budget, io: Io, dir: []const u8, name: []const u8, move: Move) Allocator.Error!Standing {
     if (b.counts.getPtr(dir)) |remembered| {
         if (!remembered.complete) {
             const fresh = namesIn(b.gpa, io, dir) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.Incomplete => return true,
+                error.Incomplete => return .unknown,
             };
-            freeNames(b.gpa, &remembered.names);
-            remembered.* = .{ .names = fresh };
+            remembered.renew(b.gpa, fresh);
             // The scan already includes this change.
-            return b.past(fresh.count());
+            return b.standing(fresh.count());
         }
         const names = &remembered.names;
         switch (move) {
@@ -174,24 +194,52 @@ pub fn note(b: *Budget, io: Io, dir: []const u8, name: []const u8, move: Move) A
             .vanished => if (names.fetchSwapRemove(name)) |kv| b.gpa.free(kv.key),
             .unchanged => {},
         }
-        return b.past(names.count());
+        return b.standing(names.count());
     }
 
     // Publish only a complete listing. Until the counts take it, this scope
     // owns every entry name.
     var names = namesIn(b.gpa, io, dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Incomplete => return true,
+        error.Incomplete => return .unknown,
     };
     errdefer freeNames(b.gpa, &names);
     _ = try b.counts.put(b.gpa, dir, .{ .names = names });
-    return b.past(names.count());
+    return b.standing(names.count());
 }
 
-/// Whether a directory holding `entries` is past the budget.
-fn past(b: *const Budget, entries: usize) bool {
-    b.limit.check(entries) catch return true;
-    return false;
+fn standing(b: *const Budget, entries: usize) Standing {
+    b.limit.check(entries) catch return .past;
+    return .within;
+}
+
+/// Whether the watch `id` is to be told how `dir` stands: once when it is
+/// past the budget, once when it is within it again, and at each change for as
+/// long as it cannot be listed. A watch taken on a directory that is past the
+/// budget already is told at the first change there. `said` records that it
+/// was, for which the room is made here.
+pub fn owes(b: *Budget, dir: []const u8, id: WatchId, stands: Standing) Allocator.Error!bool {
+    const remembered = b.counts.getPtr(dir) orelse return stands != .within;
+    const told = std.mem.findScalar(WatchId, remembered.told.items, id) != null;
+    switch (stands) {
+        .unknown => return true,
+        .within => return told,
+        .past => {
+            if (told) return false;
+            try remembered.told.ensureUnusedCapacity(b.gpa, 1);
+            return true;
+        },
+    }
+}
+
+/// Records that the watch `id` was told what `owes` said it was to be.
+pub fn said(b: *Budget, dir: []const u8, id: WatchId, stands: Standing) void {
+    const remembered = b.counts.getPtr(dir) orelse return;
+    switch (stands) {
+        .unknown => {},
+        .past => remembered.told.appendAssumeCapacity(id),
+        .within => remembered.unsay(id),
+    }
 }
 
 /// Drops `dir` and every directory under it, for a subtree that has gone.
@@ -199,6 +247,13 @@ fn past(b: *const Budget, entries: usize) bool {
 pub fn forget(b: *Budget, dir: []const u8) void {
     var below = b.counts.below(dir);
     while (below.next()) |gone| b.drop(gone);
+}
+
+/// Forgets what the watch `id`, which has been removed, was told of `dir` and
+/// every directory under it that is still counted.
+pub fn leave(b: *Budget, dir: []const u8, id: WatchId) void {
+    var below = b.counts.below(dir);
+    while (below.next()) |held| held.value.?.unsay(id);
 }
 
 /// Drops the counts of `dir` and every directory under it that no watch
@@ -224,7 +279,7 @@ pub fn release(
 
 fn drop(b: *Budget, gone: *PathTree(Remembered).Node) void {
     _ = b.walking.swapRemove(gone.path);
-    freeNames(b.gpa, &gone.value.?.names);
+    gone.value.?.deinit(b.gpa);
     b.counts.remove(b.gpa, gone);
 }
 
@@ -279,8 +334,7 @@ pub fn reread(
             remembered.complete = false;
             continue;
         };
-        freeNames(b.gpa, &remembered.names);
-        remembered.* = .{ .names = fresh };
+        remembered.renew(b.gpa, fresh);
     }
 }
 
@@ -410,7 +464,7 @@ test "a failed first budget count leaves no directory for the retry" {
             try expect.equal(error.OutOfMemory, err);
             try expect.equal(@as(usize, 0), budget.counts.count());
             failing.fail_index = std.math.maxInt(usize);
-            try testing.expect(!try budget.note(testing.io, root, "entry", .appeared));
+            try expect.equal(Standing.within, try budget.note(testing.io, root, "entry", .appeared));
             try expect.equal(@as(usize, 1), budget.count(root).?);
         }
     }
@@ -432,9 +486,9 @@ test "a directory is counted once and then kept current" {
 
     try b.seed(io, root);
     try expect.equal(@as(usize, 2), b.count(root).?);
-    try testing.expect(!try b.note(io, root, "c.txt", .appeared));
-    try testing.expect(try b.note(io, root, "d.txt", .appeared));
-    try testing.expect(!try b.note(io, root, "d.txt", .vanished));
+    try expect.equal(Standing.within, try b.note(io, root, "c.txt", .appeared));
+    try expect.equal(Standing.past, try b.note(io, root, "d.txt", .appeared));
+    try expect.equal(Standing.within, try b.note(io, root, "d.txt", .vanished));
 }
 
 test "each directory has its own budget" {
@@ -459,11 +513,11 @@ test "each directory has its own budget" {
     // change being reported is already on disk by then.
     try b.seed(io, one);
     try b.seed(io, two);
-    try testing.expect(!try b.note(io, one, "a", .appeared));
-    try testing.expect(!try b.note(io, one, "b", .appeared));
-    try testing.expect(try b.note(io, one, "c", .appeared));
+    try expect.equal(Standing.within, try b.note(io, one, "a", .appeared));
+    try expect.equal(Standing.within, try b.note(io, one, "b", .appeared));
+    try expect.equal(Standing.past, try b.note(io, one, "c", .appeared));
     // The other directory has spent nothing of its own.
-    try testing.expect(!try b.note(io, two, "a", .appeared));
+    try expect.equal(Standing.within, try b.note(io, two, "a", .appeared));
 
     b.forget(root);
     try expect.equal(@as(usize, 0), b.counts.count());
@@ -540,7 +594,7 @@ test "a lost read has its counts read again from disk, and only those" {
     try expect.equal(@as(usize, 3), b.count(lost).?);
     try expect.equal(@as(usize, 0), b.count(kept).?);
     // And the next change is measured against what is there.
-    try testing.expect(try b.note(io, lost, "d", .appeared));
+    try expect.equal(Standing.past, try b.note(io, lost, "d", .appeared));
 }
 
 test "a count rests on the lowest watch that keeps every entry" {
@@ -598,7 +652,7 @@ test "an existing walk seeds a directory without listing it again" {
     try b.found(root, "b");
     b.end();
     try expect.equal(@as(usize, 2), b.count(root).?);
-    try testing.expect(try b.note(io, root, "c", .appeared));
+    try expect.equal(Standing.past, try b.note(io, root, "c", .appeared));
 }
 
 test "what a walk did not list whole is read from disk at the next change" {
@@ -623,7 +677,7 @@ test "what a walk did not list whole is read from disk at the next change" {
             .stopped => b.abandon(),
         }
         try expect.equal(@as(usize, 0), b.walking.count());
-        try testing.expect(try b.note(io, dir, "a", .unchanged));
+        try expect.equal(Standing.past, try b.note(io, dir, "a", .unchanged));
         try expect.equal(@as(?usize, 3), b.count(dir));
     }
 }
@@ -659,8 +713,8 @@ test "a second walk of a directory already counted adds nothing" {
 
     try expect.equal(@as(usize, 2), b.count(root).?);
     try expect.equal(@as(usize, 1), b.count(sub).?);
-    try testing.expect(!try b.note(io, root, "b", .appeared));
-    try testing.expect(try b.note(io, root, "c", .appeared));
+    try expect.equal(Standing.within, try b.note(io, root, "b", .appeared));
+    try expect.equal(Standing.past, try b.note(io, root, "c", .appeared));
 }
 
 test "a change every watch reads its own copy of is counted once" {
@@ -721,7 +775,7 @@ test "a change every watch reads its own copy of is counted once" {
                 const watch = pointers[i];
                 if (!copy.reads(watch)) continue;
                 if (counter(*const Watch, Copy, Copy.reads, &pointers, copy) != watch) continue;
-                if (try b.note(io, folder, name, .appeared)) passed = true;
+                if (try b.note(io, folder, name, .appeared) != .within) passed = true;
             }
         }
         try testing.expect(!passed);
@@ -735,7 +789,7 @@ test "a change every watch reads its own copy of is counted once" {
             if (!copy.reads(watch)) continue;
             if (counter(*const Watch, Copy, Copy.reads, &pointers, copy) != watch) continue;
             counted += 1;
-            try testing.expect(try b.note(io, folder, "c", .appeared));
+            try expect.equal(Standing.past, try b.note(io, folder, "c", .appeared));
         }
         try expect.equal(@as(usize, 1), counted);
         try expect.equal(@as(usize, 4), b.count(folder).?);
@@ -786,16 +840,16 @@ test "a name reported twice is one entry, and one never counted goes without tak
     try expect.equal(@as(usize, 1), b.count(root).?);
     // `a` was on disk when the folder was counted: its creation, heard
     // late, is already in
-    try testing.expect(!try b.note(io, root, "a", .appeared));
+    try expect.equal(Standing.within, try b.note(io, root, "a", .appeared));
     try expect.equal(@as(usize, 1), b.count(root).?);
     // a removal of a name never counted takes nothing
-    try testing.expect(!try b.note(io, root, "never", .vanished));
+    try expect.equal(Standing.within, try b.note(io, root, "never", .vanished));
     try expect.equal(@as(usize, 1), b.count(root).?);
-    try testing.expect(!try b.note(io, root, "b", .appeared));
-    try testing.expect(!try b.note(io, root, "b", .appeared));
-    try testing.expect(try b.note(io, root, "c", .appeared));
-    try testing.expect(!try b.note(io, root, "c", .vanished));
-    try testing.expect(!try b.note(io, root, "c", .vanished));
+    try expect.equal(Standing.within, try b.note(io, root, "b", .appeared));
+    try expect.equal(Standing.within, try b.note(io, root, "b", .appeared));
+    try expect.equal(Standing.past, try b.note(io, root, "c", .appeared));
+    try expect.equal(Standing.within, try b.note(io, root, "c", .vanished));
+    try expect.equal(Standing.within, try b.note(io, root, "c", .vanished));
     try expect.equal(@as(usize, 2), b.count(root).?);
 }
 
@@ -825,10 +879,55 @@ test "a failed budget reread keeps its names and reports uncertainty until compl
         }
     }.stale, failing, {});
     try expect.equal(@as(usize, 2), budget.count(root).?);
-    try testing.expect(try budget.note(failing, root, "three", .unchanged));
+    try expect.equal(Standing.unknown, try budget.note(failing, root, "three", .unchanged));
     try expect.equal(@as(usize, 2), budget.count(root).?);
-    try testing.expect(try budget.note(io, root, "three", .appeared));
+    try expect.equal(Standing.past, try budget.note(io, root, "three", .appeared));
     try expect.equal(@as(usize, 3), budget.count(root).?);
+}
+
+test "each watch is told once that a directory is past the budget, and once that it is within it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const first: WatchId = .fromRaw(1);
+    const second: WatchId = .fromRaw(2);
+    var b: Budget = .init(gpa, 1);
+    defer b.deinit();
+    try b.seed(io, root);
+
+    const Step = struct { name: []const u8, move: Move, watch: WatchId, stands: Standing, told: bool };
+    for ([_]Step{
+        .{ .name = "a", .move = .appeared, .watch = first, .stands = .within, .told = false },
+        .{ .name = "b", .move = .appeared, .watch = first, .stands = .past, .told = true },
+        .{ .name = "c", .move = .appeared, .watch = first, .stands = .past, .told = false },
+        .{ .name = "a", .move = .unchanged, .watch = first, .stands = .past, .told = false },
+        // Taken on the directory later.
+        .{ .name = "a", .move = .unchanged, .watch = second, .stands = .past, .told = true },
+        .{ .name = "c", .move = .vanished, .watch = second, .stands = .past, .told = false },
+        .{ .name = "b", .move = .vanished, .watch = first, .stands = .within, .told = true },
+        .{ .name = "a", .move = .unchanged, .watch = first, .stands = .within, .told = false },
+        .{ .name = "a", .move = .unchanged, .watch = second, .stands = .within, .told = true },
+        .{ .name = "b", .move = .appeared, .watch = second, .stands = .past, .told = true },
+    }) |step| {
+        const stands = try b.note(io, root, step.name, step.move);
+        try expect.equal(step.stands, stands);
+        const owed = try b.owes(root, step.watch, stands);
+        try expect.equal(step.told, owed);
+        // One that could not be told still is to be.
+        try expect.equal(owed, try b.owes(root, step.watch, stands));
+        if (owed) b.said(root, step.watch, stands);
+    }
+    // Counted again it stands as it did, and says nothing new.
+    try b.begin(root);
+    try b.found(root, "a");
+    try b.found(root, "b");
+    b.end();
+    try testing.expect(!try b.owes(root, second, .past));
+    b.leave(root, second);
+    try expect.equal(@as(usize, 0), b.counts.getPtr(root).?.told.items.len);
 }
 
 test "a directory that has gone is forgotten at the cost of what was below it" {

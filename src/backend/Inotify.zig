@@ -413,6 +413,7 @@ pub fn remove(n: *Inotify, io: Io, id: WatchId) void {
     var watch = n.watches.fetchSwapRemove(id) orelse return;
     n.removeWatchDescriptors(id, &watch.value);
     n.budget.release(*const Inotify, stillCounted, watch.value.root, n);
+    n.budget.leave(watch.value.root, id);
     n.gpa.free(watch.value.root);
     watch.value.filter.deinit();
     var i: usize = 0;
@@ -1137,12 +1138,17 @@ fn bookkeep(
     // Checked on every event for the directory rather than only on the
     // ones that move the count, so that a watch added to a directory
     // that is already too big says so at the first sign of life, which
-    // is what the listing backends do. The count itself moved in
+    // is what the listing backends do. It is said once, and once more when
+    // the directory is within the budget again. The count itself moved in
     // `handle`, once for the folder. A change to a watched file is no
     // entry of anything: the file is no directory, and has no count.
-    if (change.named and try n.budget.note(io, change.dir, std.Io.Dir.path.basename(change.path), .unchanged)) {
-        const watch = n.watches.get(change.watch) orelse return;
-        try batch.push(n.gpa, io, change.watch, watch.root, .overflow, watch.target);
+    if (change.named) {
+        const standing = try n.budget.note(io, change.dir, std.Io.Dir.path.basename(change.path), .unchanged);
+        if (try n.budget.owes(change.dir, change.watch, standing)) {
+            const watch = n.watches.get(change.watch) orelse return;
+            try batch.push(n.gpa, io, change.watch, watch.root, .overflow, watch.target);
+            n.budget.said(change.dir, change.watch, standing);
+        }
     }
 
     if (!change.is_dir) return;

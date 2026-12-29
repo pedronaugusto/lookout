@@ -583,6 +583,7 @@ pub fn remove(w: *Windows, io: Io, id: WatchId) void {
     const entry = w.watches.fetchSwapRemove(id) orelse return;
     const watch = entry.value;
     w.budget.release(*const Windows, stillCounted, watch.root, w);
+    w.budget.leave(watch.root, id);
     // A retained completion has already ended the kernel's ownership.
     if (!watch.request.outstanding) {
         windows.CloseHandle(watch.handle);
@@ -1205,7 +1206,7 @@ fn reportOne(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u
 }
 
 /// Keeps the entry budget of the directory `subject` is in, and reports
-/// `lookout.Kind.overflow` when it is past.
+/// `lookout.Kind.overflow` when it is past, and when it is within it again.
 ///
 /// The budget is one directory's, not one watch's: a recursive watch
 /// over twenty directories of three hundred entries is inside a budget
@@ -1216,8 +1217,8 @@ fn reportOne(w: *Windows, io: Io, watch: *Watch, action: u32, subject: []const u
 /// directory reads its own copy of the change -- two watches over one
 /// folder, or a pending watch parked in a folder another watch holds --
 /// and counting each copy reached the budget at half the folder's size.
-/// One copy counts, chosen by `Budget.counter`, and when that takes the
-/// directory past the budget every watch the change reached is told.
+/// One copy counts, chosen by `Budget.counter`, and with it every watch the
+/// change reached is told what it has not heard of the directory yet.
 fn recount(w: *Windows, io: Io, watch: *Watch, subject: []const u8, move: Budget.Move, batch: *Batch) contract.PollError!void {
     const change: Change = .{
         .dir = std.Io.Dir.path.dirname(subject) orelse return,
@@ -1240,10 +1241,11 @@ fn recount(w: *Windows, io: Io, watch: *Watch, subject: []const u8, move: Budget
         }
     };
     if (Budget.counter(*Watch, Reached, Reached.reads, watches, .{ .watches = watches, .reached = reached }) != watch) return;
-    if (!try w.budget.note(io, change.dir, std.Io.Dir.path.basename(subject), move)) return;
+    const standing = try w.budget.note(io, change.dir, std.Io.Dir.path.basename(subject), move);
     for (watches, reached) |other, reaches| {
-        if (!reaches) continue;
+        if (!reaches or !try w.budget.owes(change.dir, other.id, standing)) continue;
         try batch.push(w.gpa, io, other.id, other.root, .overflow, .directory);
+        w.budget.said(change.dir, other.id, standing);
     }
 }
 

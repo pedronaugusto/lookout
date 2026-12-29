@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The events of a `lookout.Watcher.poll` are in the order in which what each tells happened, on every backend but FSEvents, whose own order is not promised. `mv log log.1` and a new `log` in one window are the rename and then `created`, also where `log` had changed before.
 - With `settle` or `debounce`, a file that is written and then has its mode or times changed is `modified`. `attributes` neither ends the wait of a held change, nor has it wait longer, nor takes its place, whatever kind that is.
 - The documents of `lookout.Kind.renamed` and the example of a program that keeps an index say that a renamed path may have been written as well, and read it after the move.
+- On inotify, FSEvents and Windows, a directory past `lookout.Watcher.Options.max_dir_entries` is an `overflow` once when it goes past, and once when it is within the limit again. Changes in it are told as in any other.
 - With a filter, looking for links to follow, beginning a watch on a path that was waited for, and `lookout.Watcher.refilter` ask the system once how a directory compares names, and not once for each entry or change in it.
 - With `follow_symlinks`, a tree that appears under a watch is listed once for the links in it, however many of its directories one `poll` tells.
 - Pins aegis 0.7.0, airlock 0.11.0, sweep 0.6.0, reactor 0.13.0 and strand 0.19.0.

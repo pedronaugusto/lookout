@@ -375,7 +375,11 @@ the next wait one early return that the loop absorbs.
 - **Entries are budgeted per directory, not per watch**: a recursive watch over
   twenty directories of three hundred entries is twenty directories inside a
   budget of a thousand. Every backend reaches the same signal, `overflow`, by
-  its own route, so the code a caller writes to handle it is one.
+  its own route, so the code a caller writes to handle it is one. An `overflow`
+  has a caller walk the tree, and lookout read the ignore files and look for
+  links again. So a backend the kernel names every entry for, which has missed
+  nothing, says it to each watch once as the directory goes past the budget and
+  once as it comes back, and one that lists says it for each listing cut short.
 
 ### What is told
 
