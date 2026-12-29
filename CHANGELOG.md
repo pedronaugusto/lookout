@@ -31,6 +31,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `settle`, a file that is written and then renamed before it was quiet is `modified` under its new name, after the rename. What is held, by `settle` or by `debounce`, of the paths below a directory that is renamed is told under their new names too.
 - A path renamed away and made again in one window is `created`, after the rename where that is told.
 - With `Filter.ignore_files`, a directory made at a name another had, or moved to it, is judged by its own ignore files, and one that is moved keeps its own under its new name.
+- An ignore file is known by its name as the volume compares names: where case is folded, a change to `.GitIgnore` is a change to the rules as one to `.gitignore` is.
 - With `debounce`, a path renamed twice before it was quiet is one `renamed` from its first name to its last, and the name between is `removed`. A path renamed back is `modified` there.
 - On Windows, a read that ends in the moment it is posted is reported. Its changes were dropped and no further read was posted, so the watch said nothing ever after.
 - On inotify, `poll` ends at its timeout, at `wake` and at a cancel while the other half of a rename is awaited and programs write without pause. That wait is over in about a tenth of a second, however much there is to read.

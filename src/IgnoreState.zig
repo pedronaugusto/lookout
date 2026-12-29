@@ -25,6 +25,7 @@ const sweep = @import("sweep");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const identity = @import("identity.zig");
 const path_cmp = @import("path.zig");
 
 const State = @This();
@@ -97,12 +98,36 @@ pub fn reset(s: *State, io: Io) void {
 }
 
 /// Whether `subject`, below `root`, is the name of an ignore file: the
-/// event naming it is a change to the rules.
-pub fn namesFile(names: []const []const u8, root: []const u8, subject: []const u8) bool {
+/// event naming it is a change to the rules. `policy` is how the volume
+/// compares names: where it folds case the file that is read as `.gitignore`
+/// may be spelled another way.
+pub fn namesFile(names: []const []const u8, policy: identity.Policy, root: []const u8, subject: []const u8) bool {
     if (subject.len <= root.len) return false;
     const base = std.Io.Dir.path.basename(subject);
-    for (names) |name| if (std.mem.eql(u8, base, name)) return true;
+    for (names) |name| {
+        if (std.mem.eql(u8, base, name)) return true;
+        if (!policy.case_sensitive and sameFolded(base, name)) return true;
+    }
     return false;
+}
+
+/// Whether two names are one with case folded, as the patterns of a filter are
+/// matched on such a volume. One that is not UTF-8 is no other's.
+fn sameFolded(a: []const u8, b: []const u8) bool {
+    var left = scalars(a) orelse return false;
+    var right = scalars(b) orelse return false;
+    while (left.nextCodepoint()) |code| {
+        const other = right.nextCodepoint() orelse return false;
+        if (sweep.foldCase(code) != sweep.foldCase(other)) return false;
+    }
+    return right.nextCodepoint() == null;
+}
+
+fn scalars(name: []const u8) ?std.unicode.Utf8Iterator {
+    const view = std.unicode.Utf8View.init(name) catch |err| switch (err) {
+        error.InvalidUtf8 => return null,
+    };
+    return view.iterator();
 }
 
 /// Lets go of what was read of `subject` and of what is below it, `rest` being

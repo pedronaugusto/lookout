@@ -308,6 +308,36 @@ test "the removal of a directory that a line for directories names is reported" 
     }
 }
 
+test "an ignore file is known by its name as the volume compares names" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const state = try IgnoreState.create(gpa);
+    defer state.destroy(io);
+    const names: lookout.Filter.IgnoreFiles = .{ .names = &.{ ".gitignore", ".\u{e9}t\u{e9}" }, .state = state };
+    const root = if (builtin.target.os.tag == .windows) "C:\\w" else "/w";
+    const Case = struct { name: []const u8, exact: bool, folded: bool };
+    const cases = [_]Case{
+        .{ .name = ".gitignore", .exact = true, .folded = true },
+        .{ .name = ".GitIgnore", .exact = false, .folded = true },
+        .{ .name = ".\u{c9}T\u{e9}", .exact = false, .folded = true },
+        .{ .name = ".gitignor", .exact = false, .folded = false },
+        .{ .name = ".gitignores", .exact = false, .folded = false },
+        .{ .name = ".gitignor\xff", .exact = false, .folded = false },
+    };
+    for ([_]bool{ true, false }) |sensitive| {
+        var filter: CompiledFilter = try .compilePolicy(gpa, .{ .ignore_files = names }, .{ .case_sensitive = sensitive });
+        defer filter.deinit();
+        for (cases) |case| {
+            const subject = try std.Io.Dir.path.join(gpa, &.{ root, case.name });
+            defer gpa.free(subject);
+            state.changed = false;
+            filter.noticeEvent(root, subject, .contents);
+            try expect.equal(if (sensitive) case.exact else case.folded, state.changed);
+        }
+    }
+    state.changed = false;
+}
+
 test "an unreadable ignore file is listed, not silently skipped" {
     // Windows has no mode bits to take reading away with.
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;

@@ -202,7 +202,7 @@ pub const Noticed = enum { name, contents };
 pub fn noticeEvent(c: *const CompiledFilter, root: []const u8, subject: []const u8, noticed: Noticed) void {
     const files = c.ignore_files orelse return;
     const rest = path.relative(root, subject) orelse return;
-    if (IgnoreState.namesFile(files.names, root, subject)) {
+    if (IgnoreState.namesFile(files.names, c.policy, root, subject)) {
         files.state.?.changed = true;
         return;
     }
