@@ -211,6 +211,10 @@ const Known = struct {
     /// record that says another may have taken the name, and null when it
     /// is not known.
     inode: ?Io.File.INode = null,
+    /// Whether the caller was told that it is there. A resumed watch's walk
+    /// knows paths made meanwhile whose creation the log has yet to say. See
+    /// `priorOf`.
+    told: bool = false,
     /// See `Ahead.perhaps`: the path's next record, if nothing has changed
     /// there by then, is of its creation.
     perhaps: bool = false,
@@ -1941,10 +1945,11 @@ const Prior = enum {
 fn priorOf(f: *FsEvents, record: Record, stream: *const Stream) Allocator.Error!Prior {
     // While the log is read back after a resume, a path is new if the
     // checkpoint's baseline did not hold it, whatever the walk that seeded
-    // the stream found since.
+    // the stream found since, and until the log has said so once.
     const recalled = if (stream.before) |before| before.contains(record.path) else true;
+    if (f.known.getPtr(.{ .id = record.id, .path = record.path })) |known|
+        return if (recalled or known.told) .known else .unknown;
     if (!recalled) return .unknown;
-    if (f.known.contains(.{ .id = record.id, .path = record.path })) return .known;
     // A path the seeding walk has not reached is not known yet whether it
     // was there before the watch or not, and the file says.
     if (!f.aheadOfWalk(record.id, record.path)) return .unknown;
@@ -2068,7 +2073,8 @@ fn adopt(
             if (!try a.stream.filter.excludesKnown(a.io, a.stream.filter.policy, a.stream.root, entry.path, .of(entry.kind))) {
                 try a.batch.push(a.f.gpa, a.io, a.id, entry.path, .created, .of(entry.kind));
             }
-            try a.f.rememberObject(a.id, entry.path, entry.meta);
+            const known = (try a.f.rememberNew(a.id, entry.path)).?;
+            known.* = .{ .inode = if (entry.meta) |read| read.inode else null, .told = true };
             return next;
         }
 
@@ -2211,9 +2217,10 @@ fn reportHalf(f: *FsEvents, io: Io, batch: *Batch, half: records.Half) contract.
     try f.reportPlain(io, batch, half.record(), stream);
 }
 
-/// Records that a path exists.
+/// Records that a path exists, as the caller is told or knows.
 fn remember(f: *FsEvents, id: WatchId, subject: []const u8) Allocator.Error!void {
-    _ = try f.rememberNew(id, subject);
+    const known = try f.rememberNew(id, subject) orelse f.known.getPtr(.{ .id = id, .path = subject }).?;
+    known.told = true;
 }
 
 /// `remember`, with which object a walk read at the path.

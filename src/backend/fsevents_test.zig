@@ -1984,6 +1984,55 @@ test "a path made while nobody watched is created when the log names it" {
     try expect.equal(lookout.Kind.modified, live[0].kind);
 }
 
+test "a path made and removed while the log is read back is not left as made" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const token = try tokenWith(gpa, io, root, .{}, &.{});
+    defer gpa.free(token);
+    // One came and went while nobody watched, one goes once it is told.
+    try tmp.dir.writeFile(io, .{ .sub_path = "goes", .data = "x" });
+    const goes = try std.Io.Dir.path.join(gpa, &.{ root, "goes" });
+    defer gpa.free(goes);
+    const passed = try std.Io.Dir.path.join(gpa, &.{ root, "passed" });
+    defer gpa.free(passed);
+
+    var checkpoint = try lookout.Checkpoint.parse(gpa, token);
+    defer checkpoint.deinit();
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents, .checkpoint = checkpoint, .latency = .fromMilliseconds(0) });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+    const f = &watcher.impl.fsevents;
+    const stream = f.streams.get(id).?;
+    stopDeliveries(f, stream);
+    try expect.equal(@as(usize, 0), (try watcher.poll(io, ms(0))).len);
+
+    const made = flag.item_created | flag.item_is_file;
+    const removed = flag.item_removed | flag.item_is_file;
+    try synthesize(gpa, stream, &.{
+        .{ .path = goes, .flags = made },
+        .{ .path = passed, .flags = made },
+        .{ .path = passed, .flags = removed },
+    });
+    // What came and went is told as gone, or not at all.
+    var there = false;
+    for (try watcher.poll(io, ms(0))) |event| {
+        if (std.mem.eql(u8, event.path, goes) and event.kind == .created) there = true;
+        if (std.mem.eql(u8, event.path, passed)) try expect.equal(lookout.Kind.removed, event.kind);
+    }
+    try testing.expect(there);
+    // Ahead of the marker that the log is read back.
+    try tmp.dir.deleteFile(io, "goes");
+    try synthesize(gpa, stream, &.{.{ .path = goes, .flags = removed }});
+    const events = try watcher.poll(io, ms(0));
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(lookout.Kind.removed, events[0].kind);
+}
+
 test "the polling thread never allocates while the delivery thread's lock is held" {
     const testing = std.testing;
     const gpa = testing.allocator;
