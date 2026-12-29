@@ -505,11 +505,45 @@ fn pushPair(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u8,
     const own = if (b.hold_all) null else b.held.get(.{ .id = id, .path = source });
     var moves = try b.planMoves(gpa, id, subject, source, own, target);
     defer moves.deinit(gpa);
-    try b.reserveRelease(gpa, id, source);
-    const replaced_hold = @intFromBool(b.held.contains(.{ .id = id, .path = source }));
-    try b.pushAtPath(gpa, io, id, subject, .renamed, source, target, replaced_hold);
-    b.release(gpa, id, source);
+    if (b.firstName(id, source)) |first| {
+        try b.pushChain(gpa, io, id, subject, source, first, target);
+    } else {
+        try b.reserveRelease(gpa, id, source);
+        const replaced_hold = @intFromBool(b.held.contains(.{ .id = id, .path = source }));
+        try b.pushAtPath(gpa, io, id, subject, .renamed, source, target, replaced_hold);
+        b.release(gpa, id, source);
+    }
     b.moveHolds(gpa, io, id, &moves);
+}
+
+/// Where the path at `source` came from, while the rename that brought it is
+/// held and so untold. Null too where that name is held as something again:
+/// what is there now is told after the rename that took the name away, and
+/// would be before one told later. Borrowed from the hold.
+fn firstName(b: *const Batch, id: WatchId, source: []const u8) ?[]const u8 {
+    const entry = b.held.get(.{ .id = id, .path = source }) orelse return null;
+    const first = entry.from orelse return null;
+    return if (b.held.contains(.{ .id = id, .path = first })) null else first;
+}
+
+/// Records that what went from `first` to `source` is `subject` now, as the
+/// one rename it comes to: `source` was not told, so nobody could move what
+/// they have of it. It is told as gone, for what may have been there before.
+/// Back at its first name, the path is told as one to look at again.
+fn pushChain(b: *Batch, gpa: Allocator, io: Io, id: WatchId, subject: []const u8, source: []const u8, first: []const u8, target: Target) Allocator.Error!void {
+    const replaced_hold = @intFromBool(!b.kinds.removed);
+    if (!path_cmp.eql(first, subject)) {
+        try b.pushAtPath(gpa, io, id, subject, .renamed, first, target, replaced_hold);
+    } else if (b.kinds.created or b.kinds.modified) {
+        try b.pushAtPath(gpa, io, id, subject, if (b.kinds.created) .created else .modified, null, target, replaced_hold);
+    }
+    const i = b.held.getIndex(.{ .id = id, .path = source }).?;
+    const entry = &b.held.values()[i];
+    gpa.free(entry.from.?);
+    entry.from = null;
+    entry.kind = .removed;
+    entry.size = null;
+    if (!b.kinds.removed) b.release(gpa, id, source);
 }
 
 /// What is held of a renamed path, with the names it is to be held under.
@@ -1733,6 +1767,25 @@ const rename_steps = [_]struct { steps: []const Step, coalesced: []const u8, deb
         .steps = &.{ .{ .kind = .renamed, .subject = "/w/b", .source = "/w/a" }, .{ .kind = .unwatched, .subject = "/w/b" } },
         .coalesced = "unwatched /w/b\nremoved /w/a\n",
         .debounced = "unwatched /w/b\nremoved /w/a\n",
+    },
+    // mv a b; mv b c: b may have been there before
+    .{
+        .steps = &.{ .{ .kind = .renamed, .subject = "/w/b", .source = "/w/a" }, .{ .kind = .renamed, .subject = "/w/c", .source = "/w/b" } },
+        .coalesced = "renamed /w/b < /w/a\nrenamed /w/c < /w/b\n",
+        .debounced = "removed /w/b\nrenamed /w/c < /w/a\n",
+    },
+    // mv a b; mv b a
+    .{
+        .steps = &.{ .{ .kind = .renamed, .subject = "/w/b", .source = "/w/a" }, .{ .kind = .renamed, .subject = "/w/a", .source = "/w/b" } },
+        .coalesced = "renamed /w/b < /w/a\nrenamed /w/a < /w/b\n",
+        .debounced = "removed /w/b\ncreated /w/a\n",
+    },
+    // mv a b; write a; mv b c: a is there again, and nothing is to say that c
+    // was it
+    .{
+        .steps = &.{ .{ .kind = .renamed, .subject = "/w/b", .source = "/w/a" }, .{ .kind = .created, .subject = "/w/a" }, .{ .kind = .renamed, .subject = "/w/c", .source = "/w/b" } },
+        .coalesced = "renamed /w/b < /w/a\ncreated /w/a\nrenamed /w/c < /w/b\n",
+        .debounced = "renamed /w/c < /w/b\ncreated /w/a\n",
     },
 };
 

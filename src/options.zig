@@ -79,7 +79,8 @@ pub const Options = struct {
     /// the place of another kind, nor has one wait longer: a file written and
     /// then given another mode is `modified`, a window after the write.
     /// What is held of a path below a directory that is renamed is held under
-    /// its new name, and told after the rename.
+    /// its new name, and told after the rename. A path renamed twice is one
+    /// `renamed` from its first name, and the name between is `removed`.
     /// `overflow` and `unwatched` are immediate and retain their precedence
     /// over ordinary changes; see `Kind`.
     ///
