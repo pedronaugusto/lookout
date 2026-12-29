@@ -1814,8 +1814,10 @@ fn reportLooked(
         try f.recount(io, batch, record.path, .appeared, stream);
         return;
     }
-    const another = record.flags & (flag.item_removed | flag.item_renamed) != 0 and
-        try f.replaced(io, record.id, record.path);
+    const another = if (record.flags & (flag.item_removed | flag.item_renamed) != 0)
+        try f.replaced(io, record.id, record.path)
+    else
+        false;
     // Both flags on a path that still exists and was already known mean
     // that the old entry left and another now occupies its name. Removal
     // wins inside a coalescing window so the caller knows to read it anew.
@@ -1824,14 +1826,25 @@ fn reportLooked(
     // the creation, in a later delivery, says nothing a known path does
     // not already say -- a symbolic link replaced in two steps carries
     // no content or metadata flag, and was otherwise not reported at all.
-    if (wasReplaced(record.flags) or record.flags & flag.item_removed != 0) {
+    //
+    // So does a rename where the name leads to another directory than it did,
+    // or leads into one or out of one where it did not: two swapped, or one
+    // moved over another, which has to be empty. What is below the name is not
+    // what was. Where nothing says which directory was there, it is told: the
+    // half of a rename at a name that is taken is of one that arrived.
+    const directory = record.target() == .directory or
+        (another != false and try f.leadsInto(io, record.id, record.path));
+    if (wasReplaced(record.flags) or record.flags & flag.item_removed != 0 or (directory and another != false)) {
         trace.log("fsevents push replaced-as-removed path={s}", .{record.path});
         try batch.push(f.gpa, io, record.id, record.path, .removed, record.target());
-        if (record.target() == .directory) try f.refreshKnown(io, batch, record.id, record.path, stream);
+        if (directory) {
+            f.budget.forget(record.path);
+            try f.refreshKnown(io, batch, record.id, record.path, stream);
+        }
         try f.recount(io, batch, record.path, .unchanged, stream);
         return;
     }
-    try f.reportKnown(io, batch, record, another);
+    try f.reportKnown(io, batch, record, another == true);
 }
 
 /// Reports what a record says of a path that was known and is still there.
@@ -2180,13 +2193,25 @@ fn identify(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelabl
 }
 
 /// `identify`, and whether another object than the one last seen there is
-/// at the path now. False where either is not known.
-fn replaced(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!bool {
-    const known = f.known.getPtr(.{ .id = id, .path = subject }) orelse return false;
+/// at the path now. Null where either is not known.
+fn replaced(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!?bool {
+    const known = f.known.getPtr(.{ .id = id, .path = subject }) orelse return null;
     const last = known.inode;
     try f.identify(io, id, subject);
-    const now = known.inode orelse return false;
-    return now != (last orelse return false);
+    const now = known.inode orelse return null;
+    return now != (last orelse return null);
+}
+
+/// Whether a directory is at `subject` now, or something is known below it.
+fn leadsInto(f: *FsEvents, io: Io, id: WatchId, subject: []const u8) Io.Cancelable!bool {
+    var below = f.knownBelow(id, subject);
+    while (below.next()) |node| if (!path_cmp.eql(node.path, subject)) return true;
+    const stat = Io.Dir.cwd().statFile(io, subject, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        // Gone again, which has a record of its own, or not to be looked at.
+        else => false,
+    };
+    return stat.kind == .directory;
 }
 
 /// Records a path not yet known and returns its slot, in one lookup:

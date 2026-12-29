@@ -408,6 +408,90 @@ test "the flags that say the system lost track are one overflow, and the watch g
     try testing.expect(saw_file);
 }
 
+extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+
+/// `RENAME_SWAP`.
+const rename_swap = 2;
+
+test "a directory that takes another's name is told, and what is in it is known" {
+    // The records are the ones the system sends for each: a name a rename
+    // left and took has two.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const Case = enum { swapped, over_an_empty_one, with_a_file };
+    for ([_]Case{ .swapped, .over_an_empty_one, .with_a_file }) |case| for ([_]bool{ true, false }) |walked| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "w/a");
+        try tmp.dir.writeFile(io, .{ .sub_path = "w/a/one", .data = "x" });
+        switch (case) {
+            .swapped => {
+                try tmp.dir.createDirPath(io, "w/b");
+                try tmp.dir.writeFile(io, .{ .sub_path = "w/b/two", .data = "x" });
+            },
+            .over_an_empty_one => try tmp.dir.createDirPath(io, "w/b"),
+            .with_a_file => try tmp.dir.writeFile(io, .{ .sub_path = "w/b", .data = "x" }),
+        }
+        const root = try tmp.dir.realPathFileAlloc(io, "w", gpa);
+        defer gpa.free(root);
+        const a = try std.Io.Dir.path.joinZ(gpa, &.{ root, "a" });
+        defer gpa.free(a);
+        const b = try std.Io.Dir.path.joinZ(gpa, &.{ root, "b" });
+        defer gpa.free(b);
+        const one = try std.Io.Dir.path.join(gpa, &.{ b, "one" });
+        defer gpa.free(one);
+        const two = try std.Io.Dir.path.join(gpa, &.{ a, "two" });
+        defer gpa.free(two);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        // Not walked yet, what was at the names is not known.
+        if (walked) try seeded(&watcher, io);
+        stopDeliveries(f, stream);
+
+        const dir = flag.item_renamed | flag.item_is_dir;
+        const file = flag.item_renamed | flag.item_is_file;
+        switch (case) {
+            .swapped => {
+                try expect.equal(@as(c_int, 0), renamex_np(a, b, rename_swap));
+                try synthesize(gpa, stream, &.{ .{ .path = b, .flags = dir }, .{ .path = b, .flags = dir }, .{ .path = a, .flags = dir }, .{ .path = a, .flags = dir } });
+            },
+            .over_an_empty_one => {
+                // From outside the watch, so there is no other half.
+                try tmp.dir.rename("w/a", tmp.dir, "out", io);
+                try synthesize(gpa, stream, &.{.{ .path = a, .flags = dir }});
+                try access.drain(f, io, &watcher.batch);
+                try access.resolveHeld(f, io, &watcher.batch);
+                try expectTold(&watcher, id, .removed, a);
+                try tmp.dir.rename("out", tmp.dir, "w/b", io);
+                try synthesize(gpa, stream, &.{ .{ .path = b, .flags = dir }, .{ .path = b, .flags = dir } });
+            },
+            .with_a_file => {
+                try expect.equal(@as(c_int, 0), renamex_np(a, b, rename_swap));
+                try synthesize(gpa, stream, &.{ .{ .path = b, .flags = dir }, .{ .path = b, .flags = dir | file }, .{ .path = a, .flags = file }, .{ .path = a, .flags = dir | file } });
+            },
+        }
+        try access.drain(f, io, &watcher.batch);
+        try access.resolveHeld(f, io, &watcher.batch);
+        // Of a file where nobody knows of a directory, the name holds one.
+        const at_a: lookout.Kind = if (case == .with_a_file and !walked) .created else .removed;
+        try expectTold(&watcher, id, at_a, a);
+        try expectTold(&watcher, id, .removed, b);
+        // What the walk had yet to find is known by the time it is over.
+        try seeded(&watcher, io);
+        try testing.expect(f.known.contains(.{ .id = id, .path = one }));
+        try expect.equal(case == .swapped, f.known.contains(.{ .id = id, .path = two }));
+        const old_one = try std.Io.Dir.path.join(gpa, &.{ a, "one" });
+        defer gpa.free(old_one);
+        try testing.expect(!f.known.contains(.{ .id = id, .path = old_one }));
+        try expect.equal(@as(usize, 2), watcher.batch.events.items.len);
+    };
+}
+
 /// The two ways a loss is said: by the system, of a directory, and by the
 /// delivery buffer, of all there is.
 const Lost = enum { by_system, by_buffer };
