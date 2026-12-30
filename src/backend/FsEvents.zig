@@ -1444,11 +1444,19 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
         for (f.streams.values()) |stream| try f.rewalk(io, stream, stream.root);
     } else for (losses.items) |loss| try f.rewalk(io, loss.stream, loss.at);
     // Mount records belong to the old stream, as do loss pointers above.
-    // Replace it only after the delivery and budget rereads finish. What a
-    // volume brought or took has no records, so either is a loss. Only a stream
-    // of the whole host has such records; one at the root or above it is the
-    // root's own, which `lookAtMounts` tells for every stream.
-    for (delivered.items) |record| {
+    // Replace it only after the delivery and budget rereads finish.
+    try f.reportVolumes(io, batch, delivered.items);
+    f.staging.clearRetainingCapacity();
+    f.staging_overflowed = false;
+    try f.lookAtMounts(io, batch);
+}
+
+/// Tells the volumes a delivery says came or went below a watch's root. What a
+/// volume brought or took has no records, so either is a loss. Only a stream of
+/// the whole host has such records; one at the root or above it is the root's
+/// own, which `lookAtMounts` tells for every stream.
+fn reportVolumes(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record) contract.PollError!void {
+    for (delivered) |record| {
         if (record.flags & (flag.mount | flag.unmount) == 0) continue;
         const stream = f.streams.get(record.id) orelse continue;
         if (stream.scope != .tree or !stream.wants(record.path) or path_cmp.eql(record.path, stream.root)) continue;
@@ -1457,9 +1465,6 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
             _ = try f.crossMount(io, record.id, record.path, batch);
         } else try f.rewalk(io, stream, record.path);
     }
-    f.staging.clearRetainingCapacity();
-    f.staging_overflowed = false;
-    try f.lookAtMounts(io, batch);
 }
 
 /// Tells each watch what the volumes that came and went since the last look are
@@ -1795,36 +1800,7 @@ fn report(
 
     // A rename is paired before the filter is asked, because the filter
     // is about the two names and the pair is one change: see `joined`.
-    if (record.renamed()) {
-        const halves = try pairable.sorted(f.gpa, asking);
-        if (try halves.partnerOf(record, at + 1, asking)) |partner_at| {
-            pairable.used[partner_at] = true;
-            const partner = pairable.records[partner_at];
-            const arrived = (try records.arrived(partner, record, asking)) orelse return f.incomplete(io, batch, stream);
-            if (arrived) {
-                try f.joined(io, batch, stream, partner.path, record.path, partner.target());
-            } else {
-                try f.joined(io, batch, stream, record.path, partner.path, record.target());
-            }
-            try f.recount(io, batch, record.path, .unchanged, stream);
-            try f.recount(io, batch, partner.path, .unchanged, stream);
-            return;
-        }
-        // No partner in this delivery. On a name the filter excludes,
-        // the half says nothing the caller asked about: were its partner
-        // in the next delivery, that half would be read alone as the
-        // rename in or out it would have been paired into. It is not
-        // held, where it would push out a half that is worth waiting on.
-        if (try stream.filter.excludes(io, stream.root, record.path)) {
-            trace.log("fsevents drop filtered unpaired path={s}", .{record.path});
-            return batch.leaveOut(f.gpa, io, record.id, record.path, .renamed);
-        }
-        // It may be in the next one, so the decision waits: calling it
-        // now would turn one `renamed` into a removal and a creation on
-        // a backend that pairs them.
-        try f.hold(io, batch, record);
-        return;
-    }
+    if (record.renamed()) return f.pairOrHold(io, batch, pairable, at, stream, asking);
 
     // The kernel walked the tree whatever the filter says; what the
     // filter can still do is keep the event from the caller.
@@ -1838,6 +1814,47 @@ fn report(
     }
 
     try f.reportLooked(io, batch, record, stream, since == .gone);
+}
+
+/// Reports one half of a rename: with its partner when the delivery has it,
+/// and held for the next delivery when not.
+fn pairOrHold(
+    f: *FsEvents,
+    io: Io,
+    batch: *Batch,
+    pairable: *Pairable,
+    at: usize,
+    stream: *Stream,
+    asking: Asking,
+) contract.PollError!void {
+    const record = pairable.records[at];
+    const halves = try pairable.sorted(f.gpa, asking);
+    if (try halves.partnerOf(record, at + 1, asking)) |partner_at| {
+        pairable.used[partner_at] = true;
+        const partner = pairable.records[partner_at];
+        const arrived = (try records.arrived(partner, record, asking)) orelse return f.incomplete(io, batch, stream);
+        if (arrived) {
+            try f.joined(io, batch, stream, partner.path, record.path, partner.target());
+        } else {
+            try f.joined(io, batch, stream, record.path, partner.path, record.target());
+        }
+        try f.recount(io, batch, record.path, .unchanged, stream);
+        try f.recount(io, batch, partner.path, .unchanged, stream);
+        return;
+    }
+    // No partner in this delivery. On a name the filter excludes,
+    // the half says nothing the caller asked about: were its partner
+    // in the next delivery, that half would be read alone as the
+    // rename in or out it would have been paired into. It is not
+    // held, where it would push out a half that is worth waiting on.
+    if (try stream.filter.excludes(io, stream.root, record.path)) {
+        trace.log("fsevents drop filtered unpaired path={s}", .{record.path});
+        return batch.leaveOut(f.gpa, io, record.id, record.path, .renamed);
+    }
+    // It may be in the next one, so the decision waits: calling it
+    // now would turn one `renamed` into a removal and a creation on
+    // a backend that pairs them.
+    try f.hold(io, batch, record);
 }
 
 /// Says what became of a watched file whose directory was moved, or came to be
@@ -2303,7 +2320,7 @@ fn resolveHeld(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 /// Reports a half that never found its partner: the path was renamed
 /// out of the watch, or renamed and then deleted, and what is left is
 /// the removal or the creation the other backends would give. A half on
-/// a name the filter excludes is never held -- see `report`.
+/// a name the filter excludes is never held -- see `pairOrHold`.
 fn reportHalf(f: *FsEvents, io: Io, batch: *Batch, half: records.Half) contract.PollError!void {
     const stream = f.streams.get(half.id) orelse return;
     trace.log("fsevents unpaired renamed path={s}", .{half.path});
