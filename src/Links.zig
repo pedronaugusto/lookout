@@ -904,6 +904,7 @@ test "a link that changes as often as it is followed is followed once by each lo
         /// How often it still changes, so that a look with no end has one.
         changes: usize = 0,
         now: usize = 0,
+        made: bool = false,
 
         const Self = @This();
         const targets = [_][]const u8{ "one", "two" };
@@ -915,11 +916,13 @@ test "a link that changes as often as it is followed is followed once by each lo
             s.now = 1 - s.now;
             const target = try std.Io.Dir.path.join(testing.allocator, &.{ s.base, targets[s.now] });
             defer testing.allocator.free(target);
-            s.dir.deleteFile(testing.io, "root/link") catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
+            // A link to a directory is a directory to Windows, which removes
+            // it as one. The first time there is none.
+            if (s.made) {
+                if (builtin.target.os.tag == .windows) try s.dir.deleteDir(testing.io, "root/link") else try s.dir.deleteFile(testing.io, "root/link");
+            }
             try s.dir.symLink(testing.io, target, "root/link", .{ .is_directory = true });
+            s.made = true;
         }
 
         fn issue(h: *Host) Host.IssueError!WatchId {

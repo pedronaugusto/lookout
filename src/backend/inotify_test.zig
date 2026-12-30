@@ -1750,14 +1750,21 @@ test "a file that loses its name while it is open ends every watch on it, metada
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    // Two names of one file, which the kernel has one descriptor for.
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
-    const file = try tmp.dir.realPathFileAlloc(io, "a.txt", gpa);
-    defer gpa.free(file);
+    try tmp.dir.hardLink("a.txt", tmp.dir, "b.txt", io, .{});
+    const a = try below(root, "a.txt");
+    defer gpa.free(a);
+    const b = try below(root, "b.txt");
+    defer gpa.free(b);
+    const files = [_][]const u8{ a, b };
     var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .inotify, .kinds = .{ .attributes = false } });
     defer watcher.deinit(io);
-    const ids = [_]lookout.WatchId{ try watcher.add(io, file, .{}), try watcher.add(io, file, .{}) };
-    // Told of the same removal by the directory, which is not what is asked.
-    const root = std.Io.Dir.path.dirname(file).?;
+    var ids: [files.len]lookout.WatchId = undefined;
+    for (files, &ids) |file, *id| id.* = try watcher.add(io, file, .{});
+    // Told of the same removals by the directory, which is not what is asked.
     _ = try watcher.add(io, root, .{ .recursive = true });
     try wait.drain(&watcher, io);
 
@@ -1766,15 +1773,17 @@ test "a file that loses its name while it is open ends every watch on it, metada
     const held = try tmp.dir.openFile(io, "a.txt", .{});
     defer held.close(io);
     try tmp.dir.setFilePermissions(io, "a.txt", .fromMode(0o600), .{});
-    try tmp.dir.deleteFile(io, "a.txt");
-    var ended: [ids.len]bool = @splat(false);
+    for ([_][]const u8{ "a.txt", "b.txt" }) |name| try tmp.dir.deleteFile(io, name);
+    var ended: [files.len]bool = @splat(false);
     var pace: wait.Pace = try .start(&watcher);
     defer pace.end();
     while (try pace.until(std.mem.allEqual(bool, &ended, true))) {
         for (try pace.poll(io, ms(200))) |event| {
             try testing.expect(event.kind != .attributes);
-            if (event.kind != .removed or !std.mem.eql(u8, event.path, file)) continue;
-            for (ids, &ended) |id, *over| over.* = over.* or event.id == id;
+            if (event.kind != .removed) continue;
+            for (files, ids, &ended) |file, id, *over| {
+                if (event.id == id and std.mem.eql(u8, event.path, file)) over.* = true;
+            }
         }
     }
     try wait.seen(&watcher, std.mem.allEqual(bool, &ended, true));

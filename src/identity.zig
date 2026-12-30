@@ -243,7 +243,7 @@ fn directoryPath(io: std.Io, path: []const u8) []const u8 {
     return if (stat.kind == .directory) path else std.Io.Dir.path.dirname(path) orelse path;
 }
 
-test "a name longer than any is not there, and never reaches a stat" {
+test "a name longer than any is not there, and is not asked of a call that has no error for it" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -253,10 +253,13 @@ test "a name longer than any is not there, and never reaches a stat" {
     const past: [256]u8 = @splat('n');
     const long = try std.Io.Dir.path.join(gpa, &.{ here, &past });
     defer gpa.free(long);
-    // A stat would be a cancel.
-    const faults = try @import("shakedown").FaultIo.init(gpa, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }} });
+    // The call that has none would be a cancel: see `look`.
+    const windows = builtin.target.os.tag == .windows;
+    const faults = try @import("shakedown").FaultIo.init(gpa, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = if (windows) .dirAccess else .dirStatFile, .n = 1 } }, .fault = .cancel }} });
     defer faults.deinit();
     try std.testing.expect(!try exists(faults.io(), long));
-    try std.testing.expectError(error.Canceled, exists(faults.io(), here));
+    // One that is there is asked of the stat in the end, and of nothing else
+    // on Windows.
+    if (windows) try std.testing.expect(try exists(faults.io(), here)) else try std.testing.expectError(error.Canceled, exists(faults.io(), here));
     try std.testing.expectEqualStrings(here, (try existingPrefix(io, long)).?);
 }
