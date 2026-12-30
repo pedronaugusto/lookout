@@ -1905,6 +1905,8 @@ test "a change to the ignore files of a watch that is over is let go by" {
 const Image = struct {
     file: []const u8,
     device: ?[]const u8 = null,
+    /// Where it is mounted: the caller's, for as long as it is.
+    at: []const u8 = "",
 
     fn init(gpa: std.mem.Allocator, io: Io, dir: []const u8, name: []const u8) !Image {
         const file = try std.Io.Dir.path.join(gpa, &.{ dir, name });
@@ -1914,7 +1916,7 @@ const Image = struct {
             if (run(gpa, io, &.{ "/usr/bin/hdiutil", "create", "-size", "4m", "-fs", "HFS+", "-volname", name, "-quiet", file })) |said| {
                 gpa.free(said);
                 return .{ .file = file };
-            } else |err| if (err != error.CommandFailed) return err;
+            } else |err| if (err != error.CommandFailed and err != error.DeviceBusy) return err;
             try io.sleep(ms(200).duration.raw, .awake);
         }
         return error.CommandFailed;
@@ -1926,33 +1928,91 @@ const Image = struct {
         var words = std.mem.tokenizeAny(u8, said, " \t\n");
         while (words.next()) |word| if (std.mem.startsWith(u8, word, "/dev/disk")) {
             image.device = try gpa.dupe(u8, word);
+            image.at = at;
             return;
         };
         return error.NoDevice;
     }
 
-    /// Not forced: whoever has something open on it is in the way.
+    /// Not forced: whoever has something open on it is in the way. If that is
+    /// this process, the watcher or the test keeps what it should not, and it
+    /// fails at once. If not, it is the system, which looks into a volume that
+    /// was just mounted, and is done with it in a while. A volume that asks
+    /// Spotlight to stay away (`.metadata_never_index`) can say so only once
+    /// it is mounted, and to nobody else who looks.
     fn detach(image: *Image, gpa: std.mem.Allocator, io: Io) !void {
-        const said = try run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", image.device.? });
-        gpa.free(said);
-        gpa.free(image.device.?);
+        const device = image.device.?;
+        const start: Io.Timestamp = .now(io, .awake);
+        while (true) {
+            if (run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", device })) |said| {
+                gpa.free(said);
+                break;
+            } else |err| {
+                // It can go after the command stopped waiting for it to.
+                if (!try identity.exists(io, device)) break;
+                if (err != error.DeviceBusy) return err;
+            }
+            var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (try heldHere(io, image.at, &buffer)) |path| {
+                std.debug.print("this process has {s} open\n", .{path});
+                return error.HeldByThisProcess;
+            }
+            if (start.durationTo(.now(io, .awake)).toMilliseconds() > 10_000) return error.DeviceBusy;
+            try io.sleep(ms(200).duration.raw, .awake);
+        }
+        gpa.free(device);
         image.device = null;
     }
 
     fn deinit(image: *Image, gpa: std.mem.Allocator, io: Io) void {
         if (image.device) |device| {
-            if (run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", "-force", device })) |said| gpa.free(said) else |err| std.debug.print("{s} is still attached: {t}\n", .{ device, err });
+            if (run(gpa, io, &.{ "/usr/bin/hdiutil", "detach", "-force", device })) |said| gpa.free(said) else |err| std.debug.print("{s} was not detached: {t}\n", .{ device, err });
             gpa.free(device);
         }
         gpa.free(image.file);
     }
 
+    /// The path of something this process has open on the volume mounted at
+    /// `at`, or null where it has nothing, or nothing is mounted there.
+    fn heldHere(io: Io, at: []const u8, buffer: *[std.Io.Dir.max_path_bytes]u8) !?[]const u8 {
+        const volume = try deviceOf(io, at);
+        if (volume == try deviceOf(io, std.Io.Dir.path.dirname(at).?)) return null;
+        var descriptors = try std.Io.Dir.openDirAbsolute(io, "/dev/fd", .{ .iterate = true });
+        defer descriptors.close(io);
+        var it = descriptors.iterate();
+        while (try it.next(io)) |entry| {
+            const fd = std.fmt.parseInt(std.c.fd_t, entry.name, 10) catch |err| switch (err) {
+                // No descriptor is called that.
+                error.InvalidCharacter, error.Overflow => continue,
+            };
+            var stat: std.c.Stat = undefined;
+            if (std.c.fstat(fd, &stat) != 0 or stat.dev != volume) continue;
+            buffer.* = @splat(0);
+            if (std.c.fcntl(fd, std.c.F.GETPATH, buffer) != 0) return "something without a name";
+            return std.mem.sliceTo(buffer, 0);
+        }
+        return null;
+    }
+
+    /// The device of the volume that the directory `path` is on.
+    fn deviceOf(io: Io, path: []const u8) !std.c.dev_t {
+        var dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+        defer dir.close(io);
+        var stat: std.c.Stat = undefined;
+        if (std.c.fstat(dir.handle, &stat) != 0) return error.Unexpected;
+        return stat.dev;
+    }
+
+    /// What the command answers. Its words and its status are printed where it
+    /// fails; `error.DeviceBusy` is hdiutil's status for a volume in use.
     fn run(gpa: std.mem.Allocator, io: Io, argv: []const []const u8) ![]u8 {
         const result = try std.process.run(gpa, io, .{ .argv = argv });
         defer gpa.free(result.stderr);
-        errdefer gpa.free(result.stdout);
-        if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
-        return result.stdout;
+        if (result.term == .exited and result.term.exited == 0) return result.stdout;
+        defer gpa.free(result.stdout);
+        std.debug.print("{s} {s}: {any}\n{s}{s}", .{ argv[0], argv[1], result.term, result.stdout, result.stderr });
+        const busy = @backingInt(std.c.E.BUSY);
+        return if (result.term == .exited and result.term.exited == busy) error.DeviceBusy else error.CommandFailed;
     }
 };
 
@@ -2051,6 +2111,14 @@ test "a volume that comes or goes is told by the watches it means something to, 
     try tmp.dir.writeFile(io, .{ .sub_path = "place/w/file", .data = "x" });
     const own = try at(a, place, "w");
     const file = try at(a, own, "file");
+    // What `Image.detach` knows this process to be in its way by.
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try testing.expect(try Image.heldHere(io, place, &buffer) == null);
+    {
+        const held = try tmp.dir.openFile(io, "place/w/file", .{});
+        defer held.close(io);
+        try testing.expectEqualStrings(file, (try Image.heldHere(io, place, &buffer)).?);
+    }
     for ([_]bool{ false, true }) |taken| {
         const ids = [_]WatchId{
             try wait.add(&watcher, io, own, .{ .recursive = true }),
