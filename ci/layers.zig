@@ -23,7 +23,6 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/Filter.zig",
     } },
     .{ .name = "path policy", .patterns = &.{
-        "src/Budget.zig",
         "src/CompiledFilter.zig",
     } },
     .{ .name = "event contracts", .patterns = &.{
@@ -51,6 +50,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/ChangeLog.zig",
     } },
     .{ .name = "watch trees", .patterns = &.{
+        "src/Budget.zig",
         "src/Links.zig",
         "src/Tree.zig",
     } },
@@ -100,7 +100,6 @@ pub const required = [_][]const u8{
     "src/path/tree.zig",
     "src/trace.zig",
     "src/walk.zig",
-    "src/Budget.zig",
     "src/IgnoreState.zig",
     "src/Filter.zig",
     "src/CompiledFilter.zig",
@@ -117,6 +116,7 @@ pub const required = [_][]const u8{
     "src/options.zig",
     "src/Batch.zig",
     "src/ChangeLog.zig",
+    "src/Budget.zig",
     "src/Links.zig",
     "src/Tree.zig",
     "src/watch_contract.zig",
@@ -131,11 +131,12 @@ pub const required = [_][]const u8{
 };
 
 /// Tokens only their owners may spell: each backend alone speaks to its
-/// kernel interface.
+/// kernel interface. The notice of a mount, which FSEvents does not give,
+/// comes by a kernel queue alone, and `Mounts.zig` has one for it.
 pub const owned: []const gantry.rules.TokenRule = &.{
     .{ .name = "inotify backend", .tokens = &.{ "inotify_init1", "inotify_add_watch", "inotify_rm_watch" }, .owners = &.{ "src/backend/Inotify.zig", "src/backend/inotify/**" } },
     .{ .name = "fsevents backend", .tokens = &.{ "FSEventStreamCreate", "FSEventStreamStart" }, .owners = &.{ "src/backend/FsEvents.zig", "src/backend/fsevents/**" } },
-    .{ .name = "kqueue backend", .tokens = &.{"kevent"}, .owners = &.{"src/backend/Kqueue.zig"} },
+    .{ .name = "kqueue backend", .tokens = &.{"kevent"}, .owners = &.{ "src/backend/Kqueue.zig", "src/backend/fsevents/Mounts.zig" } },
     .{ .name = "windows backend", .tokens = &.{ "ReadDirectoryChangesW", "CreateFileW" }, .owners = &.{ "src/backend/Windows.zig", "src/backend/windows/**" } },
     .{ .name = "windows backend", .kind = .string, .tokens = &.{"kernel32"}, .owners = &.{ "src/backend/Windows.zig", "src/backend/windows/**", "src/filesystem.zig", "src/identity.zig" } },
     // A test double is a shakedown `Clock`, `FaultIo`, `Layer` or allocator

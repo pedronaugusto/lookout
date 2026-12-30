@@ -31,7 +31,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  watcher            Watcher: the set of watches, their ids, poll, wake, pending watches
  platform backends  FsEvents, Kqueue, Inotify, Windows, Poll, and which of them a target has
  operation contracts  the results watcher and backends share
- watch trees        Tree (a registration per node), Links (followed symbolic links)
+ watch trees        Tree (a registration per node), Links (followed symbolic links), Budget (entries per directory)
  history            ChangeLog: what `poll` handed out, for `since` and `sync`
  batching           Batch: the events of one window, coalescing, holds, the ceiling
  configuration      Options, AddOptions
@@ -39,7 +39,7 @@ From the top, as `ci/layers.zig` lists them from the bottom:
  baseline storage   the versioned, checksummed file format
  records            Snapshot (a directory's listing), checkpoint records, FSEvents records
  event contracts    Kind, Event, WatchId, Backend and the predicates
- path policy        Budget (entries per directory), CompiledFilter
+ path policy        CompiledFilter
  primitives         timing, path, path tree, walk, buffer sizing, filesystem facts, name identity, Filter, trace
 ```
 
