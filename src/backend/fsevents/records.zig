@@ -383,31 +383,28 @@ pub const Pairing = struct {
     /// A half taken back, and where its partner was.
     pub const Taken = struct {
         half: Half,
-        /// Where in the delivery the partner was, or `null` when it was
-        /// not there at all: the path was renamed out of the watch, or
-        /// renamed and then deleted, and the half is on its own.
-        partner: ?usize,
+        /// Where in the delivery the partner was.
+        partner: usize,
     };
 
     /// Takes the held half back, with the partner this delivery brought
-    /// for it, and strikes that partner off. `null` when nothing was
-    /// held.
+    /// for it, and strikes that partner off. `null` when nothing was held,
+    /// and when the partner is not here: the half stays held, since other
+    /// changes may stand between the two.
     ///
-    /// The half comes back either way, because the caller has it to
-    /// report and its path to free. A cancel while looking leaves the half
-    /// held and nothing struck off.
+    /// The caller has the half to report and its path to free. A cancel
+    /// while looking leaves the half held and nothing struck off.
     pub fn take(p: *Pairing, halves: *Halves, used: []bool, ctx: anytype) Io.Cancelable!?Taken {
         const half = p.held orelse return null;
         assert(halves.used.ptr == used.ptr, "halves.used.ptr == used.ptr");
-        const partner = try halves.partnerOf(half.record(), 0, ctx);
+        const at = try halves.partnerOf(half.record(), 0, ctx) orelse return null;
         p.held = null;
-        const at = partner orelse return .{ .half = half, .partner = null };
         used[at] = true;
         return .{ .half = half, .partner = at };
     }
 
     /// Carries `half` to the next delivery, and gives back whatever was
-    /// already carried -- which has waited as long as it is going to.
+    /// already carried: there is one place.
     pub fn carry(p: *Pairing, half: Half) ?Half {
         const stale = p.held;
         p.held = half;
@@ -637,7 +634,7 @@ test "a half waits for the delivery that brings its partner" {
     var halves: Halves = try .init(testing.allocator, records, &used, fake);
     defer halves.deinit(testing.allocator);
     const taken = (try pairing.take(&halves, &used, fake)).?;
-    try expect.equal(@as(?usize, 0), taken.partner);
+    try expect.equal(@as(usize, 0), taken.partner);
     try testing.expect(used[0]);
     try expect.equal(@as(?Half, null), pairing.held);
     try expect.equal(@as(?Pairing.Taken, null), try pairing.take(&halves, &used, fake));
@@ -660,7 +657,7 @@ test "a cancel while looking for a held half's partner leaves it held" {
     try expect.failure(error.Canceled, pairs(made(1, flag.item_renamed, "/a/old"), records[0], Fake{ .present = &.{}, .canceled = true }));
 }
 
-test "a half whose partner never comes is given back alone" {
+test "a half waits on through a delivery without its partner" {
     const fake: Fake = .{ .present = &.{} };
     var pairing: Pairing = .{};
 
@@ -671,9 +668,9 @@ test "a half whose partner never comes is given back alone" {
     var used = [_]bool{false};
     var halves: Halves = try .init(testing.allocator, records, &used, fake);
     defer halves.deinit(testing.allocator);
-    const taken = (try pairing.take(&halves, &used, fake)).?;
-    try expect.equal(@as(?usize, null), taken.partner);
-    try testing.expectEqualStrings("/a/old", taken.half.path);
+    try expect.equal(@as(?Pairing.Taken, null), try pairing.take(&halves, &used, fake));
+    try testing.expect(!used[0]);
+    try testing.expectEqualStrings("/a/old", pairing.held.?.path);
 }
 
 test "volume-relative records retain their absolute namespace and event identity" {

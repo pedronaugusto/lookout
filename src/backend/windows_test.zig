@@ -8,6 +8,7 @@ const lookout = @import("../lookout.zig");
 const identity = @import("../identity.zig");
 const ms = @import("../testing/timeout.zig").ms;
 const Target = lookout.Target;
+const records = @import("windows/records.zig");
 
 const builtin = @import("builtin");
 
@@ -390,6 +391,52 @@ test "a watch on a file tells its removal once, and then that its directory went
         try wait.seen(&watcher, said);
     }
     try expect.equal(@as(usize, 0), watcher.stats().registrations);
+}
+
+test "a rename cut between two reads is one rename, also where the first read has another change" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "before", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .windows });
+    defer watcher.deinit(io);
+    const id = try watcher.add(io, root, .{});
+    try wait.drain(&watcher, io);
+
+    // The read that ends on the old name is made here. The rename itself is
+    // the kernel's, which gives the new name to the read posted next.
+    const watch = try watcher.impl.windows.takeBackForTest(io, id);
+    try tmp.dir.rename("before", tmp.dir, "after", io);
+    const layout: records.Layout = if (watch.extended != null) .extended else .plain;
+    const first = records.encode(watch.buffer, layout, .{
+        .action = records.Action.modified,
+        .name = std.mem.sliceAsBytes(std.unicode.wtf8ToWtf16LeStringLiteral("other")),
+    }, false);
+    const second = records.encode(watch.buffer[first..], layout, .{
+        .action = records.Action.renamed_old_name,
+        .name = std.mem.sliceAsBytes(std.unicode.wtf8ToWtf16LeStringLiteral("before")),
+    }, true);
+    watch.completion = .{ .transferred = @intCast(first + second), .failure = null };
+
+    var renamed = false;
+    var pace: wait.Pace = try .start(&watcher);
+    defer pace.end();
+    while (try pace.until(renamed)) {
+        for (try pace.poll(io, ms(200))) |event| {
+            try testing.expect(event.kind != .removed and event.kind != .created);
+            if (event.kind != .renamed) continue;
+            try testing.expectEqualStrings("before", std.Io.Dir.path.basename(event.from.?));
+            try testing.expectEqualStrings("after", std.Io.Dir.path.basename(event.path));
+            renamed = true;
+        }
+    }
+    try wait.seen(&watcher, renamed);
 }
 
 test "a watch outlives the thread that added it" {

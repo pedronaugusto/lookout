@@ -316,7 +316,13 @@ the next wait one early return that the loop absorbs.
   excluded temporary and renaming it over a watched name is `created`, and an
   event never names an excluded path. FSEvents records carry no identity: two
   halves are one rename there unless the file at the new name is known not to
-  be the one last seen at the old.
+  be the one last seen at the old. Where the system has delivered one half
+  alone, it is asked for the rest, and that half is told as a removal or a
+  creation once a fixed moment is over, whatever the system answered: that it
+  has nothing more says nothing of what is on its way. A rename whose second
+  half comes later still is told as both. A watch waits for one
+  half at a time: where a second comes alone meanwhile, the first is `removed`
+  or `created` by itself.
 
 ### Trees, links and filters
 

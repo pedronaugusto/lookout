@@ -76,6 +76,9 @@ gpa: Allocator,
 core_services: *const CoreServices,
 /// The serial queue every stream delivers on.
 queue: c.dispatch_queue_t,
+/// The serial queue fseventsd is asked on for what a window holds back. See
+/// `hurry`.
+asking: c.dispatch_queue_t,
 /// What is mounted where, and the kernel's word that it changed, which it
 /// says on `queue` and through the sink's wake.
 mounts: Mounts,
@@ -115,13 +118,12 @@ paths: *CheckpointPaths,
 /// that what is below a path is found without reading all of `known`. A
 /// directory is here while a path in it is known, whether it is itself or not.
 folders: PathTree(Folder) = .empty,
-/// The half of a rename whose partner has not been delivered yet. The
-/// path it holds is owned here -- see `records.Half`.
-pairing: records.Pairing,
 /// FSEvents' coalescing window, in seconds. The stream takes the same
 /// window as `@import("../options.zig").Options.latency`; `NoDefer` still makes its
 /// first event immediate.
 stream_latency: f64,
+/// How many halves have been held. See `awaitPartners`.
+halves_held: u64 = 0,
 /// The seeding walks still under way, by watch. `add` starts the stream
 /// and returns; what the watch is to know is walked by `wait`, a slice
 /// at a time between deliveries. See `seedSlice`.
@@ -253,13 +255,12 @@ const bounds: buffer.Bounds = .{
     .default = .fromRaw(4 * 1024 * 1024),
 };
 
-/// How long a delivery whose rename is missing its partner is waited
-/// for before the half is reported on its own, and how many times.
+/// How long the other half of a rename has to come, each of the two times
+/// fseventsd is asked for it, and how many halves in a row are waited for. See
+/// `awaitPartners`.
 ///
-/// Paid only while a half is actually held, which is rare: FSEvents
-/// puts both halves in one delivery unless a burst was long enough to
-/// split them, and its own coalescing window is about ten milliseconds,
-/// so the partner is either in the next delivery or nowhere.
+/// Paid only while a half is held: for a rename whose halves came in two
+/// deliveries, and for an entry moved into the watch or out of it.
 const grace_ms = 25;
 const grace_rounds = 4;
 
@@ -400,6 +401,17 @@ pub const Stream = struct {
     /// saving the work -- see `lookout.prunesIgnored`.
     filter: CompiledFilter,
     identity_override: ?name_policy.Policy = null,
+    /// The half of a rename whose partner has not been delivered yet. Each
+    /// stream has its own: the partner comes on the stream the half came on,
+    /// and one of another watch says nothing of it. The path is owned here --
+    /// see `records.Half`.
+    pairing: records.Pairing = .{},
+    /// The functions `ask` calls, for it runs on a queue and has the stream
+    /// alone.
+    core_services: *const CoreServices,
+    /// Whether fseventsd is being asked for what this stream's window holds
+    /// back. See `hurry`.
+    asked: aegis.Atomic(Asked) = .init(.idle),
     /// Greatest record id fully reported into Batch for this stream.
     cursor: u64,
     resume_index: ?usize,
@@ -431,6 +443,8 @@ pub const Stream = struct {
 
     /// Whether the fields a delivery reads are written. See `published`.
     const Publication = enum(u8) { unpublished, published };
+
+    const Asked = enum(u8) { idle, asking };
 
     const Scope = enum {
         /// Everything under `root`.
@@ -529,6 +543,9 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!FsEvent
         return error.SystemResources;
 
     errdefer std.c.dispatch.release(queue.as_object());
+    const asking = std.c.dispatch.queue_create("dev.lookout.fsevents.asking", null) orelse
+        return error.SystemResources;
+    errdefer std.c.dispatch.release(asking.as_object());
     var restarting: ?Checkpoint = if (options.checkpoint) |checkpoint|
         .{ .state = try checkpoint_format.copy(gpa, checkpoint.state.value) }
     else
@@ -544,6 +561,7 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!FsEvent
         .gpa = gpa,
         .core_services = core_services,
         .queue = queue,
+        .asking = asking,
         .sink = sink,
         .mounts = mounts,
         .streams = .empty,
@@ -553,7 +571,6 @@ pub fn init(gpa: Allocator, io: Io, options: Options) contract.InitError!FsEvent
         .resume_used = resume_used,
         .paths = paths,
         .known = .empty,
-        .pairing = .{},
         .stream_latency = latencySeconds(milliseconds(options.latency)),
     };
 }
@@ -577,8 +594,8 @@ pub fn deinit(f: *FsEvents, io: Io) void {
     f.known.deinit(f.gpa);
     f.folders.deinit(f.gpa);
     f.paths.release();
-    if (f.pairing.held) |half| f.gpa.free(half.path);
     f.mounts.deinit(f.gpa);
+    std.c.dispatch.release(f.asking.as_object());
     std.c.dispatch.release(f.queue.as_object());
     // Through `io`: a reactor runtime keeps what it knows of a descriptor
     // it has waited on until it is told the descriptor is gone.
@@ -627,9 +644,7 @@ pub fn capture(f: *const FsEvents, gpa: Allocator, batch: *const Batch, include_
         const changes = try batch.capture(gpa, root.id, include_ready);
         errdefer gpa.free(changes);
         var half: ?checkpoint_format.Half = null;
-        if (f.pairing.held) |held| {
-            if (held.id == root.id) half = .{ .path = held.path, .flags = held.flags, .event = held.event };
-        }
+        if (stream.pairing.held) |held| half = .{ .path = held.path, .flags = held.flags, .event = held.event };
         const paths = try f.paths.snapshot(gpa, root.id, root.path);
         errdefer paths.release();
         const cursor = stream.cursor;
@@ -778,9 +793,9 @@ pub fn addFor(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requested
         }
         for (saved.changes) |change| try restoreChange(f.gpa, io, batch, stream, change);
         if (saved.half) |half| if (try stream.keeps(io, half.path)) {
-            try f.resolveHeld(io, batch);
+            try f.resolveHalf(io, batch, id);
             const owned = try f.gpa.dupe(u8, half.path);
-            f.pairing.held = .{ .id = id, .path = owned, .flags = half.flags, .event = half.event };
+            f.streams.get(id).?.pairing.held = .{ .id = id, .path = owned, .flags = half.flags, .event = half.event };
         };
         stream.before = before;
         f.resume_used[index] = true;
@@ -895,6 +910,7 @@ fn startStream(f: *FsEvents, io: Io, id: WatchId, abs_path: []const u8, requeste
     stream.* = .{
         .id = id,
         .sink = f.sink,
+        .core_services = cs,
         .ref = undefined,
         .volume = volume,
         .persistent = !force_live and volume.identity != null,
@@ -986,6 +1002,8 @@ fn useLiveStream(f: *FsEvents, io: Io, id: WatchId) contract.AddError!void {
     next.told_gone = old.told_gone;
     // What the old stream had yet to deliver is told by neither.
     try f.rewalk(io, old, old.root);
+    next.pairing = old.pairing;
+    old.pairing = .{};
     f.streams.getPtr(id).?.* = next;
     f.destroy(old);
 }
@@ -1072,12 +1090,6 @@ pub fn remove(f: *FsEvents, io: Io, id: WatchId) void {
     // destroy waits for callbacks already running. Only then can the
     // old stream's records be removed without another callback putting
     // them back under the id a pending promotion will reuse.
-    if (f.pairing.held) |half| {
-        if (half.id == id) {
-            f.gpa.free(half.path);
-            f.pairing.held = null;
-        }
-    }
     f.staging.shrinkRetainingCapacity(withoutStream(f.staging.items, id));
     var held = f.sink.delivery.acquire();
     defer held.deinit();
@@ -1181,6 +1193,10 @@ fn destroy(f: *FsEvents, stream: *Stream) void {
     trace.log("fsevents stop watch={d} root={s} streams={d}", .{
         stream.id.raw(), stream.root, f.streams.count(),
     });
+    // The stream is asked for nothing once it is stopped: what `hurry` put on
+    // the queue has run by then, and only the caller's thread puts more. This
+    // waits for fseventsd's answer, as stopping the stream does.
+    std.c.dispatch.sync_f(f.asking, null, settled);
     // Stop, invalidate, release, in that order and with nothing between.
     // `FSEventStreamInvalidate` is what unschedules the stream from the
     // queue, and it requires the stream to still be scheduled: calling
@@ -1201,6 +1217,7 @@ fn destroy(f: *FsEvents, stream: *Stream) void {
     stream.volume.deinit(f.gpa);
     if (stream.before) |*before| before.deinit(f.gpa);
     if (stream.mount) |mount| f.gpa.free(mount);
+    if (stream.pairing.held) |half| f.gpa.free(half.path);
     f.gpa.free(stream.root);
     stream.filter.deinit();
     f.gpa.destroy(stream);
@@ -1272,25 +1289,8 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
 
     while (true) {
         try f.drain(io, batch);
-        if (batch.revision != before or f.pairing.held != null) {
-            // A rename with no partner yet is worth waiting a moment
-            // for: the other half is on its way if the burst was simply
-            // longer than one delivery, and deciding now would turn one
-            // `renamed` into a removal and a creation.
-            var woken = false;
-            var round: usize = 0;
-            while (f.pairing.held != null and round < grace_rounds) : (round += 1) {
-                switch (try f.arrival(io, wakeup, timing.within(grace_ms), protection)) {
-                    .delivery => try f.drain(io, batch),
-                    .quiet => break,
-                    // The wake is consumed by the wait that saw it, so
-                    // it has to end this one too.
-                    .woken => {
-                        woken = true;
-                        break;
-                    },
-                }
-            }
+        if (batch.revision != before or f.holdsHalf()) {
+            const woken = try f.awaitPartners(io, batch, wakeup, protection);
             // A half alone, its partner not come within the grace, is
             // decided now rather than when the next delivery happens to
             // arrive, which a wait with no deadline could make never: a
@@ -1313,6 +1313,71 @@ fn collect(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io
             .quiet => if (!walking or timing.expired(io, until)) return,
         }
     }
+}
+
+/// Reads on while a rename has only its first half: deciding at once would
+/// turn one `renamed` into a removal and a creation. True when `wakeup` ended
+/// it, which the wait that saw it has consumed.
+///
+/// A stream's first delivery after a quiet moment comes at once, and the next
+/// when its window is over: a rename cut between the two has its other half
+/// held back for all of `Options.latency`. fseventsd is asked for it instead
+/// (`hurry`), as the half is held, and once more when it did not come, for what
+/// fseventsd had not read from the kernel the first time. The partner ends
+/// the wait, or a record the half must be told before (`tellBefore`), or the
+/// clock. An answer does not: that nothing more is queued does not say that
+/// nothing is on its way, for fseventsd can be later than that with the second
+/// half. One later than the clock is told by itself.
+fn awaitPartners(f: *FsEvents, io: Io, batch: *Batch, wakeup: *reactor.Wake, protection: Io.CancelProtection) contract.PollError!bool {
+    for (0..grace_rounds) |_| {
+        const held = f.halves_held;
+        for (0..2) |_| {
+            for (f.streams.values()) |stream| if (stream.pairing.held != null) f.hurry(stream);
+            const until = timing.within(grace_ms).toDeadline(io);
+            while (f.holdsHalf()) {
+                switch (try f.arrival(io, wakeup, until, protection)) {
+                    .delivery => try f.drain(io, batch),
+                    .quiet => break,
+                    .woken => return true,
+                }
+            } else return false;
+        }
+        // One held meanwhile, of a later rename cut in its turn, is waited for
+        // as long as the first was.
+        if (f.halves_held == held) return false;
+    }
+    return false;
+}
+
+/// Whether a stream holds a half of a rename.
+fn holdsHalf(f: *const FsEvents) bool {
+    for (f.streams.values()) |stream| if (stream.pairing.held != null) return true;
+    return false;
+}
+
+/// Has fseventsd asked to deliver now what `stream`'s window holds back.
+///
+/// The polling thread calls this, and nothing else does. What asks is a
+/// message to fseventsd and its answer, with no bound of its own: it is made
+/// on `asking`, under no lock, so that an fseventsd that does not answer holds
+/// up that queue and no `poll`. Not on `queue`, where the deliveries asked for
+/// arrive. One call at a time for each stream, however many halves it held.
+fn hurry(f: *FsEvents, stream: *Stream) void {
+    if (stream.asked.load(.monotonic) == .asking) return;
+    trace.log("fsevents ask watch={d}", .{stream.id.raw()});
+    stream.asked.store(.asking, .monotonic);
+    std.c.dispatch.async_f(f.asking, stream, ask);
+}
+
+/// What `hurry` puts on the queue. The stream is there and started: `destroy`
+/// waits for this queue before it stops one.
+fn ask(context: ?*anyopaque) callconv(.c) void {
+    // the context dispatch_async_f was handed in `hurry`: the Stream
+    const stream: *Stream = @ptrCast(@alignCast(context.?));
+    // The last event id it has queued, which decides nothing: see
+    // `awaitPartners`.
+    _ = stream.core_services.FSEventStreamFlushAsync(stream.ref);
+    stream.asked.store(.idle, .monotonic);
 }
 
 /// What ended a wait on the arrival wake.
@@ -1402,17 +1467,21 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
     @memset(used, false);
 
     // What pairing finds at each path, for this delivery and no longer. The
-    // paths it asks about are those of renamed records and of the half held
-    // from the last drain.
+    // paths it asks about are those of renamed records and of the halves held
+    // from the drains before.
     var looked: Looked = .empty;
     defer looked.deinit(f.gpa);
-    try looked.ensureTotalCapacity(f.gpa, halves + @intFromBool(f.pairing.held != null));
+    for (f.streams.values()) |stream| halves += @intFromBool(stream.pairing.held != null);
+    try looked.ensureTotalCapacity(f.gpa, halves);
     const asking: Asking = .{ .f = f, .io = io, .looked = &looked };
 
-    // The half held from the last drain looks for its partner here.
+    // The halves held from the drains before look for their partners here.
     var pairable: Pairable = .{ .records = delivered.items, .used = used };
     defer if (pairable.halves) |*made| made.deinit(f.gpa);
     try f.rejoin(io, batch, &pairable, asking);
+    // What is held may have had its partner in what was dropped, and the walk
+    // that follows tells both names as it finds them.
+    if (overflowed) try f.resolveHeld(io, batch);
 
     // Where the system said it lost track, and of which watch. The paths
     // are slices of `staging`, which lives until the next drain.
@@ -1421,6 +1490,7 @@ fn drain(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
 
     for (delivered.items, 0..) |_, i| {
         if (used[i]) continue;
+        try f.tellBefore(io, batch, delivered.items[i]);
         try f.report(io, batch, &pairable, i, &losses, asking);
     }
     for (delivered.items) |record| {
@@ -1617,27 +1687,54 @@ const Pairable = struct {
     }
 };
 
-/// Joins the half held from the last drain to its partner in this one,
-/// or gives up on it.
+/// Joins the half each stream holds to its partner, where this delivery has
+/// it. One that has not leaves the half held: the system promises the order of
+/// its records, and not that the two halves follow each other, so another
+/// change can stand between them and a delivery end after that one.
 fn rejoin(f: *FsEvents, io: Io, batch: *Batch, pairable: *Pairable, asking: Asking) contract.PollError!void {
-    if (f.pairing.held == null) return;
-    const halves = try pairable.sorted(f.gpa, asking);
-    const taken = (try f.pairing.take(halves, pairable.used, asking)).?;
-    errdefer {
-        f.pairing.held = taken.half;
-        if (taken.partner) |at| pairable.used[at] = false;
+    for (f.streams.values()) |stream| {
+        if (stream.pairing.held == null) continue;
+        for (pairable.records) |record| {
+            if (record.id == stream.id and record.renamed()) break;
+        } else continue;
+        const halves = try pairable.sorted(f.gpa, asking);
+        // What was found at its path goes: a half that stays held may be told,
+        // and its path freed, while this delivery is read.
+        const taken = try stream.pairing.take(halves, pairable.used, asking) orelse {
+            asking.drop(stream.pairing.held.?.path);
+            continue;
+        };
+        errdefer {
+            // Looked up: a mount told on the way gives the watch another stream.
+            f.streams.get(taken.half.id).?.pairing.held = taken.half;
+            pairable.used[taken.partner] = false;
+        }
+        try f.reportTaken(io, batch, pairable.records, taken, asking);
+        asking.drop(taken.half.path);
+        f.gpa.free(taken.half.path);
     }
-    try f.reportTaken(io, batch, pairable.records, taken, asking);
-    asking.drop(taken.half.path);
-    f.gpa.free(taken.half.path);
+}
+
+/// Tells the half `record`'s stream holds before `record` is, where it is about
+/// the held name: a change at it or below it, or a directory above it made,
+/// moved or removed. All of that came after the rename, and told in the other
+/// order the half would undo it. So it is with a loss, a mount and a root that
+/// moved, for which the tree is walked again. Any other record is told in its
+/// place, and the half waits on.
+fn tellBefore(f: *FsEvents, io: Io, batch: *Batch, record: Record) contract.PollError!void {
+    const stream = f.streams.get(record.id) orelse return;
+    const half = stream.pairing.held orelse return;
+    const walked = lost_track | flag.root_changed | flag.mount | flag.unmount;
+    const moves = flag.item_created | flag.item_removed | flag.item_renamed;
+    if (record.flags & walked != 0 or path_cmp.within(half.path, record.path) or
+        (record.flags & moves != 0 and path_cmp.within(record.path, half.path))) try f.resolveHalf(io, batch, record.id);
 }
 
 /// The pairing owns the half until reporting it and its partner succeeds.
 fn reportTaken(f: *FsEvents, io: Io, batch: *Batch, delivered: []const Record, taken: records.Pairing.Taken, asking: Asking) contract.PollError!void {
-    const at = taken.partner orelse return f.reportHalf(io, batch, taken.half);
     const stream = f.streams.get(taken.half.id) orelse return f.reportHalf(io, batch, taken.half);
 
-    const partner = delivered[at];
+    const partner = delivered[taken.partner];
     const arrived = (try records.arrived(partner, taken.half.record(), asking)) orelse return f.incomplete(io, batch, stream);
     if (arrived) {
         try f.joined(io, batch, stream, partner.path, taken.half.path, partner.target());
@@ -2290,17 +2387,22 @@ fn joined(
     }
 }
 
-/// Holds an unpaired rename until the next delivery arrives. Anything
-/// already held has waited as long as it is going to.
+/// Holds an unpaired rename until its partner comes or the wait for it is over.
+///
+/// A stream has one place, and a second half without a partner takes it from
+/// the first. That one is told alone then, `removed` or `created`, and its
+/// partner, should it come yet, as the other of the two: the reader ends up
+/// with what is there, and does not hear that it is one entry.
 fn hold(f: *FsEvents, io: Io, batch: *Batch, record: Record) contract.PollError!void {
     // Copied first: the buffer the record points into is emptied before
     // the next delivery is read, and a dupe that fails must leave what
     // is already held where it was.
     const owned = try f.gpa.dupe(u8, record.path);
     errdefer f.gpa.free(owned);
-    try f.resolveHeld(io, batch);
+    try f.resolveHalf(io, batch, record.id);
     trace.log("fsevents hold renamed path={s}", .{record.path});
-    f.pairing.held = .{
+    f.halves_held += 1;
+    f.streams.get(record.id).?.pairing.held = .{
         .id = record.id,
         .path = owned,
         .flags = record.flags,
@@ -2308,12 +2410,18 @@ fn hold(f: *FsEvents, io: Io, batch: *Batch, record: Record) contract.PollError!
     };
 }
 
-/// Gives up on a half that never found its partner, at the end of the
+/// Gives up on the halves that never found their partners, at the end of the
 /// whole wait rather than at the end of one delivery.
 fn resolveHeld(f: *FsEvents, io: Io, batch: *Batch) contract.PollError!void {
-    const half = f.pairing.held orelse return;
+    for (f.streams.keys()) |id| try f.resolveHalf(io, batch, id);
+}
+
+fn resolveHalf(f: *FsEvents, io: Io, batch: *Batch, id: WatchId) contract.PollError!void {
+    const half = f.streams.get(id).?.pairing.held orelse return;
     try f.reportHalf(io, batch, half);
-    f.pairing.held = null;
+    // Looked up again: a mount told on the way gives the watch another stream,
+    // which takes the half over.
+    f.streams.get(id).?.pairing.held = null;
     f.gpa.free(half.path);
 }
 
@@ -3362,9 +3470,10 @@ test "removing an FSEvents stream releases its unreported delivery state" {
     try f.staging.resize(gpa, 2 * records.encodedLen(root));
     const first = records.encode(f.staging.items, gone, flag.item_created, 3, root);
     _ = records.encode(f.staging.items[first..], kept, flag.item_modified, 4, root);
-    f.pairing.held = .{ .id = gone, .path = try gpa.dupe(u8, root), .flags = flag.item_renamed, .event = 5 };
+    for ([_]WatchId{ gone, kept }) |id|
+        f.streams.get(id).?.pairing.held = .{ .id = id, .path = try gpa.dupe(u8, root), .flags = flag.item_renamed, .event = 5 };
     f.remove(io, gone);
-    try expect.equal(@as(?records.Half, null), f.pairing.held);
+    try testing.expect(f.streams.get(kept).?.pairing.held != null);
     const held = try f.copyHeld(gpa);
     defer gpa.free(held.bytes);
     for ([_][]const u8{ held.bytes, f.staging.items }) |bytes| {

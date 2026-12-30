@@ -34,6 +34,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - With `settle`, a file that is written and then renamed before it was quiet is `modified` under its new name, after the rename. What is held, by `settle` or by `debounce`, of the paths below a directory that is renamed is told under their new names too.
 - A path renamed away and made again in one window is `created`, after the rename where that is told.
+- On FSEvents and Windows, a rename whose two halves the system delivers apart is told as `renamed` where both reach the watch within the wait for the second. It could be `removed` at the old name and `created` at the new one, and still is on macOS where the system delivers the second half later than that: nothing is lost then but the pair.
+- On FSEvents, a watcher with several watches waits for the other half of a rename in each of them. A change in one could end the wait of another, whose rename was then `removed` and `created`.
 - With `Filter.ignore_files`, a directory made at a name another had, or moved to it, is judged by its own ignore files, and one that is moved keeps its own under its new name.
 - An ignore file is known by its name as the volume compares names: where case is folded, a change to `.GitIgnore` is a change to the rules as one to `.gitignore` is.
 - `lookout.Watcher.sync` deletes the file it writes also where a cancel comes as it does, and is then `Canceled`.

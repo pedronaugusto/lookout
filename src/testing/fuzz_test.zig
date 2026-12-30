@@ -298,15 +298,15 @@ fn fuzzCarry(_: void, c: *Case) !void {
         if (try pairing.take(&halves, used, fake)) |taken| {
             defer gpa.free(taken.half.path);
             try expect.equal(@as(?fsevents_records.Half, null), pairing.held);
-            if (taken.partner) |at| {
-                try testing.expect(at < delivered.items.len);
-                try testing.expect(used[at]);
-                try testing.expect(try fsevents_records.pairs(taken.half.record(), delivered.items[at], fake));
-                try testing.expect(try fsevents_records.pairs(delivered.items[at], taken.half.record(), fake));
-                joined += 1;
-            } else {
-                alone += 1;
-            }
+            const at = taken.partner;
+            try testing.expect(at < delivered.items.len);
+            try testing.expect(used[at]);
+            try testing.expect(try fsevents_records.pairs(taken.half.record(), delivered.items[at], fake));
+            try testing.expect(try fsevents_records.pairs(delivered.items[at], taken.half.record(), fake));
+            joined += 1;
+        } else if (pairing.held) |half| {
+            // Still held, and no record of this delivery was its partner.
+            for (delivered.items) |record| try testing.expect(!try fsevents_records.pairs(half.record(), record, fake));
         }
 
         for (delivered.items, 0..) |record, at| {

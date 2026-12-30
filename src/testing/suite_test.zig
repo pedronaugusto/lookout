@@ -4030,7 +4030,7 @@ test "checkpoints keep settling and rename changes beside handed deliveries" {
             try f.watcher.batch.pushRename(gpa, io, id, to, from, .file);
         } else {
             const stream = f.watcher.impl.fsevents.streams.get(id).?;
-            f.watcher.impl.fsevents.pairing.held = .{
+            stream.pairing.held = .{
                 .id = id,
                 .path = try gpa.dupe(u8, from),
                 .flags = records.flag.item_renamed,
@@ -4049,7 +4049,7 @@ test "checkpoints keep settling and rename changes beside handed deliveries" {
         defer resumed.deinit(io);
         const restored = try wait.add(&resumed, io, f.root, .{});
         if (holding.settle.nanoseconds != 0) {
-            try std.testing.expectEqualStrings(from, resumed.impl.fsevents.pairing.held.?.path);
+            try std.testing.expectEqualStrings(from, resumed.impl.fsevents.streams.get(restored).?.pairing.held.?.path);
             try resumed.impl.fsevents.wait(io, &resumed.batch, &resumed.wakeup, timing.within(0));
         }
         const events = try resumed.poll(io, ms(0));
@@ -4071,7 +4071,7 @@ test "checkpoints keep settling and rename changes beside handed deliveries" {
             // A raw half, unlike a completed rename, is restored to the
             // pairing owner before waiting for any new native delivery.
             // poll(0) resolves it; its path remains known on this tree.
-            try std.testing.expect(resumed.impl.fsevents.pairing.held == null);
+            try std.testing.expect(resumed.impl.fsevents.streams.get(restored).?.pairing.held == null);
         }
     }
 }

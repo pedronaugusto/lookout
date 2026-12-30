@@ -44,7 +44,13 @@ pub const Options = struct {
     /// requests delivery of the first event without waiting for the rest
     /// of the window. Zero asks the system for no additional delay; on
     /// macOS the measured system-delivery floor is still roughly ten
-    /// milliseconds.
+    /// milliseconds. The two halves of a rename can fall on either side of
+    /// that first delivery. The second is waited for at most 50
+    /// milliseconds, whatever `latency` is, and the system is asked for it
+    /// twice meanwhile. A path with only one half by then is told as `removed`
+    /// or `created`: it was moved out of the watch or into it, or the system
+    /// delivers the second half later still, and one rename is told as both.
+    /// Nothing is lost then but the pair.
     latency: Io.Duration = aegis.units.Duration(.millisecond, u32).fromRaw(50).toIoDuration(),
     /// How long a file must stop changing before its `Kind.modified` is
     /// reported. Zero, the default, reports it as soon as it is seen.

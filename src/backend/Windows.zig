@@ -460,11 +460,18 @@ fn tellPresent(w: *Windows, io: Io, watch: *const Watch, batch: *Batch) contract
 /// nothing in its place, as the kernel's is when its buffer overflowed:
 /// the one overflow a test can order. Tests only.
 pub fn overflowForTest(w: *Windows, io: Io, id: WatchId) !void {
+    (try w.takeBackForTest(io, id)).completion = .{ .transferred = 0, .failure = null };
+}
+
+/// Takes back a watch's outstanding read, for a completion of the test's own
+/// in its place. What changes until then the kernel keeps for the read posted
+/// after that one is reported. Tests only.
+pub fn takeBackForTest(w: *Windows, io: Io, id: WatchId) !*Watch {
     const watch = w.watches.get(id).?;
     watch.request.cancel();
     while (!watch.request.ended()) try w.changes.wait(io, .{ .duration = .{ .raw = aegis.units.Duration(.second, u32).fromRaw(10).toIoDuration(), .clock = .awake } });
     _ = watch.request.take();
-    watch.completion = .{ .transferred = 0, .failure = null };
+    return watch;
 }
 
 /// Opens a directory for overlapped change notification.
@@ -686,16 +693,19 @@ fn collect(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
             .quiet => return,
             .taken => {},
         }
-        // A removal that ended its read is worth waiting a moment for:
-        // the rename that replaced the entry is on its way in the next
-        // one, and deciding now would report the name gone while a file
-        // stands there. See `Watch.held_removal`.
+        // A removal or an old name that ended its read is worth waiting a
+        // moment for: the rename that replaced the entry, or the new name, is
+        // on its way in the next one, and deciding now would report the name
+        // gone while a file stands there, or one rename as a removal and a
+        // creation. See `Watch.held_removal` and `Watch.pending_rename`.
         var round: usize = 0;
-        while (w.holdsRemoval() and round < grace_rounds) : (round += 1) {
+        while (w.holdsName() and round < grace_rounds) : (round += 1) {
             const grace = timing.within(grace_ms);
             switch (try w.take(io, batch, wakeup, grace.toDeadline(io), protection)) {
                 .taken => {},
-                .quiet, .woken => break,
+                .quiet => break,
+                // Consumed by the wait that saw it, so it ends this one too.
+                .woken => return,
             }
         }
         // A removal no move followed within the grace is decided now,
@@ -707,13 +717,14 @@ fn collect(w: *Windows, io: Io, batch: *Batch, wakeup: *reactor.Wake, until: Io.
     }
 }
 
-/// How long a removal that ended its read is held for the next read,
-/// and how many reads in a row. See `Watch.held_removal`.
+/// How long a removal or an old name that ended its read is held for the
+/// next read, and how many reads in a row. See `Watch.held_removal` and
+/// `Watch.pending_rename`.
 ///
-/// Paid only when a read ends on a removal. The kernel writes the rename
-/// that replaced an entry in the same call as the removal, so what is
-/// missing is already buffered, or completes the read posted next, within
-/// microseconds of the removal: the grace is for the thread to be
+/// Paid only when a read ends on one. The kernel writes the rename that
+/// replaced an entry in the same call as the removal, and the new name in the
+/// same call as the old, so what is missing is already buffered, or completes the read posted next, within
+/// microseconds of the first: the grace is for the thread to be
 /// scheduled, not for anything to happen.
 const grace_ms = 25;
 const grace_rounds = 4;
@@ -871,10 +882,10 @@ fn rooted(w: *Windows, io: Io, watch: *Watch, batch: *Batch) contract.PollError!
     return false;
 }
 
-/// Whether a watch holds a removal for its next read to decide.
-fn holdsRemoval(w: *const Windows) bool {
+/// Whether a watch holds a name for its next read to decide.
+fn holdsName(w: *const Windows) bool {
     for (w.watches.values()) |watch| {
-        if (watch.held_removal != null) return true;
+        if (watch.held_removal != null or watch.pending_rename != null) return true;
     }
     return false;
 }

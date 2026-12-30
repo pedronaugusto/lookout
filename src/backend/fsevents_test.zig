@@ -24,6 +24,8 @@ const shakedown = @import("shakedown");
 const Checkpoint = @import("../Checkpoint.zig");
 const c = access.c;
 const synthesize = access.synthesize;
+const CoreServices = @import("fsevents/CoreServices.zig");
+const aegis = @import("aegis");
 
 /// Walks what the watcher's new watches are to know, as its next polls
 /// would, so a test can take what follows `add` from there.
@@ -994,6 +996,300 @@ test "a rename whose halves arrive in two deliveries is one rename" {
     }
 }
 
+/// Stands in for fseventsd when a stream is asked for what its window holds
+/// back: counts the times, and delivers at each what `brings` has for it. One
+/// that is `silent` answers when `heard` is signaled, or after ten seconds.
+const Asked = struct {
+    var table: CoreServices = undefined;
+    var stream: *FsEvents.Stream = undefined;
+    var brings: []const []const access.Synthetic = &.{};
+    var silent: ?std.c.dispatch.semaphore_t = null;
+    var times: aegis.Atomic(Times) = .init(.fromRaw(0));
+    var answered: aegis.Atomic(Times) = .init(.fromRaw(0));
+
+    const Times = aegis.units.Count(Asked, u32);
+
+    fn stand(f: *FsEvents, of: *FsEvents.Stream, answers: []const []const access.Synthetic) void {
+        stopDeliveries(f, of);
+        table = f.core_services.*;
+        table.FSEventStreamFlushAsync = flush;
+        stream = of;
+        brings = answers;
+        silent = null;
+        times = .init(.fromRaw(0));
+        answered = .init(.fromRaw(0));
+        of.core_services = &table;
+    }
+
+    fn flush(_: CoreServices.FsEventStreamRef) callconv(.c) u64 {
+        const time = times.fetchAddWrapping(.fromRaw(1), .monotonic).raw();
+        if (silent) |heard| _ = std.c.dispatch.semaphore_wait(heard, std.c.dispatch.time(.NOW, 10 * std.time.ns_per_s));
+        defer _ = answered.fetchAddWrapping(.fromRaw(1), .release);
+        if (time >= brings.len or brings[time].len == 0) return 0;
+        synthesize(std.testing.allocator, stream, brings[time]) catch |err| std.debug.panic("no delivery: {t}", .{err});
+        return table.FSEventsGetCurrentEventId();
+    }
+};
+
+test "the half of a rename the system holds back is asked for, and the rename is one" {
+    // The first delivery after a quiet moment ends between the two names, and
+    // the next would come when the stream's window is over: here never.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]u32{ 1, 2 }) |at| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "before", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const before = try std.Io.Dir.path.join(gpa, &.{ root, "before" });
+        defer gpa.free(before);
+        const after = try std.Io.Dir.path.join(gpa, &.{ root, "after" });
+        defer gpa.free(after);
+        const made = try std.Io.Dir.path.join(gpa, &.{ root, "made" });
+        defer gpa.free(made);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{});
+        try seeded(&watcher, io);
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        // What comes with the partner is told after it, as ever.
+        const partner: []const access.Synthetic = &.{
+            .{ .path = after, .flags = flag.item_renamed },
+            .{ .path = made, .flags = flag.item_created },
+        };
+        Asked.stand(f, stream, if (at == 1) &.{partner} else &.{ &.{}, partner });
+        try tmp.dir.rename("before", tmp.dir, "after", io);
+        try tmp.dir.writeFile(io, .{ .sub_path = "made", .data = "x" });
+        try synthesize(gpa, stream, &.{.{ .path = before, .flags = flag.item_renamed }});
+
+        const events = try watcher.poll(io, ms(500));
+        try expect.equal(@as(usize, 2), events.len);
+        try expect.equal(lookout.Kind.renamed, events[0].kind);
+        try testing.expectEqualStrings(before, events[0].from.?);
+        try testing.expectEqualStrings(after, events[0].path);
+        try expect.equal(lookout.Kind.created, events[1].kind);
+        try testing.expectEqualStrings(made, events[1].path);
+        try expect.equal(at, Asked.times.load(.monotonic).raw());
+    }
+}
+
+test "files moved out of the watch are removed when the whole wait is over, and all of a delivery ask for their other halves together" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const names = [_][]const u8{ "a", "b", "c", "d" };
+    var out: [names.len]access.Synthetic = undefined;
+    var filled: usize = 0;
+    defer for (out[0..filled]) |item| gpa.free(item.path);
+    for (names) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        out[filled] = .{ .path = try std.Io.Dir.path.join(gpa, &.{ root, name }), .flags = flag.item_renamed };
+        filled += 1;
+    }
+
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents, .latency = .zero });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{});
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    Asked.stand(f, f.streams.get(id).?, &.{});
+    for (names) |name| try tmp.dir.rename(name, outside.dir, name, io);
+    try synthesize(gpa, f.streams.get(id).?, &out);
+
+    const start: std.Io.Timestamp = .now(io, .awake);
+    const events = try watcher.poll(io, ms(500));
+    // Both answers say at once that nothing more is queued, and neither ends
+    // the wait: fseventsd can still be about to read the other half.
+    try expect.equal(true, start.durationTo(.now(io, .awake)).toMilliseconds() >= 50);
+    try expect.equal(@as(usize, names.len), events.len);
+    for (events, out) |event, item| {
+        try expect.equal(lookout.Kind.removed, event.kind);
+        try testing.expectEqualStrings(item.path, event.path);
+    }
+    try expect.equal(@as(u32, 2), Asked.times.load(.monotonic).raw());
+}
+
+test "a system that does not answer for the other half of a rename holds up no poll" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "gone", .data = "x" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const gone = try std.Io.Dir.path.join(gpa, &.{ root, "gone" });
+    defer gpa.free(gone);
+
+    const heard = std.c.dispatch.semaphore_create(0) orelse return error.SystemResources;
+    defer std.c.dispatch.release(heard.as_object());
+    var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+    defer watcher.deinit(io);
+    const id = try wait.add(&watcher, io, root, .{});
+    try seeded(&watcher, io);
+    const f = &watcher.impl.fsevents;
+    Asked.stand(f, f.streams.get(id).?, &.{});
+    Asked.silent = heard;
+    // Before the watcher ends, which waits for the answer.
+    defer _ = std.c.dispatch.semaphore_signal(heard);
+    try tmp.dir.rename("gone", outside.dir, "gone", io);
+    try synthesize(gpa, f.streams.get(id).?, &.{.{ .path = gone, .flags = flag.item_renamed }});
+
+    const events = try watcher.poll(io, ms(500));
+    try expect.equal(@as(u32, 0), Asked.answered.load(.acquire).raw());
+    try expect.equal(@as(usize, 1), events.len);
+    try expect.equal(lookout.Kind.removed, events[0].kind);
+    try testing.expectEqualStrings(gone, events[0].path);
+}
+
+test "what a delivery brings between the halves of a rename is told in its place" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // Another change in between; another rename, whole; another file moved
+    // out, which takes the one place a watch has for a half.
+    for ([_]enum { change, rename, half }{ .change, .rename, .half }) |between| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var outside = testing.tmpDir(.{});
+        defer outside.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "before", .data = "x" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const before = try std.Io.Dir.path.join(gpa, &.{ root, "before" });
+        defer gpa.free(before);
+        const after = try std.Io.Dir.path.join(gpa, &.{ root, "after" });
+        defer gpa.free(after);
+        const other = try std.Io.Dir.path.join(gpa, &.{ root, "other" });
+        defer gpa.free(other);
+        const another = try std.Io.Dir.path.join(gpa, &.{ root, "another" });
+        defer gpa.free(another);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{});
+        try seeded(&watcher, io);
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        Asked.stand(f, stream, &.{
+            switch (between) {
+                .change => &.{.{ .path = other, .flags = flag.item_modified }},
+                .rename => &.{ .{ .path = other, .flags = flag.item_renamed }, .{ .path = another, .flags = flag.item_renamed } },
+                .half => &.{.{ .path = other, .flags = flag.item_renamed }},
+            },
+            &.{.{ .path = after, .flags = flag.item_renamed }},
+        });
+        try tmp.dir.rename("before", tmp.dir, "after", io);
+        switch (between) {
+            .change => try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "more" }),
+            .rename => try tmp.dir.rename("other", tmp.dir, "another", io),
+            .half => try tmp.dir.rename("other", outside.dir, "other", io),
+        }
+        try synthesize(gpa, stream, &.{.{ .path = before, .flags = flag.item_renamed }});
+
+        const events = try watcher.poll(io, ms(500));
+        const Told = struct { kind: lookout.Kind, path: []const u8, from: ?[]const u8 = null };
+        const told: []const Told = switch (between) {
+            .change => &.{
+                .{ .kind = .modified, .path = other },
+                .{ .kind = .renamed, .path = after, .from = before },
+            },
+            .rename => &.{
+                .{ .kind = .renamed, .path = another, .from = other },
+                .{ .kind = .renamed, .path = after, .from = before },
+            },
+            .half => &.{
+                .{ .kind = .removed, .path = before },
+                .{ .kind = .removed, .path = other },
+                .{ .kind = .created, .path = after },
+            },
+        };
+        try expect.equal(told.len, events.len);
+        for (told, events) |want, event| {
+            try expect.equal(want.kind, event.kind);
+            try testing.expectEqualStrings(want.path, event.path);
+            try expect.equal(want.from == null, event.from == null);
+            if (want.from) |from| try testing.expectEqualStrings(from, event.from.?);
+        }
+    }
+}
+
+test "a half held is told before what comes after it at its name or above it" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    // The directory moved out is made again, with a file in it: `removed` of a
+    // name that is there says to read it again, and the file is in what is
+    // read. Or a file is moved out of the directory, which is renamed then:
+    // told after that, the removal would name a path the reader has no more.
+    for ([_]bool{ true, false }) |made_again| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var outside = testing.tmpDir(.{});
+        defer outside.cleanup();
+        try tmp.dir.createDirPath(io, "dir");
+        try tmp.dir.writeFile(io, .{ .sub_path = "dir/file", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        const dir = try std.Io.Dir.path.join(gpa, &.{ root, "dir" });
+        defer gpa.free(dir);
+        const file = try std.Io.Dir.path.join(gpa, &.{ dir, "file" });
+        defer gpa.free(file);
+        const moved = try std.Io.Dir.path.join(gpa, &.{ root, "moved" });
+        defer gpa.free(moved);
+        const made = try std.Io.Dir.path.join(gpa, &.{ dir, "made" });
+        defer gpa.free(made);
+
+        var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{ .recursive = true });
+        try seeded(&watcher, io);
+        const f = &watcher.impl.fsevents;
+        const stream = f.streams.get(id).?;
+        const renamed_dir = flag.item_renamed | flag.item_is_dir;
+        Asked.stand(f, stream, if (made_again)
+            &.{&.{.{ .path = made, .flags = flag.item_created }}}
+        else
+            &.{&.{ .{ .path = dir, .flags = renamed_dir }, .{ .path = moved, .flags = renamed_dir } }});
+        if (made_again) {
+            try tmp.dir.rename("dir", outside.dir, "dir", io);
+            try tmp.dir.createDirPath(io, "dir");
+            try tmp.dir.writeFile(io, .{ .sub_path = "dir/made", .data = "x" });
+            // Held as it is where the name was looked at before it was made again.
+            try access.hold(f, io, &watcher.batch, .{ .id = id, .path = dir, .flags = renamed_dir, .event = stream.cursor });
+        } else {
+            try tmp.dir.rename("dir/file", outside.dir, "file", io);
+            try tmp.dir.rename("dir", tmp.dir, "moved", io);
+            try synthesize(gpa, stream, &.{.{ .path = file, .flags = flag.item_renamed }});
+        }
+
+        const events = try watcher.poll(io, ms(500));
+        try expect.equal(@as(usize, if (made_again) 1 else 2), events.len);
+        try expect.equal(lookout.Kind.removed, events[0].kind);
+        try testing.expectEqualStrings(if (made_again) dir else file, events[0].path);
+        if (made_again) {
+            try testing.expect(f.known.contains(.{ .id = id, .path = made }));
+        } else {
+            try expect.equal(lookout.Kind.renamed, events[1].kind);
+            try testing.expectEqualStrings(dir, events[1].from.?);
+            try testing.expectEqualStrings(moved, events[1].path);
+        }
+    }
+}
+
 test "a rename that changes only a name's case is one rename" {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -1916,7 +2212,7 @@ test "FSEvents initialization preserves buffer allocator failure" {
     try expectInitAllocationFailure(1);
 }
 
-fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace, rejoin }) !void {
+fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace }) !void {
     const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1933,26 +2229,25 @@ fn expectHeldRenameFailure(comptime transfer: enum { resolve, replace, rejoin })
     try tmp.dir.deleteFile(testing.io, "old");
     const record: Record = .{ .id = id, .path = old, .flags = flag.item_renamed, .event = 1 };
     try access.hold(backend, io, &watcher.batch, record);
-    const original = backend.pairing.held.?.path.ptr;
+    const original = backend.streams.get(id).?.pairing.held.?.path.ptr;
     var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = if (transfer == .replace) 1 else 0 });
     backend.gpa = failing.allocator();
     defer backend.gpa = testing.allocator;
-    var pairable: access.Pairable = .{ .records = &.{}, .used = &.{} };
     const result = switch (transfer) {
         .resolve => access.resolveHeld(backend, io, &watcher.batch),
         .replace => access.hold(backend, io, &watcher.batch, record),
-        .rejoin => access.rejoin(backend, io, &watcher.batch, &pairable, .{ .f = backend, .io = io }),
     };
     try expect.failure(error.OutOfMemory, result);
-    try testing.expect(backend.pairing.held != null);
-    try expect.equal(original, backend.pairing.held.?.path.ptr);
-    try testing.expectEqualStrings(old, backend.pairing.held.?.path);
+    const held = backend.streams.get(id).?.pairing.held;
+    try testing.expect(held != null);
+    try expect.equal(original, held.?.path.ptr);
+    try testing.expectEqualStrings(old, held.?.path);
     // With replacement, equality by contents is not enough: the original
     // allocation must still be held and the incoming copy released.
     try expect.equal(failing.allocated_bytes, failing.freed_bytes);
     backend.gpa = testing.allocator;
     try access.resolveHeld(backend, io, &watcher.batch);
-    try testing.expect(backend.pairing.held == null);
+    try testing.expect(backend.streams.get(id).?.pairing.held == null);
     try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
     try expect.equal(lookout.Kind.removed, watcher.batch.events.items[0].kind);
 }
@@ -1966,7 +2261,49 @@ test "a failed FSEvents held rename replacement keeps its path" {
 }
 
 test "a failed FSEvents held rename rejoin keeps its path" {
-    try expectHeldRenameFailure(.rejoin);
+    const testing = std.testing;
+    const io = testing.io;
+    var failures: usize = 0;
+    while (true) : (failures += 1) {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = "x" });
+        const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        const old = try std.Io.Dir.path.join(testing.allocator, &.{ root, "old" });
+        defer testing.allocator.free(old);
+        const new = try std.Io.Dir.path.join(testing.allocator, &.{ root, "new" });
+        defer testing.allocator.free(new);
+        var watcher = try lookout.Watcher.init(testing.allocator, io, .{ .backend = .fsevents });
+        defer watcher.deinit(io);
+        const id = try wait.add(&watcher, io, root, .{});
+        const backend = &watcher.impl.fsevents;
+        const stream = backend.streams.get(id).?;
+        try tmp.dir.rename("old", tmp.dir, "new", io);
+        try access.hold(backend, io, &watcher.batch, .{ .id = id, .path = old, .flags = flag.item_renamed, .event = 1 });
+        const original = stream.pairing.held.?.path.ptr;
+
+        var used = [_]bool{false};
+        var pairable: access.Pairable = .{ .records = &.{.{ .id = id, .path = new, .flags = flag.item_renamed, .event = 2 }}, .used = &used };
+        defer if (pairable.halves) |*made| made.deinit(testing.allocator);
+        // Each allocation of the way in its turn, and then none.
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = failures });
+        backend.gpa = failing.allocator();
+        defer backend.gpa = testing.allocator;
+        access.rejoin(backend, io, &watcher.batch, &pairable, .{ .f = backend, .io = io }) catch |err| {
+            try expect.equal(error.OutOfMemory, err);
+            try expect.equal(original, stream.pairing.held.?.path.ptr);
+            try testing.expectEqualStrings(old, stream.pairing.held.?.path);
+            try testing.expect(!used[0]);
+            continue;
+        };
+        try testing.expect(stream.pairing.held == null and used[0]);
+        try expect.equal(@as(usize, 1), watcher.batch.events.items.len);
+        try expect.equal(lookout.Kind.renamed, watcher.batch.events.items[0].kind);
+        break;
+    }
+    // Finding the partner allocates, and so does telling the rename.
+    try testing.expect(failures > 1);
 }
 
 test "a recursive pending checkpoint resumes on its nonrecursive ancestor" {
