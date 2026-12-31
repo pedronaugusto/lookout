@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-31
+
+### Changed
+
+- Pins reactor 0.13.2; developed on preflight 0.28.0.
+
 ## [0.12.0] - 2026-12-31
 
 ### Breaking
@@ -1033,7 +1039,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/pedronaugusto/lookout/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/pedronaugusto/lookout/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/pedronaugusto/lookout/compare/v0.10.1...v0.11.0
 [0.8.2]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...v0.8.2
