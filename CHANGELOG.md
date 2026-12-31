@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-31
+
+### Breaking
+
+- lookout is on strand 0.20: a program that uses strand beside it moves to it.
+
+### Changed
+
+- Pins strand 0.20.0 and reactor 0.13.1; development on preflight 0.27.3.
+
 ## [0.11.0] - 2026-12-30
 
 ### Breaking
@@ -1023,7 +1033,8 @@ First release.
   `inotify` backend is executed rather than merely compiled from a machine that
   is not Linux.
 
-[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/pedronaugusto/lookout/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/pedronaugusto/lookout/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/pedronaugusto/lookout/compare/v0.10.1...v0.11.0
 [0.8.2]: https://github.com/pedronaugusto/lookout/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/pedronaugusto/lookout/compare/v0.8.0...v0.8.1
