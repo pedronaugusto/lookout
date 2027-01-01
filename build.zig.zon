@@ -1,6 +1,6 @@
 .{
     .name = .lookout,
-    .version = "0.12.1",
+    .version = "0.13.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x99366075fff4b411,
     .paths = .{
@@ -28,13 +28,13 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.2#25c61748ee1eebd0e077c09432c441a7ef044492",
-            .hash = "reactor-0.13.2-MjQ-WLCoIwA9MVmo-zlwmbltjeDQDRG8ycGDzXhv2D34",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.14.0#e4ca380c95ab2fac5ed0f88f65cf1a6b543f82ab",
+            .hash = "reactor-0.14.0-MjQ-WJf4JABnMpYxRzcRzkmFR8OEN2qfjZ-prSU6eh_x",
         },
 
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.20.0#24ef490bcebc0c520a2d6cd8de94f8a644298cbf",
-            .hash = "strand-0.20.0-8LNWVo08NQBx7VFixfRgJm3dwRKYal4y1CmjLsZjRYzk",
+            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.21.0#393de4959c5c2912c0ddfaac747ce3fc29ba1707",
+            .hash = "strand-0.21.0-8LNWVtVNOQAVTcC7LzpY3LFi6-t6yUdBaunp2BRGi3oF",
         },
     },
     .dev_dependencies = .{
@@ -45,8 +45,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.0#6ef048d5c2f5d3f937fe89c0f96263605af78f65",
-            .hash = "preflight-0.28.0-LX1ZwnHYSwBgs451HqRB_6d2sg_12VjDCaTaHfd7G8Lf",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.1#33f5b90fee310441ec88ee654b5074f76d8b14ad",
+            .hash = "preflight-0.28.1-LX1Zwnz7SwCjm9fUlSsgExoFMLZKirYMukAoWeVVS1C-",
         },
     },
 }

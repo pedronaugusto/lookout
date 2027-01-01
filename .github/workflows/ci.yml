@@ -43,13 +43,13 @@ permissions:
   actions: read
 jobs:
   gate:
-    uses: pedronaugusto/preflight/.github/workflows/zig.yml@6ef048d5c2f5d3f937fe89c0f96263605af78f65
+    uses: pedronaugusto/preflight/.github/workflows/zig.yml@33f5b90fee310441ec88ee654b5074f76d8b14ad
     with:
       tier: ${{ github.event_name == 'schedule' && (github.event.schedule == '38 3 * * 1' && 'ci' || 'nightly') || github.event_name == 'workflow_dispatch' && inputs.tier || 'ci' }}
       working-directory: "."
       # The Zig the package builds with, build.zig.zon's, which bay builds with on the machine.
       zig: 0.17.1
-      preflight-ref: 6ef048d5c2f5d3f937fe89c0f96263605af78f65
+      preflight-ref: 33f5b90fee310441ec88ee654b5074f76d8b14ad
       ci-matrix: >-
         {"include":[{"os":"ubuntu-latest","name":"source checks","step":"lint","args":"-Dci-lint=false","shard":"","setup":false,"job_timeout":10,"cache_key":"832f24456fae6971","compile_key":"2e51d9573b70c82b","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"linux-zig-0.17.1","zig":"0.17.1"},{"os":"ubuntu-latest","name":"documented snippets","step":"snippets","args":"","shard":"","setup":false,"job_timeout":10,"cache_key":"f2f4079badd1e088","compile_key":"709e80c88487a241","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"linux-zig-0.17.1","zig":"0.17.1","then":[{"directory":"","step":"lint-types","args":"","setup":false}]},{"os":"ubuntu-latest","name":"test (ubuntu-latest, Debug)","step":"ci-test","args":"-Doptimize=debug -Dci-lint=false -Dcpu=x86_64_v3","shard":"","setup":true,"job_timeout":10,"cache_key":"1465e7974a738ac8","compile_key":"2ddb8142dbec143f","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"linux-zig-0.17.1","zig":"0.17.1"},{"os":"macos-latest","name":"test (macos-latest, Debug)","step":"ci-test","args":"-Doptimize=debug -Dci-lint=false -Dcpu=baseline","shard":"","setup":true,"job_timeout":10,"cache_key":"307f35deb59ce528","compile_key":"2c2d2c3bfa7f8b6a","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"macos-zig-0.17.1","zig":"0.17.1"},{"os":"windows-latest","name":"test (windows-latest, Debug)","step":"ci-test","args":"-Doptimize=debug -Dci-lint=false -Dcpu=x86_64_v3","shard":"","setup":true,"job_timeout":10,"cache_key":"48b3e3be9118bbe0","compile_key":"2ddb8142dbec143f","operation":"execute","targets":"","directory":"","prepare":"","declared":false,"machine":"none","any_host":false,"toolchain":"windows-zig-0.17.1","zig":"0.17.1"}]}
       ci-runners: '["linux-zig-0.17.1","macos-zig-0.17.1","windows-zig-0.17.1"]'
@@ -64,4 +64,4 @@ jobs:
       fuzz-runners: '["linux-zig-0.17.1"]'
       fuzz-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.fuzz-minutes || '' }}
       held-git: ''
-      held-toolchain: '{"tag":"v0.28.0","hashes":{"linux-zig-0.17.1":"N-V-__8AAHAGBgaariTd4epuhTNNs57vuiBxaFtf-MCX6-oH","linux-arm-zig-0.17.1":"N-V-__8AALAD3QU8QrQa3lAgAw7rFs6kaPSVu8Q7gcsK06Pf","macos-zig-0.17.1":"N-V-__8AAFhJ7QCZWj2riumRJvB2qm0WXCOx_7hPQCuSWdOM","windows-zig-0.17.1":"N-V-__8AAACG_wAIQhLGVInPkuQH21u5kMPzbj7yggE6l8Ql","windows-arm-zig-0.17.1":"N-V-__8AAADI2QAj84D463A0WNnLZZ7DYUeR_McnhzUIrshI"}}'
+      held-toolchain: '{"tag":"v0.28.1","hashes":{"linux-zig-0.17.1":"N-V-__8AAHiWBgZBPmN-tcXyoyF90fhrXOgvkpuC-ZeMkYq_","linux-arm-zig-0.17.1":"N-V-__8AAHB33QUxNVB2ESKSAWiTEQgHH8lSsPLrBPtvQjDC","macos-zig-0.17.1":"N-V-__8AAMiM7QBh72tXnz75pgexp8FdzfJbajLED30Sn2Hj","windows-zig-0.17.1":"N-V-__8AAACg_wCExHmGl07mNdi_zgiDACEo_6lqDSe088QY","windows-arm-zig-0.17.1":"N-V-__8AAADg2QDMh6w9_8fIi7vKla-X0D_ABcFoXMFHgyQH"}}'

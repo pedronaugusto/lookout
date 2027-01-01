@@ -10,7 +10,7 @@ and directory where supported; sweep parses and composes normalized filters.
 ## Install
 
 Requires Zig 0.17.1. Fetch with
-`zig fetch --save "git+https://github.com/pedronaugusto/lookout#v0.12.1"`, then obtain
+`zig fetch --save "git+https://github.com/pedronaugusto/lookout#v0.13.0"`, then obtain
 the `lookout` module through `b.dependency` and add it to your executable's imports.
 Forward your target and optimize settings.
 
